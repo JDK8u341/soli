@@ -1,4 +1,4 @@
-# Soli Language Specification (v0.1 Draft)
+# Soli Language Specification (v0.1)
 
 > **Soli** (`.soli`) — *A Lazy Parameterized Singleton Graph Language*  
 > Everything is a `def`. `using` wires a lazy dependency graph. `:` pulls the trigger.
@@ -100,20 +100,20 @@ If forcing a node encounters `Evaluating`, the runtime immediately raises a `Cyc
 
 ## 5. Effects, `state`, and `entry` Wiring
 
-*(Note: The boundary between `effect def` and host capabilities like `io` is under active review in v0.1.)*
+Soli enforces an **explicit one-way effect membrane**: host capabilities like `io` are built-in `effect def`s, and any `def` that declares `state` or depends on an `effect def` must itself be marked `effect def`. This is checked statically before execution so pure nodes can never silently lose memoization or referential transparency.
 
 1. **Pure `def` (default)**:
-   - Cannot declare `state`, cannot call `unsafe__*` builtins, and cannot `using` any `effect def`.
-   - Referentially transparent, lazily memoized, and safe for lock-free parallel evaluation.
+   - Cannot declare `state`, cannot contain nested `effect def`s, cannot perform assignments, and cannot `using` or reference any `effect def`.
+   - Referentially transparent, lazily memoized by `(Def, args)`, and safe for lock-free parallel evaluation.
 2. **`effect def`**:
-   - May declare private mutable `state name = expr` (only readable/writable by its own `fn` members).
+   - May declare private mutable `state name = expr` (only readable/writable by its own `fn` members and nested `effect def`s).
    - **Not globally memoized**; statements inside `fn` execute strictly in source order.
    - May freely depend on both pure `def`s and other `effect def`s.
 3. **Nested `def` vs `fn` members**:
    - `x:sub(args)` where `sub` is a nested `def` returns an **unforced node** bound to `x` (triggered later with `:`).
    - `x:method(args)` where `method` is a `fn` executes immediately and returns its result.
 4. **Top-level `entry` assembly**:
-   - The compiler/runtime collects transitive external `effect` dependencies across the call graph (zero boilerplate pass-through in intermediate layers) and wires them at `entry`:
+   - External `effect` dependencies (`io`, `cnt`, etc.) are wired at `entry` and propagated automatically through the dependency graph (zero pass-through boilerplate in intermediate layers):
    ```soli
    entry prod main(io = io, cnt = cnt):
    entry test main(io = mock_io, cnt = new cnt):
