@@ -1,0 +1,49 @@
+// Pure Result helpers represented as immutable tagged records:
+//   ok(v)  -> #{ tag = "ok", value = v }
+//   err(e) -> #{ tag = "err", error = e }
+
+def result {
+    fn ok(v) {
+        #{ tag = "ok", value = v }
+    }
+
+    fn err(e) {
+        #{ tag = "err", error = e }
+    }
+
+    fn is_ok(r) {
+        r.tag == "ok"
+    }
+
+    fn is_err(r) {
+        r.tag == "err"
+    }
+
+    fn unwrap_or(r, fallback) {
+        if r.tag == "ok" { r.value } else { fallback }
+    }
+
+    fn map(r, f) {
+        if r.tag == "ok" {
+            #{ tag = "ok", value = f:(r.value) }
+        } else {
+            r
+        }
+    }
+
+    fn map_err(r, f) {
+        if r.tag == "err" {
+            #{ tag = "err", error = f:(r.error) }
+        } else {
+            r
+        }
+    }
+
+    fn and_then(r, f) {
+        if r.tag == "ok" {
+            f:(r.value)
+        } else {
+            r
+        }
+    }
+}

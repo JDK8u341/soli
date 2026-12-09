@@ -1,0 +1,93 @@
+// Infinite lazy streams built with `using new` (call-by-need, zero global retention).
+// Every stream node exposes `fn head()` and `fn tail()`.
+
+def stream {
+    // Infinite arithmetic stream: start, start + 1, start + 2, ...
+    def nats(start)(
+        using new nats(start + 1) -> next;
+    ) {
+        fn head() { start }
+        fn tail() { next }
+    }
+
+    // Infinite constant stream: val, val, val, ...
+    def const_stream(val)(
+        using new const_stream(val) -> next;
+    ) {
+        fn head() { val }
+        fn tail() { next }
+    }
+
+    // Helper for Fibonacci pairs (a, b) -> (b, a + b).
+    def fib_pair(a, b)(
+        using new fib_pair(b, a + b) -> next;
+    ) {
+        fn head() { a }
+        fn tail() { next }
+    }
+
+    // Infinite Fibonacci stream: 0, 1, 1, 2, 3, 5, 8, 13, ...
+    def fibs()(
+        using new fib_pair(0, 1) -> s;
+    ) {
+        fn head() { s:head() }
+        fn tail() { s:tail() }
+    }
+
+    // Materialize the first `k` elements of stream `s` into a List.
+    def take(k, s)(
+        using new take(k - 1, s:tail()) -> rest;
+    ) {
+        fn : {
+            if k <= 0 { return [] }
+            concat:([s:head()], rest:)
+        }
+    }
+
+    // Skip the first `k` elements of stream `s` lazily.
+    // Can be passed directly as a stream (head/tail) or triggered with `:` to obtain the shifted node.
+    def drop(k, s)(
+        using new drop(k - 1, s:tail()) -> next;
+    ) {
+        fn head() {
+            if k <= 0 { return s:head() }
+            next:head()
+        }
+
+        fn tail() {
+            if k <= 0 { return s:tail() }
+            next:tail()
+        }
+
+        fn : {
+            if k <= 0 { return s }
+            next:
+        }
+    }
+
+    // Lazily transform every element of stream `s` via `f`.
+    def map(f, s)(
+        using new map(f, s:tail()) -> next;
+    ) {
+        fn head() { f:(s:head()) }
+        fn tail() { next }
+    }
+
+    // Lazily keep only elements of stream `s` for which `pred:(x)` is truthy.
+    def filter(pred, s)(
+        using new advance(s)                      -> matched;
+        using new filter(pred, (matched:):tail()) -> rest;
+    ) {
+        def advance(cur)(
+            using new advance(cur:tail()) -> next_cur;
+        ) {
+            fn : {
+                if pred:(cur:head()) { return cur }
+                next_cur:
+            }
+        }
+
+        fn head() { (matched:):head() }
+        fn tail() { rest }
+    }
+}

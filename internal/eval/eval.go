@@ -1,6 +1,7 @@
 package eval
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"os"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/JDK8u341/soli/internal/ast"
 	"github.com/JDK8u341/soli/internal/token"
+	"github.com/JDK8u341/soli/std"
 )
 
 // Stats records runtime graph & memoization telemetry.
@@ -49,9 +51,16 @@ type Runtime struct {
 	Builtins  map[string]*BuiltinDef
 	Memo      map[string]*NodeInstance
 	Stdout    io.Writer
+	Stderr    io.Writer
+	Stdin     io.Reader
+	Args      []string
 	Stats     Stats
 	nextID    uint64
 	evalStack []string
+	stdinSrc     io.Reader
+	stdinBuf     *bufio.Reader
+	activeWiring *WiringCtx
+	initErr      error
 }
 
 // New creates a new Soli Runtime for prog.
@@ -62,6 +71,15 @@ func New(prog *ast.Program) *Runtime {
 		Builtins: newBuiltins(),
 		Memo:     make(map[string]*NodeInstance),
 		Stdout:   os.Stdout,
+		Stderr:   os.Stderr,
+		Stdin:    os.Stdin,
+	}
+	if stdDefs, err := std.LoadDefs(); err != nil {
+		rt.initErr = err
+	} else {
+		for _, d := range stdDefs {
+			rt.TopDefs[d.Name] = d
+		}
 	}
 	for _, decl := range prog.Decls {
 		switch d := decl.(type) {
@@ -74,6 +92,39 @@ func New(prog *ast.Program) *Runtime {
 	return rt
 }
 
+func (rt *Runtime) stdout() io.Writer {
+	if rt.Stdout == nil {
+		return os.Stdout
+	}
+	return rt.Stdout
+}
+
+func (rt *Runtime) stderr() io.Writer {
+	if rt.Stderr == nil {
+		return os.Stderr
+	}
+	return rt.Stderr
+}
+
+func (rt *Runtime) getStdinReader() *bufio.Reader {
+	src := rt.Stdin
+	if src == nil {
+		src = os.Stdin
+	}
+	if rt.stdinBuf == nil || rt.stdinSrc != src {
+		rt.stdinSrc = src
+		rt.stdinBuf = bufio.NewReader(src)
+	}
+	return rt.stdinBuf
+}
+
+func (rt *Runtime) effectiveWiring(nodeWiring *WiringCtx) *WiringCtx {
+	if rt.activeWiring != nil {
+		return rt.activeWiring
+	}
+	return nodeWiring
+}
+
 func (rt *Runtime) allocID() uint64 {
 	rt.nextID++
 	return rt.nextID
@@ -81,6 +132,9 @@ func (rt *Runtime) allocID() uint64 {
 
 // RunEntry finds and runs the specified entry (or default/prod/first entry if empty).
 func (rt *Runtime) RunEntry(entryName string) (Value, error) {
+	if rt.initErr != nil {
+		return nil, rt.initErr
+	}
 	if len(rt.Entries) == 0 {
 		return nil, fmt.Errorf("program has no `entry` declaration")
 	}
@@ -113,6 +167,11 @@ func (rt *Runtime) RunEntry(entryName string) (Value, error) {
 	}
 
 	wiring := newWiringCtx()
+	prevWiring := rt.activeWiring
+	rt.activeWiring = wiring
+	defer func() {
+		rt.activeWiring = prevWiring
+	}()
 
 	// Evaluate wiring overrides (e.g. `io = mock_io`, `cnt = new cnt`)
 	for _, w := range target.Wiring {
@@ -149,6 +208,16 @@ func (rt *Runtime) evalWiringExpr(expr ast.Expr, wiring *WiringCtx) (*NodeInstan
 				return nil, err
 			}
 			return rt.resolveNamedNode(id.Name, true, args, wiring)
+		case *ast.MemberExpr:
+			val, err := rt.evalNewExpr(e, nil, nil, wiring)
+			if err != nil {
+				return nil, err
+			}
+			inst, ok := val.(*NodeInstance)
+			if !ok {
+				return nil, fmt.Errorf("wiring `new` target did not produce a Node")
+			}
+			return inst, nil
 		default:
 			return nil, fmt.Errorf("invalid `new` expression in entry wiring")
 		}
@@ -417,40 +486,98 @@ func extractSlotValue(val Value, slot *LazySlot) (Value, error) {
 
 func (rt *Runtime) evalUsingItem(u *ast.UsingItem, owner *NodeInstance) (Value, error) {
 	// Special handling when `using` directly instantiates a named def (respects `isNew` & `entry` wiring).
+	w := rt.effectiveWiring(owner.Wiring)
 	switch e := u.Expr.(type) {
 	case *ast.Ident:
-		// Check if it's an entry override or known def first (unless shadowed by param/earlier slot).
-		if _, isParam := owner.Params[e.Name]; !isParam {
-			if _, isSlot := owner.Slots[e.Name]; !isSlot || isSelfBinding(u, e.Name) {
-				if isKnownDefOrOverride(rt, e.Name, owner.Wiring) {
-					return rt.resolveNamedNode(e.Name, u.IsNew, nil, owner.Wiring)
-				}
+		skipOwnerSlot := isSelfBinding(u, e.Name)
+		if !hasLexicalBinding(owner, e.Name, skipOwnerSlot) {
+			if isKnownDefOrOverride(rt, e.Name, w) {
+				return rt.resolveNamedNode(e.Name, u.IsNew, nil, w)
+			}
+		} else if skipOwnerSlot {
+			if nested, parent := lookupLexicalNestedDef(owner, e.Name, true); nested != nil {
+				return rt.instantiateUserDef(nested, parent, nil, u.IsNew, w)
 			}
 		}
 	case *ast.CallExpr:
 		if id, ok := e.Callee.(*ast.Ident); ok {
-			if _, isParam := owner.Params[id.Name]; !isParam {
-				if _, isSlot := owner.Slots[id.Name]; !isSlot {
-					if isKnownDefOrOverride(rt, id.Name, owner.Wiring) {
-						args, err := rt.evalExprList(e.Args, owner, nil, owner.Wiring)
-						if err != nil {
-							return nil, err
-						}
-						return rt.resolveNamedNode(id.Name, u.IsNew, args, owner.Wiring)
+			skipOwnerSlot := isSelfBinding(u, id.Name)
+			if !hasLexicalBinding(owner, id.Name, skipOwnerSlot) {
+				if isKnownDefOrOverride(rt, id.Name, w) {
+					args, err := rt.evalExprList(e.Args, owner, nil, w)
+					if err != nil {
+						return nil, err
 					}
+					return rt.resolveNamedNode(id.Name, u.IsNew, args, w)
+				}
+			} else if skipOwnerSlot {
+				if nested, parent := lookupLexicalNestedDef(owner, id.Name, true); nested != nil {
+					args, err := rt.evalExprList(e.Args, owner, nil, w)
+					if err != nil {
+						return nil, err
+					}
+					return rt.instantiateUserDef(nested, parent, args, u.IsNew, w)
 				}
 			}
 		}
 	}
 
 	if u.IsNew {
-		return rt.evalExpr(&ast.NewExpr{Pos: u.Pos, Expr: u.Expr}, owner, nil, owner.Wiring)
+		return rt.evalExpr(&ast.NewExpr{Pos: u.Pos, Expr: u.Expr}, owner, nil, w)
 	}
-	return rt.evalExpr(u.Expr, owner, nil, owner.Wiring)
+	return rt.evalExpr(u.Expr, owner, nil, w)
+}
+
+func hasLexicalBinding(owner *NodeInstance, name string, skipOwnerSlot bool) bool {
+	for cur := owner; cur != nil; cur = cur.Parent {
+		if _, ok := cur.Params[name]; ok {
+			return true
+		}
+		if !(skipOwnerSlot && cur == owner) {
+			if _, ok := cur.Slots[name]; ok {
+				return true
+			}
+		}
+		if _, ok := cur.States[name]; ok {
+			return true
+		}
+		if _, ok := cur.NestedDefs[name]; ok {
+			return true
+		}
+		if cur == owner && name == "self" {
+			return true
+		}
+	}
+	return false
+}
+
+func lookupLexicalNestedDef(owner *NodeInstance, name string, skipOwnerSlot bool) (*ast.DefDecl, *NodeInstance) {
+	for cur := owner; cur != nil; cur = cur.Parent {
+		if _, ok := cur.Params[name]; ok {
+			return nil, nil
+		}
+		if !(skipOwnerSlot && cur == owner) {
+			if _, ok := cur.Slots[name]; ok {
+				return nil, nil
+			}
+		}
+		if _, ok := cur.States[name]; ok {
+			return nil, nil
+		}
+		if nested, ok := cur.NestedDefs[name]; ok {
+			return nested, cur
+		}
+	}
+	return nil, nil
 }
 
 func isSelfBinding(u *ast.UsingItem, name string) bool {
-	return !u.IsTuple && len(u.Names) == 1 && u.Names[0] == name
+	for _, n := range u.Names {
+		if n == name {
+			return true
+		}
+	}
+	return false
 }
 
 func isKnownDefOrOverride(rt *Runtime, name string, wiring *WiringCtx) bool {
@@ -488,6 +615,11 @@ func (rt *Runtime) makeCycleError(target string) *CycleError {
 
 // triggerValue applies `:` (or `:(args)`) to a LazySlot, DefRefVal, or NodeInstance.
 func (rt *Runtime) triggerValue(v Value, args []Value) (Value, error) {
+	return rt.triggerValueWithWiring(v, args, rt.activeWiring)
+}
+
+func (rt *Runtime) triggerValueWithWiring(v Value, args []Value, wiring *WiringCtx) (Value, error) {
+	w := rt.effectiveWiring(wiring)
 	// If it's a lazy slot, force it first!
 	if slot, ok := v.(*LazySlot); ok {
 		forced, err := rt.forceSlot(slot)
@@ -499,13 +631,17 @@ func (rt *Runtime) triggerValue(v Value, args []Value) (Value, error) {
 		case *NodeInstance:
 			return rt.triggerNode(inner, args)
 		case *DefRefVal:
-			node, err := rt.instantiateRef(inner, nil, false, slot.Shared.Owner.Wiring)
+			sw := w
+			if sw == nil {
+				sw = slot.Shared.Owner.Wiring
+			}
+			node, err := rt.instantiateRef(inner, nil, false, sw)
 			if err != nil {
 				return nil, err
 			}
 			return rt.triggerNode(node, args)
 		case *LazySlot:
-			return rt.triggerValue(inner, args)
+			return rt.triggerValueWithWiring(inner, args, w)
 		default:
 			if len(args) > 0 {
 				return nil, fmt.Errorf("cannot trigger %s with %d arguments", inner.TypeName(), len(args))
@@ -515,7 +651,7 @@ func (rt *Runtime) triggerValue(v Value, args []Value) (Value, error) {
 	}
 
 	if ref, ok := v.(*DefRefVal); ok {
-		node, err := rt.instantiateRef(ref, nil, false, nil)
+		node, err := rt.instantiateRef(ref, nil, false, w)
 		if err != nil {
 			return nil, err
 		}
@@ -532,6 +668,11 @@ func (rt *Runtime) triggerValue(v Value, args []Value) (Value, error) {
 func (rt *Runtime) instantiateRef(ref *DefRefVal, args []Value, isNew bool, wiring *WiringCtx) (*NodeInstance, error) {
 	if wiring == nil && ref.Parent != nil {
 		wiring = ref.Parent.Wiring
+	}
+	if !isNew && ref.Parent == nil && len(args) == 0 && wiring != nil {
+		if ov, ok := wiring.Overrides[ref.Name]; ok {
+			return ov, nil
+		}
 	}
 	if ref.Def != nil {
 		return rt.instantiateUserDef(ref.Def, ref.Parent, args, isNew, wiring)
@@ -652,7 +793,7 @@ func (rt *Runtime) execFn(node *NodeInstance, fn *ast.FnDecl, args []Value) (Val
 	for i, p := range fn.Params {
 		fnEnv[p] = args[i]
 	}
-	val, _, err := rt.evalBlock(fn.Body, node, fnEnv, node.Wiring)
+	val, _, err := rt.evalBlock(fn.Body, node, fnEnv, rt.effectiveWiring(node.Wiring))
 	return val, err
 }
 
@@ -866,7 +1007,7 @@ func (rt *Runtime) evalExpr(expr ast.Expr, node *NodeInstance, fnEnv map[string]
 		if err != nil {
 			return nil, err
 		}
-		return rt.triggerValue(rightVal, []Value{leftVal})
+		return rt.triggerValueWithWiring(rightVal, []Value{leftVal}, wiring)
 
 	case *ast.IfExpr:
 		val, _, err := rt.evalIfExpr(e, node, fnEnv, wiring)
@@ -899,7 +1040,7 @@ func (rt *Runtime) evalExpr(expr ast.Expr, node *NodeInstance, fnEnv map[string]
 		if err != nil {
 			return nil, err
 		}
-		return rt.triggerValue(targetVal, args)
+		return rt.triggerValueWithWiring(targetVal, args, wiring)
 
 	case *ast.MemberExpr:
 		targetVal, err := rt.evalExpr(e.Target, node, fnEnv, wiring)
@@ -942,6 +1083,51 @@ func (rt *Runtime) evalNewExpr(e *ast.NewExpr, node *NodeInstance, fnEnv map[str
 			return nil, err
 		}
 		return rt.instantiateRef(ref, args, true, wiring)
+	case *ast.MemberExpr:
+		targetVal, err := rt.evalExpr(inner.Target, node, fnEnv, wiring)
+		if err != nil {
+			return nil, err
+		}
+		args, err := rt.evalExprList(inner.Args, node, fnEnv, wiring)
+		if err != nil {
+			return nil, err
+		}
+		for {
+			slot, ok := targetVal.(*LazySlot)
+			if !ok {
+				break
+			}
+			forced, err := rt.forceSlot(slot)
+			if err != nil {
+				return nil, err
+			}
+			targetVal = forced
+		}
+		if ref, ok := targetVal.(*DefRefVal); ok {
+			inst, err := rt.instantiateRef(ref, nil, false, wiring)
+			if err != nil {
+				return nil, err
+			}
+			targetVal = inst
+		}
+		inst, ok := targetVal.(*NodeInstance)
+		if !ok {
+			return nil, fmt.Errorf("%s: `new` expects a def member on a Node, got %s", e.Pos, targetVal.TypeName())
+		}
+		w := inst.Wiring
+		if w == nil {
+			w = wiring
+		}
+		if inst.Builtin != nil {
+			if sub, ok := inst.Builtin.Nested[inner.Name]; ok {
+				return rt.instantiateBuiltinDef(sub, inst, args, true, w)
+			}
+			return nil, fmt.Errorf("%s: built-in def %q has no nested def %q for `new`", e.Pos, inst.Name, inner.Name)
+		}
+		if nestedDef, ok := inst.NestedDefs[inner.Name]; ok {
+			return rt.instantiateUserDef(nestedDef, inst, args, true, w)
+		}
+		return nil, fmt.Errorf("%s: def %q has no nested def %q for `new`", e.Pos, inst.Name, inner.Name)
 	default:
 		return nil, fmt.Errorf("%s: `new` must be followed by a def instantiation", e.Pos)
 	}
@@ -970,10 +1156,15 @@ func (rt *Runtime) evalMemberAccess(target Value, name string, args []Value, has
 	}
 
 	if inst, ok := target.(*NodeInstance); ok {
+		w := inst.Wiring
+		if w == nil {
+			w = wiring
+		}
+		w = rt.effectiveWiring(w)
 		// 1. Built-in node nested def or method
 		if inst.Builtin != nil {
 			if sub, ok := inst.Builtin.Nested[name]; ok {
-				return rt.instantiateBuiltinDef(sub, inst, args, false, inst.Wiring)
+				return rt.instantiateBuiltinDef(sub, inst, args, false, w)
 			}
 			if m, ok := inst.Builtin.Methods[name]; ok {
 				if inst.IsEffect {
@@ -986,7 +1177,7 @@ func (rt *Runtime) evalMemberAccess(target Value, name string, args []Value, has
 
 		// 2. User nested `def`: instantiates and returns UNFORCED node!
 		if nestedDef, ok := inst.NestedDefs[name]; ok {
-			return rt.instantiateUserDef(nestedDef, inst, args, false, inst.Wiring)
+			return rt.instantiateUserDef(nestedDef, inst, args, false, w)
 		}
 
 		// 3. User `fn` method: executes immediately!
@@ -1029,6 +1220,9 @@ func (rt *Runtime) lookupIdent(name string, node *NodeInstance, fnEnv map[string
 		}
 		if nested, ok := cur.NestedDefs[name]; ok {
 			return &DefRefVal{Name: nested.Name, Def: nested, Parent: cur}, nil
+		}
+		if cur == node && name == "self" {
+			return node, nil
 		}
 	}
 

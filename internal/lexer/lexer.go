@@ -2,6 +2,7 @@ package lexer
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -196,7 +197,7 @@ func (l *Lexer) Next() (token.Token, error) {
 	}
 
 	// Numbers
-	if unicode.IsDigit(r) {
+	if isDecDigit(r) {
 		return l.scanNumber(pos)
 	}
 
@@ -305,6 +306,7 @@ func (l *Lexer) scanStringSegment(startPos token.Pos, continuing bool) (token.To
 			if l.eof() {
 				return token.Token{}, fmt.Errorf("%s: unterminated escape in string", l.curPos())
 			}
+			escPos := l.curPos()
 			esc := l.advance()
 			switch esc {
 			case 'n':
@@ -321,6 +323,14 @@ func (l *Lexer) scanStringSegment(startPos token.Pos, continuing bool) (token.To
 				sb.WriteByte('{')
 			case '}':
 				sb.WriteByte('}')
+			case '0':
+				sb.WriteByte(0)
+			case 'u':
+				ur, err := l.scanUnicodeEscape(escPos)
+				if err != nil {
+					return token.Token{}, err
+				}
+				sb.WriteRune(ur)
 			default:
 				return token.Token{}, fmt.Errorf("%s: unknown escape sequence \\%c", l.curPos(), esc)
 			}
@@ -332,6 +342,36 @@ func (l *Lexer) scanStringSegment(startPos token.Pos, continuing bool) (token.To
 		sb.WriteRune(l.advance())
 	}
 	return token.Token{}, fmt.Errorf("%s: unterminated string literal", startPos)
+}
+
+func (l *Lexer) scanUnicodeEscape(escPos token.Pos) (rune, error) {
+	if l.eof() || l.peek() != '{' {
+		return 0, fmt.Errorf("%s: expected '{' after \\u escape", escPos)
+	}
+	l.advance() // consume '{'
+	var hexDigits strings.Builder
+	for !l.eof() {
+		r := l.peek()
+		if r == '}' {
+			l.advance() // consume '}'
+			if hexDigits.Len() == 0 {
+				return 0, fmt.Errorf("%s: empty unicode escape \\u{}", escPos)
+			}
+			code, err := strconv.ParseUint(hexDigits.String(), 16, 64)
+			if err != nil || code > utf8.MaxRune || !utf8.ValidRune(rune(code)) {
+				return 0, fmt.Errorf("%s: invalid unicode scalar value \\u{%s}", escPos, hexDigits.String())
+			}
+			return rune(code), nil
+		}
+		if r == '\n' || r == '"' {
+			return 0, fmt.Errorf("%s: unterminated unicode escape", escPos)
+		}
+		if !isHexDigit(r) {
+			return 0, fmt.Errorf("%s: invalid hex digit %q in unicode escape", l.curPos(), r)
+		}
+		hexDigits.WriteRune(l.advance())
+	}
+	return 0, fmt.Errorf("%s: unterminated unicode escape", escPos)
 }
 
 func (l *Lexer) scanIdent(startPos token.Pos) token.Token {
@@ -348,25 +388,136 @@ func (l *Lexer) scanIdent(startPos token.Pos) token.Token {
 }
 
 func (l *Lexer) scanNumber(startPos token.Pos) (token.Token, error) {
+	// Prefixed integer literals: 0x (hex), 0b (binary), 0o (octal)
+	if l.peek() == '0' {
+		next := l.peekNext()
+		var (
+			base       int
+			baseName   string
+			validDigit func(rune) bool
+		)
+		switch next {
+		case 'x', 'X':
+			base = 16
+			baseName = "hex"
+			validDigit = isHexDigit
+		case 'b', 'B':
+			base = 2
+			baseName = "binary"
+			validDigit = isBinDigit
+		case 'o', 'O':
+			base = 8
+			baseName = "octal"
+			validDigit = isOctDigit
+		}
+		if base != 0 {
+			l.advance() // '0'
+			l.advance() // prefix
+			var digits strings.Builder
+			for !l.eof() {
+				r := l.peek()
+				if validDigit(r) {
+					digits.WriteRune(l.advance())
+				} else if r == '_' {
+					l.advance()
+				} else {
+					break
+				}
+			}
+			if !l.eof() && isIdentPart(l.peek()) {
+				return token.Token{}, fmt.Errorf("%s: invalid digit %q in %s literal", l.curPos(), l.peek(), baseName)
+			}
+			if digits.Len() == 0 {
+				return token.Token{}, fmt.Errorf("%s: %s literal has no digits", startPos, baseName)
+			}
+			val, err := strconv.ParseInt(digits.String(), base, 64)
+			if err != nil {
+				return token.Token{}, fmt.Errorf("%s: invalid %s integer literal: %w", startPos, baseName, err)
+			}
+			// Normalize to base-10 string so parser.ParseInt(..., 10, 64) parses cleanly.
+			return token.Token{Type: token.INT, Literal: strconv.FormatInt(val, 10), Pos: startPos}, nil
+		}
+	}
+
 	var sb strings.Builder
 	isFloat := false
+
+	// Decimal integer part
 	for !l.eof() {
 		r := l.peek()
-		if unicode.IsDigit(r) {
+		if isDecDigit(r) {
 			sb.WriteRune(l.advance())
 		} else if r == '_' {
 			l.advance()
-		} else if r == '.' && !isFloat && unicode.IsDigit(l.peekNext()) {
-			isFloat = true
-			sb.WriteRune(l.advance())
 		} else {
 			break
 		}
 	}
+
+	// Optional fractional part: `.digits`
+	if !l.eof() && l.peek() == '.' && isDecDigit(l.peekNext()) {
+		isFloat = true
+		sb.WriteRune(l.advance()) // '.'
+		for !l.eof() {
+			r := l.peek()
+			if isDecDigit(r) {
+				sb.WriteRune(l.advance())
+			} else if r == '_' {
+				l.advance()
+			} else {
+				break
+			}
+		}
+	}
+
+	// Optional scientific exponent: `(e|E)[+|-]digits`
+	if !l.eof() && (l.peek() == 'e' || l.peek() == 'E') {
+		isFloat = true
+		sb.WriteRune(l.advance()) // 'e' or 'E'
+		if !l.eof() && (l.peek() == '+' || l.peek() == '-') {
+			sb.WriteRune(l.advance())
+		}
+		expDigits := 0
+		for !l.eof() {
+			r := l.peek()
+			if isDecDigit(r) {
+				sb.WriteRune(l.advance())
+				expDigits++
+			} else if r == '_' {
+				l.advance()
+			} else {
+				break
+			}
+		}
+		if expDigits == 0 {
+			return token.Token{}, fmt.Errorf("%s: float literal has no exponent digits", startPos)
+		}
+	}
+
+	if !l.eof() && isIdentPart(l.peek()) {
+		return token.Token{}, fmt.Errorf("%s: unexpected character %q in number literal", l.curPos(), l.peek())
+	}
+
 	if isFloat {
 		return token.Token{Type: token.FLOAT, Literal: sb.String(), Pos: startPos}, nil
 	}
 	return token.Token{Type: token.INT, Literal: sb.String(), Pos: startPos}, nil
+}
+
+func isDecDigit(r rune) bool {
+	return r >= '0' && r <= '9'
+}
+
+func isHexDigit(r rune) bool {
+	return (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')
+}
+
+func isBinDigit(r rune) bool {
+	return r == '0' || r == '1'
+}
+
+func isOctDigit(r rune) bool {
+	return r >= '0' && r <= '7'
 }
 
 func isIdentStart(r rune) bool {

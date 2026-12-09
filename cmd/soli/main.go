@@ -38,25 +38,31 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, `Soli %s — A Lazy Parameterized Singleton Graph Language
 
 Usage:
-  soli run [--entry <name>] [--stats] <file.soli>
+  soli run [--entry <name>] [--stats] <file.soli> [-- <args>...]
   soli check <file.soli>
   soli version
 
 Examples:
   soli run examples/fib.soli --stats
   soli run examples/di_mock.soli --entry test
+  soli run script.soli -- arg1 arg2
   soli check examples/qsort.soli
 `, version)
 }
 
 func cmdRun(args []string) int {
 	var (
-		entryName string
-		showStats bool
-		filePath  string
+		entryName  string
+		showStats  bool
+		filePath   string
+		scriptArgs []string
 	)
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		if a == "--" {
+			scriptArgs = args[i+1:]
+			break
+		}
 		switch {
 		case a == "--stats" || a == "-stats":
 			showStats = true
@@ -110,6 +116,7 @@ func cmdRun(args []string) int {
 
 	start := time.Now()
 	rt := eval.New(prog)
+	rt.Args = scriptArgs
 	_, err = rt.RunEntry(entryName)
 	elapsed := time.Since(start)
 	if err != nil {

@@ -1,0 +1,36 @@
+// Stateful test assertion collector.
+// Marked `effect def` so Soli's static checker prevents pure defs from depending on it.
+
+effect def testing {
+    state passed = 0
+    state failed = 0
+    state failures = []
+
+    fn check(cond, label) {
+        if cond {
+            passed = passed + 1
+            return true
+        }
+        failed = failed + 1
+        failures = failures:push("FAIL: {label}")
+        false
+    }
+
+    fn eq(got, want, label) {
+        if got == want {
+            passed = passed + 1
+            return true
+        }
+        failed = failed + 1
+        failures = failures:push("FAIL: {label}: got {got}, want {want}")
+        false
+    }
+
+    fn passed() { passed }
+    fn failed() { failed }
+    fn failures() { failures }
+
+    fn summary() {
+        "{passed} passed, {failed} failed"
+    }
+}

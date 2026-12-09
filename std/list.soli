@@ -1,0 +1,103 @@
+// Pure list algorithms implemented as lazy parameterized singletons.
+
+def list {
+    // Lazy parameterized singleton quicksort with single-pass tuple destructuring.
+    def qsort(xs)(
+        using xs:uncons()                   -> (pivot, rest);
+        using partition(lt(pivot:)):(rest:) -> (smaller, bigger);
+        using qsort(smaller:)               -> left;
+        using qsort(bigger:)                -> right;
+    ) {
+        def lt(p) {
+            fn :(x) { x < p }
+        }
+
+        fn : {
+            if xs:len() <= 1 { return xs }
+            concat:(left:, [pivot:], right:)
+        }
+    }
+
+    // Deduplicate elements while preserving first-occurrence order.
+    def unique(xs)(
+        using xs:uncons()          -> (h, t);
+        using filter(neq(h:)):(t:) -> rest;
+        using unique(rest:)        -> tail_uniq;
+    ) {
+        def neq(v) {
+            fn :(x) { x != v }
+        }
+
+        fn : {
+            if xs:is_empty() { return [] }
+            concat:([h:], tail_uniq:)
+        }
+    }
+
+    // Flatten one level of nested lists.
+    def flatten(xs)(
+        using xs:uncons() -> (h, t);
+        using flatten(t:) -> rest;
+    ) {
+        fn : {
+            if xs:is_empty() { return [] }
+            if type_of:(h:) == "List" {
+                return concat:(h:, rest:)
+            }
+            concat:([h:], rest:)
+        }
+    }
+
+    // Insert `sep` between consecutive elements of `xs`.
+    def intersperse(sep, xs)(
+        using xs:uncons()          -> (h, t);
+        using intersperse(sep, t:) -> rest;
+    ) {
+        fn : {
+            if xs:len() <= 1 { return xs }
+            concat:([h:, sep], rest:)
+        }
+    }
+
+    // Build an integer range [start, end) advancing by `step` (positive or negative).
+    def range_step(start, end, step)(
+        using range_step(start + step, end, step) -> rest;
+    ) {
+        fn : {
+            if step == 0 { return [] }
+            if step > 0 && start >= end { return [] }
+            if step < 0 && start <= end { return [] }
+            concat:([start], rest:)
+        }
+    }
+
+    // Pair each element with its 0-based index as (index, element) tuples.
+    def zip_index(xs)(
+        using new go(0, xs) -> pairs;
+    ) {
+        def go(i, ys)(
+            using ys:uncons()       -> (h, t);
+            using new go(i + 1, t:) -> rest;
+        ) {
+            fn : {
+                if ys:is_empty() { return [] }
+                concat:([(i, h:)], rest:)
+            }
+        }
+
+        fn : { pairs: }
+    }
+
+    // Count element occurrences into an immutable record keyed by to_str:(elem).
+    def frequencies(xs) {
+        def count_step {
+            fn :(acc, x) {
+                acc:set(to_str:(x), acc:get_or(to_str:(x), 0) + 1)
+            }
+        }
+
+        fn : {
+            xs |> fold(#{}, count_step)
+        }
+    }
+}

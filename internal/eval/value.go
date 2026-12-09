@@ -58,7 +58,7 @@ func (i IntVal) Equal(o Value) bool {
 	case IntVal:
 		return i.V == ov.V
 	case FloatVal:
-		return float64(i.V) == ov.V
+		return intEqualFloat(i.V, ov.V)
 	}
 	return false
 }
@@ -69,6 +69,13 @@ type FloatVal struct{ V float64 }
 func (FloatVal) TypeName() string  { return "Float" }
 func (f FloatVal) Display() string { return strconv.FormatFloat(f.V, 'g', -1, 64) }
 func (f FloatVal) CanonicalKey() (string, bool) {
+	if math.IsNaN(f.V) {
+		return "F:nan", true
+	}
+	if f.V == 0 {
+		// Normalize -0.0 and +0.0 to the same canonical key.
+		return "F:0000000000000000", true
+	}
 	return fmt.Sprintf("F:%016x", math.Float64bits(f.V)), true
 }
 func (f FloatVal) Equal(o Value) bool {
@@ -76,7 +83,7 @@ func (f FloatVal) Equal(o Value) bool {
 	case FloatVal:
 		return f.V == ov.V
 	case IntVal:
-		return f.V == float64(ov.V)
+		return intEqualFloat(ov.V, f.V)
 	}
 	return false
 }
@@ -123,10 +130,22 @@ func (l *ListVal) CanonicalKey() (string, bool) {
 }
 func (l *ListVal) Equal(o Value) bool {
 	ov, ok := o.(*ListVal)
-	if !ok || len(l.Elems) != len(ov.Elems) {
+	if !ok {
+		return false
+	}
+	if l == nil || ov == nil {
+		return l == ov
+	}
+	if len(l.Elems) != len(ov.Elems) {
 		return false
 	}
 	for i := range l.Elems {
+		if l.Elems[i] == nil || ov.Elems[i] == nil {
+			if l.Elems[i] != ov.Elems[i] {
+				return false
+			}
+			continue
+		}
 		if !l.Elems[i].Equal(ov.Elems[i]) {
 			return false
 		}
@@ -163,10 +182,22 @@ func (t *TupleVal) CanonicalKey() (string, bool) {
 }
 func (t *TupleVal) Equal(o Value) bool {
 	ov, ok := o.(*TupleVal)
-	if !ok || len(t.Elems) != len(ov.Elems) {
+	if !ok {
+		return false
+	}
+	if t == nil || ov == nil {
+		return t == ov
+	}
+	if len(t.Elems) != len(ov.Elems) {
 		return false
 	}
 	for i := range t.Elems {
+		if t.Elems[i] == nil || ov.Elems[i] == nil {
+			if t.Elems[i] != ov.Elems[i] {
+				return false
+			}
+			continue
+		}
 		if !t.Elems[i].Equal(ov.Elems[i]) {
 			return false
 		}
@@ -213,12 +244,27 @@ func (r *RecordVal) CanonicalKey() (string, bool) {
 }
 func (r *RecordVal) Equal(o Value) bool {
 	ov, ok := o.(*RecordVal)
-	if !ok || len(r.Fields) != len(ov.Fields) {
+	if !ok {
+		return false
+	}
+	if r == nil || ov == nil {
+		return r == ov
+	}
+	if len(r.Fields) != len(ov.Fields) {
 		return false
 	}
 	for k, v := range r.Fields {
 		ovv, exists := ov.Fields[k]
-		if !exists || !v.Equal(ovv) {
+		if !exists {
+			return false
+		}
+		if v == nil || ovv == nil {
+			if v != ovv {
+				return false
+			}
+			continue
+		}
+		if !v.Equal(ovv) {
 			return false
 		}
 	}
@@ -345,15 +391,34 @@ type DefRefVal struct {
 func (*DefRefVal) TypeName() string  { return "Def" }
 func (d *DefRefVal) Display() string { return fmt.Sprintf("<blueprint %s>", d.Name) }
 func (d *DefRefVal) CanonicalKey() (string, bool) {
+	if d.Parent != nil {
+		pk, ok := d.Parent.CanonicalKey()
+		if !ok {
+			return "", false
+		}
+		return "BDEF:" + pk + ":" + d.Name, true
+	}
 	return "BDEF:" + d.Name, true
 }
 func (d *DefRefVal) Equal(o Value) bool {
 	ov, ok := o.(*DefRefVal)
-	return ok && d.Name == ov.Name && d.Def == ov.Def && d.Builtin == ov.Builtin
+	if !ok || d.Name != ov.Name || d.Def != ov.Def || d.Builtin != ov.Builtin {
+		return false
+	}
+	if d.Parent == nil && ov.Parent == nil {
+		return true
+	}
+	if d.Parent == nil || ov.Parent == nil {
+		return false
+	}
+	return d.Parent.Equal(ov.Parent)
 }
 
 // IsTruthy defines Soli's truthiness (strict: only Bool false and Nil are false).
 func IsTruthy(v Value) bool {
+	if v == nil {
+		return false
+	}
 	switch x := v.(type) {
 	case BoolVal:
 		return x.V
@@ -362,4 +427,145 @@ func IsTruthy(v Value) bool {
 	default:
 		return true
 	}
+}
+
+const (
+	minInt64Float        = -9223372036854775808.0 // -2^63 (exact in float64)
+	maxInt64PlusOneFloat = 9223372036854775808.0  // +2^63 (exact in float64)
+)
+
+func intEqualFloat(i int64, f float64) bool {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return false
+	}
+	if f < minInt64Float || f >= maxInt64PlusOneFloat {
+		return false
+	}
+	if math.Trunc(f) != f {
+		return false
+	}
+	return i == int64(f)
+}
+
+func intCompareFloat(i int64, f float64) (int, error) {
+	if math.IsNaN(f) {
+		return 0, fmt.Errorf("cannot compare NaN")
+	}
+	if math.IsInf(f, 1) {
+		return -1, nil
+	}
+	if math.IsInf(f, -1) {
+		return 1, nil
+	}
+	if f < minInt64Float {
+		return 1, nil
+	}
+	if f >= maxInt64PlusOneFloat {
+		return -1, nil
+	}
+	tf := math.Trunc(f)
+	fi := int64(tf)
+	if i < fi {
+		return -1, nil
+	}
+	if i > fi {
+		return 1, nil
+	}
+	if f > tf {
+		return -1, nil
+	}
+	if f < tf {
+		return 1, nil
+	}
+	return 0, nil
+}
+
+// Compare orders two Soli values (-1, 0, or 1).
+// Supports Int, Float (including exact cross-comparison), Str, Bool (false < true),
+// and lexicographical ordering of List and Tuple values.
+func Compare(a, b Value) (int, error) {
+	if a == nil {
+		a = NilVal{}
+	}
+	if b == nil {
+		b = NilVal{}
+	}
+	switch av := a.(type) {
+	case IntVal:
+		switch bv := b.(type) {
+		case IntVal:
+			if av.V < bv.V {
+				return -1, nil
+			}
+			if av.V > bv.V {
+				return 1, nil
+			}
+			return 0, nil
+		case FloatVal:
+			return intCompareFloat(av.V, bv.V)
+		}
+	case FloatVal:
+		switch bv := b.(type) {
+		case IntVal:
+			c, err := intCompareFloat(bv.V, av.V)
+			return -c, err
+		case FloatVal:
+			if math.IsNaN(av.V) || math.IsNaN(bv.V) {
+				return 0, fmt.Errorf("cannot compare NaN")
+			}
+			if av.V < bv.V {
+				return -1, nil
+			}
+			if av.V > bv.V {
+				return 1, nil
+			}
+			return 0, nil
+		}
+	case StrVal:
+		if bv, ok := b.(StrVal); ok {
+			return strings.Compare(av.V, bv.V), nil
+		}
+	case BoolVal:
+		if bv, ok := b.(BoolVal); ok {
+			if !av.V && bv.V {
+				return -1, nil
+			}
+			if av.V && !bv.V {
+				return 1, nil
+			}
+			return 0, nil
+		}
+	case *ListVal:
+		if bv, ok := b.(*ListVal); ok {
+			return compareSlice(av.Elems, bv.Elems)
+		}
+	case *TupleVal:
+		if bv, ok := b.(*TupleVal); ok {
+			return compareSlice(av.Elems, bv.Elems)
+		}
+	}
+	return 0, fmt.Errorf("cannot compare %s and %s", a.TypeName(), b.TypeName())
+}
+
+func compareSlice(a, b []Value) (int, error) {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	for i := 0; i < n; i++ {
+		c, err := Compare(a[i], b[i])
+		if err != nil {
+			return 0, err
+		}
+		if c != 0 {
+			return c, nil
+		}
+	}
+	if len(a) < len(b) {
+		return -1, nil
+	}
+	if len(a) > len(b) {
+		return 1, nil
+	}
+	return 0, nil
 }

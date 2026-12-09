@@ -1,0 +1,125 @@
+// Soli Standard Library Showcase:
+// Demonstrates math, list, str, stream, option, result, and effect def testing.
+
+def double {
+    fn :(x) { x * 2 }
+}
+
+def is_even {
+    fn :(x) { x % 2 == 0 }
+}
+
+def add(k) {
+    fn :(x) { x + k }
+}
+
+def positive_only {
+    fn :(x) {
+        if x > 0 { option:some(x) } else { option:none() }
+    }
+}
+
+def safe_div(denom) {
+    fn :(num) {
+        if denom == 0 {
+            result:err("division by zero")
+        } else {
+            result:ok(num / denom)
+        }
+    }
+}
+
+def annotate_err {
+    fn :(e) { "error: {e}" }
+}
+
+effect def main(
+    using io;
+    using testing;
+
+    // math: memoized parameterized singletons
+    using math:gcd(48, 18)                                       -> g;
+    using math:lcm(12, 18)                                       -> l;
+    using math:fact(10)                                          -> f10;
+    using math:fib(30)                                           -> fib30;
+    using math:is_prime(97)                                      -> p97;
+
+    // list: lazy parameterized singletons
+    using list:qsort([5, 2, 8, 1, 9, 2])                         -> sorted;
+    using list:unique([3, 1, 3, 2, 1, 4])                        -> uniq;
+    using list:flatten([[1, 2], [3], [4, 5]])                    -> flat;
+    using list:intersperse("-", ["a", "b", "c"])                 -> spread;
+    using list:range_step(0, 10, 2)                              -> stepped;
+    using list:zip_index(["x", "y", "z"])                        -> indexed;
+    using list:frequencies(["go", "soli", "go", "soli", "soli"]) -> freqs;
+
+    // str: Unicode-aware string helpers
+    using str:join(", ", ["soli", "is", "lazy"])                 -> joined_str;
+    using str:lines("one\ntwo\nthree")                           -> line_list;
+    using str:words("  lazy   singleton\tgraph ")                -> word_list;
+    using str:is_blank(" \t\n")                                  -> blank_flag;
+    using str:pad_left("42", 5, "0")                             -> padded_l;
+    using str:pad_right("hi", 5, ".")                            -> padded_r;
+    using str:reverse("soli")                                    -> rev;
+    using str:capitalize("sOLI")                                 -> cap;
+
+    // stream: infinite lazy streams via `using new`
+    using new stream:nats(1)                                     -> nats;
+    using new stream:fibs()                                      -> fibs;
+    using stream:take(10, fibs)                                  -> first10_fibs;
+    using stream:take(5, stream:drop(10, nats))                  -> shifted;
+    using stream:take(5, stream:map(double, stream:filter(is_even, nats))) -> even_doubles;
+    using stream:take(3, stream:const_stream("ok"))              -> consts;
+
+    // option & result: immutable tagged record pipelines
+    using option:and_then(option:map(option:some(21), double), positive_only) -> opt_ok;
+    using option:and_then(option:some(-5), positive_only)                     -> opt_none;
+    using result:map(result:and_then(result:ok(20), safe_div(4)), add(5))     -> res_ok;
+    using result:map_err(result:and_then(result:ok(20), safe_div(0)), annotate_err) -> res_err;
+) {
+    fn : {
+        io:println("=== math ==="):
+        io:println("pi={math:pi()}, gcd(48,18)={g:}, lcm(12,18)={l:}, fact(10)={f10:}, fib(30)={fib30:}, prime(97)={p97:}"):
+        io:println("sign(-7)={math:sign(-7)}, lerp(0,10,0.25)={math:lerp(0.0, 10.0, 0.25)}, sum_to(100)={math:sum_to(100)}"):
+
+        io:println("=== list ==="):
+        io:println("qsort={sorted:}, unique={uniq:}, flatten={flat:}"):
+        io:println("intersperse={spread:}, range_step={stepped:}, zip_index={indexed:}"):
+        io:println("frequencies={freqs:}"):
+
+        io:println("=== str ==="):
+        io:println("join={joined_str:}, words={word_list:}"):
+        io:println("lines={line_list:}, blank={blank_flag:}"):
+        io:println("pad_left={padded_l:}, pad_right={padded_r:}, reverse={rev:}, capitalize={cap:}"):
+
+        io:println("=== stream ==="):
+        io:println("fibs(10)={first10_fibs:}"):
+        io:println("drop(10, nats)={shifted:}"):
+        io:println("even*2={even_doubles:}, const={consts:}"):
+
+        io:println("=== option & result ==="):
+        io:println("opt_ok={option:unwrap_or(opt_ok:, 0)}, opt_none={option:unwrap_or(opt_none:, -1)}"):
+        io:println("res_ok={result:unwrap_or(res_ok:, -1)}, res_err={res_err:.error}"):
+
+        testing:eq(g:, 6, "gcd(48, 18)")
+        testing:eq(l:, 36, "lcm(12, 18)")
+        testing:eq(f10:, 3628800, "fact(10)")
+        testing:eq(fib30:, 832040, "fib(30)")
+        testing:check(p97:, "is_prime(97)")
+        testing:eq(sorted:, [1, 2, 2, 5, 8, 9], "qsort")
+        testing:eq(uniq:, [3, 1, 2, 4], "unique")
+        testing:eq(flat:, [1, 2, 3, 4, 5], "flatten")
+        testing:eq(first10_fibs:, [0, 1, 1, 2, 3, 5, 8, 13, 21, 34], "stream fibs")
+        testing:eq(even_doubles:, [4, 8, 12, 16, 20], "stream map+filter")
+        testing:eq(option:unwrap_or(opt_ok:, 0), 42, "option pipeline")
+        testing:check(option:is_none(opt_none:), "option none")
+        testing:eq(result:unwrap_or(res_ok:, 0), 10, "result ok pipeline")
+        testing:check(result:is_err(res_err:), "result err")
+        testing:eq(res_err:.error, "error: division by zero", "result map_err")
+
+        io:println("=== testing ==="):
+        io:println(testing:summary()):
+    }
+}
+
+entry prod main(io = io, testing = new testing):

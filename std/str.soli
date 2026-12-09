@@ -1,0 +1,58 @@
+// Pure Unicode-aware string utilities.
+
+def str {
+    def not_empty {
+        fn :(part) { !part:is_empty() }
+    }
+
+    fn join(sep, xs) {
+        xs:join(sep)
+    }
+
+    fn lines(s) {
+        if s:is_empty() { return [] }
+        s:replace("\r\n", "\n"):trim_suffix("\n"):split("\n")
+    }
+
+    fn words(s) {
+        s:replace("\r", " "):replace("\n", " "):replace("\t", " "):split(" ") |> filter(not_empty)
+    }
+
+    fn is_blank(s) {
+        s:trim():is_empty()
+    }
+
+    def pad_left(s, width, ch)(
+        using width - s:len() -> need;
+    ) {
+        fn : {
+            if need: <= 0 || ch:is_empty() { return s }
+            ch:repeat(need:):slice(0, need:) + s
+        }
+    }
+
+    def pad_right(s, width, ch)(
+        using width - s:len() -> need;
+    ) {
+        fn : {
+            if need: <= 0 || ch:is_empty() { return s }
+            s + ch:repeat(need:):slice(0, need:)
+        }
+    }
+
+    def reverse(s)(
+        using s:chars():reverse():join("") -> rev;
+    ) {
+        fn : { rev: }
+    }
+
+    def capitalize(s)(
+        using s:slice(0, 1):upper()       -> first;
+        using s:slice(1, s:len()):lower() -> rest;
+    ) {
+        fn : {
+            if s:is_empty() { return "" }
+            first: + rest:
+        }
+    }
+}
