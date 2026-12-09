@@ -1,0 +1,28 @@
+// Infinite lazy stream via `using new` (call-by-need without global retention)
+
+def nats(n)(
+    using new nats(n + 1) -> next;
+) {
+    fn head() { n }
+    fn tail() { next }
+}
+
+def take(k, stream)(
+    using new take(k - 1, stream:tail()) -> rest;
+) {
+    fn : {
+        if k <= 0 { return [] }
+        concat:([stream:head()], rest:)
+    }
+}
+
+effect def main(
+    using io;
+    using take(10, nats(1)) -> first_ten;
+) {
+    fn : {
+        io:println("nats = {first_ten:}"):
+    }
+}
+
+entry prod main(io = io):

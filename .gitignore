@@ -1,0 +1,19 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Build artifacts
+/bin/
+/dist/
+/build/
+/target/
+*.exe
+
+# Node / Python / Go caches
+node_modules/
+__pycache__/
+*.pyc
+.venv/
+coverage.out
