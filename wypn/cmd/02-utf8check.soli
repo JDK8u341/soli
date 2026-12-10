@@ -1,0 +1,41 @@
+// Challenge #02: Strict RFC 3629 UTF-8 Validator & Sanitizer (`utf8check`)
+// Pure `utf8x` DFA state transitions driven by thin `effect[IO, Sys]` TCO streaming loop.
+import "../lib/coreio.soli"
+import "../lib/utf8x.soli"
+
+effect[IO, Sys] def utf8check(
+    using io;
+    using sys;
+    using coreio;
+    using utf8x;
+) {
+    fn loop(chunk_sz, s) {
+        let chunk = io:read_bytes(chunk_sz):
+        if chunk:len() == 0 {
+            return s
+        }
+        let step = utf8x:feed_chunk(s, chunk)
+        let out = step:second()
+        if out:len() > 0 {
+            io:write_bytes(out):
+        }
+        self:loop(chunk_sz, step:first())
+    }
+
+    fn : {
+        let s1 = self:loop(coreio:chunk_size(), utf8x:init_state())
+        let fin = utf8x:finish(s1)
+        let s_end = fin:first()
+        let tail = fin:second()
+        if tail:len() > 0 {
+            io:write_bytes(tail):
+        }
+        io:flush():
+        io:eprintln("bytes={s_end.bytes} chars={s_end.chars} lines={s_end.lines} invalid={s_end.invalid}"):
+        if s_end.invalid > 0 {
+            sys:exit(1):
+        }
+    }
+}
+
+entry prod utf8check(io = io, sys = sys):

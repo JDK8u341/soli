@@ -16,7 +16,7 @@ def take(k, stream)(
     }
 }
 
-effect def main(
+effect[IO] def main(
     using io;
     using take(10, nats(1)) -> first_ten;
 ) {

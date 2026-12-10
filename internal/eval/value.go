@@ -1,6 +1,7 @@
 package eval
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"sort"
@@ -524,6 +525,10 @@ func Compare(a, b Value) (int, error) {
 	case StrVal:
 		if bv, ok := b.(StrVal); ok {
 			return strings.Compare(av.V, bv.V), nil
+		}
+	case *BytesVal:
+		if bv, ok := b.(*BytesVal); ok {
+			return bytes.Compare(av.Data, bv.Data), nil
 		}
 	case BoolVal:
 		if bv, ok := b.(BoolVal); ok {

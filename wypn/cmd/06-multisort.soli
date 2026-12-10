@@ -1,0 +1,413 @@
+// Challenge #06: Stable Multi-Key Comparator & Deduplication Sorter (`multisort`)
+// Pure key-spec & key-conversion logic + pure `sortx` + exact `effect[IO, Env, FS, Sys]` CLI.
+import "../lib/coreio.soli"
+import "../lib/sortx.soli"
+
+// 100% PURE key parsing & conversion helpers
+def multisort_pure {
+    fn scan_uint(bs, pos, n, acc, saw) {
+        if pos >= n { return (acc, pos, saw) }
+        let b = bs:get(pos)
+        if b >= 0x30 && b <= 0x39 {
+            return self:scan_uint(bs, pos + 1, n, acc * 10 + (b - 0x30), true)
+        }
+        (acc, pos, saw)
+    }
+
+    fn scan_mods(bs, pos, n, has_mods, mod_n, mod_g, mod_r, mod_f, s) {
+        if pos >= n {
+            if mod_n && mod_g {
+                return #{ tag = "err", error = "cannot combine n and g in -k {s}" }
+            }
+            return #{ tag = "ok", has_mods = has_mods, num = mod_n, gen = mod_g, rev = mod_r, fold = mod_f }
+        }
+        let b = bs:get(pos)
+        if b == 0x6E { return self:scan_mods(bs, pos + 1, n, true, true, mod_g, mod_r, mod_f, s) }
+        if b == 0x67 { return self:scan_mods(bs, pos + 1, n, true, mod_n, true, mod_r, mod_f, s) }
+        if b == 0x72 { return self:scan_mods(bs, pos + 1, n, true, mod_n, mod_g, true, mod_f, s) }
+        if b == 0x66 { return self:scan_mods(bs, pos + 1, n, true, mod_n, mod_g, mod_r, true, s) }
+        #{ tag = "err", error = "unknown -k modifier in {s}" }
+    }
+
+    fn parse_key_spec(s) {
+        let bs = bytes_from_str:(s)
+        let n = bs:len()
+        if n == 0 { return #{ tag = "err", error = "empty -k spec" } }
+        let st = self:scan_uint(bs, 0, n, 0, false)
+        let start_num = st:get(0)
+        let pos1 = st:get(1)
+        if !st:get(2) || start_num <= 0 {
+            return #{ tag = "err", error = "invalid -k start field in {s}" }
+        }
+        let end_info = if pos1 < n && bs:get(pos1) == 0x2C {
+            let ed = self:scan_uint(bs, pos1 + 1, n, 0, false)
+            if !ed:get(2) || ed:get(0) < start_num {
+                return #{ tag = "err", error = "invalid -k end field in {s}" }
+            }
+            (ed:get(0), ed:get(1))
+        } else {
+            (start_num, pos1)
+        }
+        let mods = self:scan_mods(bs, end_info:second(), n, false, false, false, false, false, s)
+        if mods.tag == "err" { return mods }
+        #{
+            tag = "ok",
+            start = start_num,
+            end = end_info:first(),
+            has_mods = mods.has_mods,
+            num = mods.num,
+            gen = mods.gen,
+            rev = mods.rev,
+            fold = mods.fold
+        }
+    }
+
+    fn has_upper(bs, i, n) {
+        if i >= n { return false }
+        let b = bs:get(i)
+        if b >= 0x41 && b <= 0x5A { return true }
+        self:has_upper(bs, i + 1, n)
+    }
+
+    fn fold_ascii(bs) {
+        let n = bs:len()
+        if !self:has_upper(bs, 0, n) { return bs }
+        run_st {
+            let out = st:bytes(n):
+            self:fold_loop(bs, 0, n, out)
+            out:to_bytes()
+        }
+    }
+
+    fn fold_loop(bs, i, n, out) {
+        if i >= n { return nil }
+        let b = bs:get(i)
+        out:push_byte(if b >= 0x41 && b <= 0x5A { b + 32 } else { b })
+        self:fold_loop(bs, i + 1, n, out)
+    }
+
+    fn convert_key(raw, is_num, is_gen, is_fold) {
+        if is_num {
+            let r = parse_int:(raw)
+            return if r.tag == "ok" { r.value } else { 0 }
+        }
+        if is_gen {
+            let r = parse_float:(raw)
+            if r.tag == "ok" {
+                let f = r.value
+                if f:is_nan() { return (0, 0.0) }
+                if f == 0.0 { return (1, 0.0) }
+                return (1, f)
+            }
+            return (1, 0.0)
+        }
+        if is_fold { return self:fold_ascii(raw) }
+        raw
+    }
+
+    fn skip_ws(line, pos, n) {
+        if pos >= n { return pos }
+        let b = line:get(pos)
+        if b != 0x20 && b != 0x09 { return pos }
+        self:skip_ws(line, pos + 1, n)
+    }
+
+    fn scan_word(line, pos, n) {
+        if pos >= n { return pos }
+        let b = line:get(pos)
+        if b == 0x20 || b == 0x09 { return pos }
+        self:scan_word(line, pos + 1, n)
+    }
+}
+
+effect[IO, FS, ST] def multisort_st(
+    using io;
+    using fs;
+    using st;
+    using multisort_pure;
+    using sortx;
+    using sortx_st;
+) {
+    fn read_next(fh, sz) {
+        if fh:is_nil() { return io:read_bytes(sz): }
+        fh:read_bytes(sz)
+    }
+
+    fn split_sep(line, n, sep_byte, pos, out) {
+        let idx = line:index_of(sep_byte, pos)
+        if idx < 0 {
+            out:push(line:slice(pos, n))
+            return nil
+        }
+        out:push(line:slice(pos, idx))
+        self:split_sep(line, n, sep_byte, idx + 1, out)
+    }
+
+    fn split_ws(line, n, pos, out) {
+        let start = multisort_pure:skip_ws(line, pos, n)
+        if start >= n { return nil }
+        let end = multisort_pure:scan_word(line, start, n)
+        out:push(line:slice(start, end))
+        self:split_ws(line, n, end, out)
+    }
+
+    fn split_fields(line, has_sep, sep_byte, out) {
+        out:clear()
+        let n = line:len()
+        if has_sep {
+            return self:split_sep(line, n, sep_byte, 0, out)
+        }
+        self:split_ws(line, n, 0, out)
+    }
+
+    fn join_fields(fields_buf, fi, hi, start_idx, join_byte, join_buf) {
+        if fi >= hi { return join_buf:to_bytes() }
+        if fi > start_idx { join_buf:push_byte(join_byte) }
+        join_buf:push_bytes(fields_buf:get(fi))
+        self:join_fields(fields_buf, fi + 1, hi, start_idx, join_byte, join_buf)
+    }
+
+    fn extract_single_key(line, join_byte, spec, fields_buf, join_buf) {
+        if spec.start == 0 {
+            return multisort_pure:convert_key(line, spec.num, spec.gen, spec.fold)
+        }
+        let nf = fields_buf:len()
+        let raw = if spec.start <= nf {
+            if spec.end == spec.start {
+                fields_buf:get(spec.start - 1)
+            } else {
+                let hi = if spec.end > nf { nf } else { spec.end }
+                join_buf:clear()
+                self:join_fields(fields_buf, spec.start - 1, hi, spec.start - 1, join_byte, join_buf)
+            }
+        } else {
+            bytes_empty:()
+        }
+        multisort_pure:convert_key(raw, spec.num, spec.gen, spec.fold)
+    }
+
+    fn extract_n_keys(line, join_byte, specs, ki, nkeys, fields_buf, join_buf, kt) {
+        if ki >= nkeys { return kt:to_list() }
+        kt:push(self:extract_single_key(line, join_byte, specs:get(ki), fields_buf, join_buf))
+        self:extract_n_keys(line, join_byte, specs, ki + 1, nkeys, fields_buf, join_buf, kt)
+    }
+
+    fn push_record(line, need_split, has_sep, sep_byte, join_byte, specs, nkeys, sp0, sp1, opt_check, fields_buf, join_buf, keys_arr, lines_arr) {
+        if need_split {
+            self:split_fields(line, has_sep, sep_byte, fields_buf)
+        }
+        if nkeys == 1 {
+            keys_arr:push(self:extract_single_key(line, join_byte, sp0, fields_buf, join_buf))
+        } else if nkeys == 2 {
+            let k0 = self:extract_single_key(line, join_byte, sp0, fields_buf, join_buf)
+            let k1 = self:extract_single_key(line, join_byte, sp1, fields_buf, join_buf)
+            keys_arr:push((k0, k1))
+        } else {
+            let kt = st:list(nkeys):
+            keys_arr:push(self:extract_n_keys(line, join_byte, specs, 0, nkeys, fields_buf, join_buf, kt))
+        }
+        if !opt_check {
+            lines_arr:push(line)
+        }
+    }
+
+    fn scan_lines(chunk, n, pos, line_buf, need_split, has_sep, sep_byte, join_byte, specs, nkeys, sp0, sp1, opt_check, fields_buf, join_buf, keys_arr, lines_arr) {
+        if pos >= n { return nil }
+        let nl = chunk:index_of(0x0A, pos)
+        if nl >= 0 {
+            if nl > pos { line_buf:push_bytes(chunk:slice(pos, nl)) }
+            let bl = line_buf:len()
+            let ln = if bl > 0 && line_buf:get(bl - 1) == 0x0D { bl - 1 } else { bl }
+            let line = line_buf:slice(0, ln)
+            line_buf:clear()
+            self:push_record(line, need_split, has_sep, sep_byte, join_byte, specs, nkeys, sp0, sp1, opt_check, fields_buf, join_buf, keys_arr, lines_arr)
+            return self:scan_lines(chunk, n, nl + 1, line_buf, need_split, has_sep, sep_byte, join_byte, specs, nkeys, sp0, sp1, opt_check, fields_buf, join_buf, keys_arr, lines_arr)
+        }
+        line_buf:push_bytes(chunk:slice(pos, n))
+    }
+
+    fn scan_chunks(fh, chunk_sz, line_buf, need_split, has_sep, sep_byte, join_byte, specs, nkeys, sp0, sp1, opt_check, fields_buf, join_buf, keys_arr, lines_arr) {
+        let chunk = self:read_next(fh, chunk_sz)
+        let n = chunk:len()
+        if n == 0 { return nil }
+        self:scan_lines(chunk, n, 0, line_buf, need_split, has_sep, sep_byte, join_byte, specs, nkeys, sp0, sp1, opt_check, fields_buf, join_buf, keys_arr, lines_arr)
+        self:scan_chunks(fh, chunk_sz, line_buf, need_split, has_sep, sep_byte, join_byte, specs, nkeys, sp0, sp1, opt_check, fields_buf, join_buf, keys_arr, lines_arr)
+    }
+
+    fn emit_sorted(sk, sv, i, total, opt_uniq, lf) {
+        if i >= total { return nil }
+        if opt_uniq && i > 0 && sk:get(i) == sk:get(i - 1) {
+            return self:emit_sorted(sk, sv, i + 1, total, opt_uniq, lf)
+        }
+        io:write_bytes(sv:get(i)):
+        io:write_bytes(lf):
+        self:emit_sorted(sk, sv, i + 1, total, opt_uniq, lf)
+    }
+
+    // Runs full read + check/sort + emit inside ST; returns 0 on success or 1-based disorder line.
+    fn execute(fh, chunk_sz, need_split, has_sep, sep_byte, join_byte, specs, dirs, opt_check, opt_uniq) {
+        let keys_arr = st:list(1024):
+        let lines_arr = st:list(1024):
+        let line_buf = st:bytes(256):
+        let fields_buf = st:list(16):
+        let join_buf = st:bytes(128):
+        let nkeys = specs:len()
+        let sp0 = specs:get(0)
+        let sp1 = if nkeys >= 2 { specs:get(1) } else { nil }
+
+        self:scan_chunks(fh, chunk_sz, line_buf, need_split, has_sep, sep_byte, join_byte, specs, nkeys, sp0, sp1, opt_check, fields_buf, join_buf, keys_arr, lines_arr)
+        if line_buf:len() > 0 {
+            let bl = line_buf:len()
+            let ln = if bl > 0 && line_buf:get(bl - 1) == 0x0D { bl - 1 } else { bl }
+            let line = line_buf:slice(0, ln)
+            line_buf:clear()
+            self:push_record(line, need_split, has_sep, sep_byte, join_byte, specs, nkeys, sp0, sp1, opt_check, fields_buf, join_buf, keys_arr, lines_arr)
+        }
+        if opt_check {
+            return sortx:check_sorted(keys_arr, dirs, opt_uniq)
+        }
+        let res = sortx_st:merge_sort_pairs_mut(keys_arr, lines_arr, dirs)
+        let sk = res:first()
+        let sv = res:second()
+        self:emit_sorted(sk, sv, 0, sv:len(), opt_uniq, bytes_from_list:([0x0A]))
+        0
+    }
+}
+
+effect[IO, Env, FS, Sys] def multisort(
+    using io;
+    using env;
+    using fs;
+    using sys;
+    using coreio;
+    using multisort_pure;
+) {
+    fn parse_short_flags(fb, fi, flen, a, cfg) {
+        if fi >= flen { return cfg }
+        let ch = fb:get(fi)
+        if ch == 0x6E { return self:parse_short_flags(fb, fi + 1, flen, a, cfg#{ g_num = true }) }
+        if ch == 0x67 { return self:parse_short_flags(fb, fi + 1, flen, a, cfg#{ g_gen = true }) }
+        if ch == 0x72 { return self:parse_short_flags(fb, fi + 1, flen, a, cfg#{ g_rev = true }) }
+        if ch == 0x66 { return self:parse_short_flags(fb, fi + 1, flen, a, cfg#{ g_fold = true }) }
+        if ch == 0x75 { return self:parse_short_flags(fb, fi + 1, flen, a, cfg#{ opt_uniq = true }) }
+        if ch == 0x63 { return self:parse_short_flags(fb, fi + 1, flen, a, cfg#{ opt_check = true }) }
+        io:eprintln("multisort: unknown flag: {a}"):
+        sys:exit(2):
+    }
+
+    fn parse_cli(args, argc, ai, cfg) {
+        if ai >= argc { return cfg }
+        let a = args:get(ai)
+        if a == "-t" {
+            if ai + 1 >= argc {
+                io:eprintln("multisort: -t requires a single-byte separator"):
+                sys:exit(2):
+            }
+            let sb = bytes_from_str:(args:get(ai + 1))
+            if sb:len() != 1 {
+                io:eprintln("multisort: -t separator must be exactly 1 byte"):
+                sys:exit(2):
+            }
+            return self:parse_cli(args, argc, ai + 2, cfg#{ has_sep = true, sep_byte = sb:get(0) })
+        }
+        if a == "-k" {
+            if ai + 1 >= argc {
+                io:eprintln("multisort: -k requires a key spec"):
+                sys:exit(2):
+            }
+            let sp = multisort_pure:parse_key_spec(args:get(ai + 1))
+            if sp.tag == "err" {
+                io:eprintln("multisort: {sp.error}"):
+                sys:exit(2):
+            }
+            return self:parse_cli(args, argc, ai + 2, cfg#{ raw_specs = cfg.raw_specs:push(sp) })
+        }
+        if a:starts_with("-t") && a:len() > 2 {
+            let sb = bytes_from_str:(a:slice(2, a:len()))
+            if sb:len() != 1 {
+                io:eprintln("multisort: -t separator must be exactly 1 byte"):
+                sys:exit(2):
+            }
+            return self:parse_cli(args, argc, ai + 1, cfg#{ has_sep = true, sep_byte = sb:get(0) })
+        }
+        if a:starts_with("-k") && a:len() > 2 {
+            let sp = multisort_pure:parse_key_spec(a:slice(2, a:len()))
+            if sp.tag == "err" {
+                io:eprintln("multisort: {sp.error}"):
+                sys:exit(2):
+            }
+            return self:parse_cli(args, argc, ai + 1, cfg#{ raw_specs = cfg.raw_specs:push(sp) })
+        }
+        if a != "-" && a:starts_with("-") {
+            let fb = bytes_from_str:(a)
+            if fb:len() < 2 || fb:get(1) == 0x2D {
+                io:eprintln("multisort: unknown flag: {a}"):
+                sys:exit(2):
+            }
+            let cfg2 = self:parse_short_flags(fb, 1, fb:len(), a, cfg)
+            return self:parse_cli(args, argc, ai + 1, cfg2)
+        }
+        if cfg.has_file {
+            io:eprintln("multisort: at most one input file may be specified"):
+            sys:exit(2):
+        }
+        self:parse_cli(args, argc, ai + 1, cfg#{ has_file = true, file_arg = a })
+    }
+
+    fn resolve_specs(raw_specs, si, n, cfg, specs, dirs) {
+        if si >= n { return (specs, dirs) }
+        let rs = raw_specs:get(si)
+        if rs.has_mods {
+            return self:resolve_specs(raw_specs, si + 1, n, cfg, specs:push(rs), dirs:push(rs.rev))
+        }
+        let inherited = #{ start = rs.start, end = rs.end, num = cfg.g_num, gen = cfg.g_gen, rev = cfg.g_rev, fold = cfg.g_fold }
+        self:resolve_specs(raw_specs, si + 1, n, cfg, specs:push(inherited), dirs:push(cfg.g_rev))
+    }
+
+    fn : {
+        let args = env:args():
+        let init_cfg = #{
+            has_sep = false, sep_byte = 0x20,
+            g_num = false, g_gen = false, g_rev = false, g_fold = false,
+            opt_uniq = false, opt_check = false,
+            raw_specs = [], has_file = false, file_arg = ""
+        }
+        let cfg = self:parse_cli(args, args:len(), 0, init_cfg)
+        if cfg.g_num && cfg.g_gen {
+            io:eprintln("multisort: cannot specify both -n and -g"):
+            sys:exit(2):
+        }
+        let resolved = if cfg.raw_specs:len() == 0 {
+            ([#{ start = 0, end = 0, num = cfg.g_num, gen = cfg.g_gen, rev = cfg.g_rev, fold = cfg.g_fold }], [cfg.g_rev])
+        } else {
+            self:resolve_specs(cfg.raw_specs, 0, cfg.raw_specs:len(), cfg, [], [])
+        }
+        let specs = resolved:first()
+        let dirs = resolved:second()
+        let need_split = cfg.raw_specs:len() > 0
+        let join_byte = if cfg.has_sep { cfg.sep_byte } else { 0x20 }
+
+        let fh = if cfg.has_file && cfg.file_arg != "-" {
+            let res = fs:open_read(cfg.file_arg):
+            if res.tag == "err" {
+                io:eprintln("multisort: {cfg.file_arg}: {res.error}"):
+                sys:exit(1):
+            }
+            res.value
+        } else {
+            nil
+        }
+
+        let bad_line = run_st {
+            multisort_st:execute(fh, coreio:chunk_size(), need_split, cfg.has_sep, cfg.sep_byte, join_byte, specs, dirs, cfg.opt_check, cfg.opt_uniq)
+        }
+        if !fh:is_nil() { fh:close() }
+        if cfg.opt_check && bad_line > 0 {
+            io:eprintln("multisort: disorder at line {bad_line}"):
+            sys:exit(1):
+        }
+        io:flush():
+    }
+}
+
+entry prod multisort(io = io, env = env, fs = fs, sys = sys):

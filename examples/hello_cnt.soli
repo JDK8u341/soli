@@ -1,13 +1,13 @@
 // Stateful singleton counter + explicit entry wiring
 
-effect def cnt {
+effect[State] def cnt {
     state n = 0
     fn add() { n = n + 1 }
     fn sub() { n = n - 1 }
     fn :     { n }
 }
 
-effect def main(
+effect[IO, State] def main(
     using io -> ioe;
     using cnt -> ca;
 ) {

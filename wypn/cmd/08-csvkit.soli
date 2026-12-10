@@ -1,0 +1,604 @@
+// Challenge #08: Streaming RFC 4180 CSV/TSV Codec & Hash Joiner (`csvkit`)
+// Pure TSV codec + first-class `csv_reader`/`csv_writer`/`mapx` + algebraic `Fail` effect!
+import "../lib/coreio.soli"
+import "../lib/mapx.soli"
+import "../lib/csvx.soli"
+
+effect Fail {
+    fn fail(code, msg)
+}
+
+// 100% PURE helpers for delimiter validation and TSV decoding
+def csvkit_pure {
+    fn parse_delim(s) {
+        let bs = bytes_from_str:(s)
+        if bs:len() != 1 { return -1 }
+        let b = bs:get(0)
+        if b > 0x7F || b == 0x22 || b == 0x0D || b == 0x0A { return -1 }
+        b
+    }
+
+    fn decode_tsv_cell(line, p, end, cell_buf) {
+        if p >= end { return "" }
+        let bs = line:index_of(0x5C, p)
+        if bs < 0 || bs >= end {
+            cell_buf:push_bytes(line:slice(p, end))
+            return ""
+        }
+        if bs > p { cell_buf:push_bytes(line:slice(p, bs)) }
+        if bs + 1 >= end { return "dangling backslash in TSV" }
+        let nxt = line:get(bs + 1)
+        if nxt == 0x5C {
+            cell_buf:push_byte(0x5C)
+        } else if nxt == 0x74 {
+            cell_buf:push_byte(0x09)
+        } else if nxt == 0x6E {
+            cell_buf:push_byte(0x0A)
+        } else if nxt == 0x72 {
+            cell_buf:push_byte(0x0D)
+        } else {
+            return "unknown TSV escape sequence"
+        }
+        self:decode_tsv_cell(line, bs + 2, end, cell_buf)
+    }
+
+    fn decode_tsv_line(line) {
+        let n = line:len()
+        run_st {
+            let fields = st:list(16):
+            let cell_buf = st:bytes(128):
+            let err = self:decode_tsv_fields(line, 0, n, fields, cell_buf)
+            if err != "" { return #{ tag = "err", error = err } }
+            #{ tag = "ok", value = fields:to_list() }
+        }
+    }
+
+    fn decode_tsv_fields(line, pos, n, fields, cell_buf) {
+        let tab = line:index_of(0x09, pos)
+        let end = if tab >= 0 { tab } else { n }
+        cell_buf:clear()
+        let err = self:decode_tsv_cell(line, pos, end, cell_buf)
+        if err != "" { return err }
+        fields:push(cell_buf:to_bytes())
+        if tab < 0 { return "" }
+        self:decode_tsv_fields(line, tab + 1, n, fields, cell_buf)
+    }
+
+    fn find_col(hfields, want, hi, hn) {
+        if hi >= hn { return -1 }
+        if hfields:get(hi) == want { return hi }
+        self:find_col(hfields, want, hi + 1, hn)
+    }
+}
+
+effect[IO, FS, ST, Fail] def csvkit_st(
+    using io;
+    using fs;
+    using st;
+    using coreio;
+    using mapx;
+    using csv_reader;
+    using csv_writer;
+    using csvkit_pure;
+) {
+    fn validate_loop(r, fh, strict_cols, rows, cols) {
+        let rec = csv_reader:next_record(r)
+        if rec.tag == "eof" { return (rows, cols) }
+        if rec.tag == "err" {
+            if !fh:is_nil() { fh:close() }
+            perform Fail:fail(1, "row {rows + 1}: {rec.error}")
+        }
+        let fc = rec.fields:len()
+        if rows == 0 {
+            return self:validate_loop(r, fh, strict_cols, 1, fc)
+        }
+        if strict_cols && fc != cols {
+            if !fh:is_nil() { fh:close() }
+            perform Fail:fail(1, "row {rows + 1}: expected {cols} cols, got {fc}")
+        }
+        self:validate_loop(r, fh, strict_cols, rows + 1, cols)
+    }
+
+    fn run_validate(fh, delim, strict_cols) {
+        let r = csv_reader:make(fh, delim)
+        self:validate_loop(r, fh, strict_cols, 0, 0)
+    }
+
+    fn resolve_header_cols(spec_parts, si, nspec, hfields, hn, fh, col_idxs) {
+        if si >= nspec { return nil }
+        let name = spec_parts:get(si)
+        let found = csvkit_pure:find_col(hfields, bytes_from_str:(name), 0, hn)
+        if found < 0 {
+            if !fh:is_nil() { fh:close() }
+            perform Fail:fail(1, "unknown column: {name}")
+        }
+        col_idxs:push(found)
+        self:resolve_header_cols(spec_parts, si + 1, nspec, hfields, hn, fh, col_idxs)
+    }
+
+    fn fill_proj(rf, rfn, col_idxs, si, nspec, empty, proj) {
+        if si >= nspec { return nil }
+        let ci = col_idxs:get(si)
+        proj:push(if ci < rfn { rf:get(ci) } else { empty })
+        self:fill_proj(rf, rfn, col_idxs, si + 1, nspec, empty, proj)
+    }
+
+    fn select_loop(r, w, fh, col_idxs, nspec, empty, proj) {
+        let rec = csv_reader:next_record(r)
+        if rec.tag == "eof" { return nil }
+        if rec.tag == "err" {
+            if !fh:is_nil() { fh:close() }
+            perform Fail:fail(1, "parse error: {rec.error}")
+        }
+        let rf = rec.fields
+        proj:clear()
+        self:fill_proj(rf, rf:len(), col_idxs, 0, nspec, empty, proj)
+        csv_writer:write_record(w, proj)
+        self:select_loop(r, w, fh, col_idxs, nspec, empty, proj)
+    }
+
+    fn run_select(fh, delim, no_header, spec_parts, preset_idxs) {
+        let nspec = spec_parts:len()
+        let r = csv_reader:make(fh, delim)
+        let w = csv_writer:make(delim)
+        let empty = bytes_empty:()
+        let proj = st:list(nspec):
+        let col_idxs = if no_header {
+            st:list_from(preset_idxs):
+        } else {
+            let hdr = csv_reader:next_record(r)
+            if hdr.tag == "eof" { return nil }
+            if hdr.tag == "err" {
+                if !fh:is_nil() { fh:close() }
+                perform Fail:fail(1, "header error: {hdr.error}")
+            }
+            let hfields = hdr.fields
+            let ci = st:list(nspec):
+            self:resolve_header_cols(spec_parts, 0, nspec, hfields, hfields:len(), fh, ci)
+            proj:clear()
+            self:fill_proj(hfields, hfields:len(), ci, 0, nspec, empty, proj)
+            csv_writer:write_record(w, proj)
+            ci
+        }
+        self:select_loop(r, w, fh, col_idxs, nspec, empty, proj)
+    }
+
+    fn write_tsv_escaped(f, pos, n, esc_stops, esc_bs, esc_t, esc_n, esc_r) {
+        if pos >= n { return nil }
+        let hit = f:index_of_any(esc_stops, pos)
+        if hit < 0 {
+            io:write_bytes(f:slice(pos, n)):
+            return nil
+        }
+        if hit > pos { io:write_bytes(f:slice(pos, hit)): }
+        let b = f:get(hit)
+        if b == 0x5C {
+            io:write_bytes(esc_bs):
+        } else if b == 0x09 {
+            io:write_bytes(esc_t):
+        } else if b == 0x0A {
+            io:write_bytes(esc_n):
+        } else {
+            io:write_bytes(esc_r):
+        }
+        self:write_tsv_escaped(f, hit + 1, n, esc_stops, esc_bs, esc_t, esc_n, esc_r)
+    }
+
+    fn write_tsv_fields(fields, fi, nf, tab, esc_stops, esc_bs, esc_t, esc_n, esc_r) {
+        if fi >= nf { return nil }
+        if fi > 0 { io:write_bytes(tab): }
+        let f = fields:get(fi)
+        self:write_tsv_escaped(f, 0, f:len(), esc_stops, esc_bs, esc_t, esc_n, esc_r)
+        self:write_tsv_fields(fields, fi + 1, nf, tab, esc_stops, esc_bs, esc_t, esc_n, esc_r)
+    }
+
+    fn to_tsv_loop(r, fh, tab, lf, esc_stops, esc_bs, esc_t, esc_n, esc_r) {
+        let rec = csv_reader:next_record(r)
+        if rec.tag == "eof" { return nil }
+        if rec.tag == "err" {
+            if !fh:is_nil() { fh:close() }
+            perform Fail:fail(1, rec.error)
+        }
+        self:write_tsv_fields(rec.fields, 0, rec.fields:len(), tab, esc_stops, esc_bs, esc_t, esc_n, esc_r)
+        io:write_bytes(lf):
+        self:to_tsv_loop(r, fh, tab, lf, esc_stops, esc_bs, esc_t, esc_n, esc_r)
+    }
+
+    fn run_to_tsv(fh, delim) {
+        let r = csv_reader:make(fh, delim)
+        self:to_tsv_loop(
+            r, fh,
+            bytes_from_list:([0x09]),
+            bytes_from_list:([0x0A]),
+            bytes_from_list:([0x5C, 0x09, 0x0A, 0x0D]),
+            bytes_from_str:("\\\\"),
+            bytes_from_str:("\\t"),
+            bytes_from_str:("\\n"),
+            bytes_from_str:("\\r")
+        )
+    }
+
+    fn from_tsv_lines(chunk, n, pos, fh, w, line_buf) {
+        if pos >= n { return nil }
+        let nl = chunk:index_of(0x0A, pos)
+        if nl >= 0 {
+            if nl > pos { line_buf:push_bytes(chunk:slice(pos, nl)) }
+            let r = csvkit_pure:decode_tsv_line(line_buf:take_bytes())
+            if r.tag == "err" {
+                if !fh:is_nil() { fh:close() }
+                perform Fail:fail(1, r.error)
+            }
+            csv_writer:write_record(w, r.value)
+            return self:from_tsv_lines(chunk, n, nl + 1, fh, w, line_buf)
+        }
+        line_buf:push_bytes(chunk:slice(pos, n))
+    }
+
+    fn from_tsv_chunks(fh, chunk_sz, w, line_buf) {
+        let chunk = if fh:is_nil() { io:read_bytes(chunk_sz): } else { fh:read_bytes(chunk_sz) }
+        let n = chunk:len()
+        if n == 0 { return nil }
+        self:from_tsv_lines(chunk, n, 0, fh, w, line_buf)
+        self:from_tsv_chunks(fh, chunk_sz, w, line_buf)
+    }
+
+    fn run_from_tsv(fh) {
+        let w = csv_writer:make(0x2C)
+        let line_buf = st:bytes(256):
+        self:from_tsv_chunks(fh, coreio:chunk_size(), w, line_buf)
+        if line_buf:len() > 0 {
+            let r = csvkit_pure:decode_tsv_line(line_buf:take_bytes())
+            if r.tag == "err" {
+                if !fh:is_nil() { fh:close() }
+                perform Fail:fail(1, r.error)
+            }
+            csv_writer:write_record(w, r.value)
+        }
+    }
+
+    // --- Hash Join reusing `mapx` directly ---
+    fn scan_right_header(rh_fields, ri, rh_len, on_bytes, r_on, keep_idxs, keep_names) {
+        if ri >= rh_len { return r_on }
+        let col = rh_fields:get(ri)
+        if col == on_bytes && r_on < 0 {
+            return self:scan_right_header(rh_fields, ri + 1, rh_len, on_bytes, ri, keep_idxs, keep_names)
+        }
+        keep_idxs:push(ri)
+        keep_names:push(col)
+        self:scan_right_header(rh_fields, ri + 1, rh_len, on_bytes, r_on, keep_idxs, keep_names)
+    }
+
+    fn extract_right_vals(rf, rfn, keep_idxs, ki, n_rkeep, empty, vals) {
+        if ki >= n_rkeep { return nil }
+        let idx = keep_idxs:get(ki)
+        vals:push(if idx < rfn { rf:get(idx) } else { empty })
+        self:extract_right_vals(rf, rfn, keep_idxs, ki + 1, n_rkeep, empty, vals)
+    }
+
+    fn load_right_rows(r, rfh, r_on, keep_idxs, n_rkeep, empty, rmap) {
+        let rec = csv_reader:next_record(r)
+        if rec.tag == "eof" { return nil }
+        if rec.tag == "err" {
+            rfh:close()
+            perform Fail:fail(1, "right CSV error: {rec.error}")
+        }
+        let rf = rec.fields
+        let rfn = rf:len()
+        let key = if r_on < rfn { rf:get(r_on) } else { empty }
+        let vals = st:list(n_rkeep):
+        self:extract_right_vals(rf, rfn, keep_idxs, 0, n_rkeep, empty, vals)
+        let bucket = mapx:get(rmap, key)
+        if bucket:is_nil() {
+            let lst = st:list(2):
+            lst:push(vals)
+            mapx:put(rmap, key, lst)
+        } else {
+            bucket:push(vals)
+        }
+        self:load_right_rows(r, rfh, r_on, keep_idxs, n_rkeep, empty, rmap)
+    }
+
+    fn push_all(src, i, n, dst) {
+        if i >= n { return nil }
+        dst:push(src:get(i))
+        self:push_all(src, i + 1, n, dst)
+    }
+
+    fn push_padded(src, src_n, i, target_n, empty, dst) {
+        if i >= target_n { return nil }
+        dst:push(if i < src_n { src:get(i) } else { empty })
+        self:push_padded(src, src_n, i + 1, target_n, empty, dst)
+    }
+
+    fn push_empties(i, n, empty, dst) {
+        if i >= n { return nil }
+        dst:push(empty)
+        self:push_empties(i + 1, n, empty, dst)
+    }
+
+    fn build_right_hdr(r_keep_names, ri, n_rkeep, lh_fields, lh_len, prefix_right, out_hdr) {
+        if ri >= n_rkeep { return nil }
+        let rname = r_keep_names:get(ri)
+        let collided = csvkit_pure:find_col(lh_fields, rname, 0, lh_len) >= 0
+        out_hdr:push(if collided { bytes_concat:(prefix_right, rname) } else { rname })
+        self:build_right_hdr(r_keep_names, ri + 1, n_rkeep, lh_fields, lh_len, prefix_right, out_hdr)
+    }
+
+    fn emit_matches(matches, mi, nm, lf, lfn, lh_len, n_rkeep, empty, out_row, w) {
+        if mi >= nm { return nil }
+        let rrow = matches:get(mi)
+        out_row:clear()
+        self:push_padded(lf, lfn, 0, lh_len, empty, out_row)
+        self:push_all(rrow, 0, n_rkeep, out_row)
+        csv_writer:write_record(w, out_row)
+        self:emit_matches(matches, mi + 1, nm, lf, lfn, lh_len, n_rkeep, empty, out_row, w)
+    }
+
+    fn join_left_loop(r, lfh, l_on, lh_len, n_rkeep, how, empty, rmap, out_row, w) {
+        let rec = csv_reader:next_record(r)
+        if rec.tag == "eof" { return nil }
+        if rec.tag == "err" {
+            lfh:close()
+            perform Fail:fail(1, "left CSV error: {rec.error}")
+        }
+        let lf = rec.fields
+        let lfn = lf:len()
+        let key = if l_on < lfn { lf:get(l_on) } else { empty }
+        let matches = mapx:get(rmap, key)
+        if matches:is_nil() {
+            if how == "left" {
+                out_row:clear()
+                self:push_padded(lf, lfn, 0, lh_len, empty, out_row)
+                self:push_empties(0, n_rkeep, empty, out_row)
+                csv_writer:write_record(w, out_row)
+            }
+        } else {
+            self:emit_matches(matches, 0, matches:len(), lf, lfn, lh_len, n_rkeep, empty, out_row, w)
+        }
+        self:join_left_loop(r, lfh, l_on, lh_len, n_rkeep, how, empty, rmap, out_row, w)
+    }
+
+    fn run_join(left_path, right_path, on_col, how, delim) {
+        let on_bytes = bytes_from_str:(on_col)
+        let empty = bytes_empty:()
+
+        let rf_res = fs:open_read(right_path):
+        if rf_res.tag == "err" { perform Fail:fail(1, "{right_path}: {rf_res.error}") }
+        let rfh = rf_res.value
+        let rr = csv_reader:make(rfh, delim)
+        let rhdr = csv_reader:next_record(rr)
+        if rhdr.tag != "ok" {
+            rfh:close()
+            perform Fail:fail(1, "right table header error")
+        }
+        let rh_fields = rhdr.fields
+        let rh_len = rh_fields:len()
+        let r_keep_idxs = st:list(rh_len):
+        let r_keep_names = st:list(rh_len):
+        let r_on = self:scan_right_header(rh_fields, 0, rh_len, on_bytes, -1, r_keep_idxs, r_keep_names)
+        if r_on < 0 {
+            rfh:close()
+            perform Fail:fail(1, "join column {on_col} not found in {right_path}")
+        }
+        let n_rkeep = r_keep_idxs:len()
+        let rmap = mapx:make(256)
+        self:load_right_rows(rr, rfh, r_on, r_keep_idxs, n_rkeep, empty, rmap)
+        rfh:close()
+
+        let lf_res = fs:open_read(left_path):
+        if lf_res.tag == "err" { perform Fail:fail(1, "{left_path}: {lf_res.error}") }
+        let lfh = lf_res.value
+        let lr = csv_reader:make(lfh, delim)
+        let lhdr = csv_reader:next_record(lr)
+        if lhdr.tag != "ok" {
+            lfh:close()
+            perform Fail:fail(1, "left table header error")
+        }
+        let lh_fields = lhdr.fields
+        let lh_len = lh_fields:len()
+        let l_on = csvkit_pure:find_col(lh_fields, on_bytes, 0, lh_len)
+        if l_on < 0 {
+            lfh:close()
+            perform Fail:fail(1, "join column {on_col} not found in {left_path}")
+        }
+
+        let out_hdr = st:list(lh_len + n_rkeep):
+        self:push_all(lh_fields, 0, lh_len, out_hdr)
+        self:build_right_hdr(r_keep_names, 0, n_rkeep, lh_fields, lh_len, bytes_from_str:("right_"), out_hdr)
+
+        let w = csv_writer:make(delim)
+        csv_writer:write_record(w, out_hdr)
+
+        let out_row = st:list(lh_len + n_rkeep):
+        self:join_left_loop(lr, lfh, l_on, lh_len, n_rkeep, how, empty, rmap, out_row, w)
+        lfh:close()
+    }
+}
+
+effect[IO, Env, FS, Fail] def csvkit_app(
+    using io;
+    using env;
+    using fs;
+    using coreio;
+    using csvkit_pure;
+) {
+    fn open_optional(has_file, file_arg) {
+        if !has_file || file_arg == "-" { return nil }
+        let res = fs:open_read(file_arg):
+        if res.tag == "err" { perform Fail:fail(1, "{file_arg}: {res.error}") }
+        res.value
+    }
+
+    fn parse_validate_args(args, i, argc, cfg) {
+        if i >= argc { return cfg }
+        let a = args:get(i)
+        if a == "--strict-cols" {
+            return self:parse_validate_args(args, i + 1, argc, cfg#{ strict_cols = true })
+        }
+        if a == "--delim" {
+            if i + 1 >= argc { perform Fail:fail(2, "--delim requires a value") }
+            let d = csvkit_pure:parse_delim(args:get(i + 1))
+            if d < 0 { perform Fail:fail(2, "invalid --delim") }
+            return self:parse_validate_args(args, i + 2, argc, cfg#{ delim = d })
+        }
+        if a != "-" && a:starts_with("-") { perform Fail:fail(2, "unknown flag: {a}") }
+        if cfg.has_file { perform Fail:fail(2, "too many files") }
+        self:parse_validate_args(args, i + 1, argc, cfg#{ has_file = true, file_arg = a })
+    }
+
+    fn parse_select_args(args, i, argc, cfg) {
+        if i >= argc { return cfg }
+        let a = args:get(i)
+        if a == "--cols" {
+            if i + 1 >= argc { perform Fail:fail(2, "--cols requires a value") }
+            return self:parse_select_args(args, i + 2, argc, cfg#{ has_cols = true, cols_spec = args:get(i + 1) })
+        }
+        if a == "--delim" {
+            if i + 1 >= argc { perform Fail:fail(2, "--delim requires a value") }
+            let d = csvkit_pure:parse_delim(args:get(i + 1))
+            if d < 0 { perform Fail:fail(2, "invalid --delim") }
+            return self:parse_select_args(args, i + 2, argc, cfg#{ delim = d })
+        }
+        if a == "--no-header" {
+            return self:parse_select_args(args, i + 1, argc, cfg#{ no_header = true })
+        }
+        if a != "-" && a:starts_with("-") { perform Fail:fail(2, "unknown flag: {a}") }
+        if cfg.has_file { perform Fail:fail(2, "too many files") }
+        self:parse_select_args(args, i + 1, argc, cfg#{ has_file = true, file_arg = a })
+    }
+
+    fn parse_no_header_idxs(parts, si, n, acc) {
+        if si >= n { return acc }
+        let p = parts:get(si)
+        let idx1 = coreio:parse_uint_ascii(p)
+        if idx1 <= 0 { perform Fail:fail(2, "invalid 1-based column index: {p}") }
+        self:parse_no_header_idxs(parts, si + 1, n, acc:push(idx1 - 1))
+    }
+
+    fn parse_to_tsv_args(args, i, argc, cfg) {
+        if i >= argc { return cfg }
+        let a = args:get(i)
+        if a == "--delim" {
+            if i + 1 >= argc { perform Fail:fail(2, "--delim requires a value") }
+            let d = csvkit_pure:parse_delim(args:get(i + 1))
+            if d < 0 { perform Fail:fail(2, "invalid --delim") }
+            return self:parse_to_tsv_args(args, i + 2, argc, cfg#{ delim = d })
+        }
+        if a != "-" && a:starts_with("-") { perform Fail:fail(2, "unknown flag: {a}") }
+        if cfg.has_file { perform Fail:fail(2, "too many files") }
+        self:parse_to_tsv_args(args, i + 1, argc, cfg#{ has_file = true, file_arg = a })
+    }
+
+    fn parse_from_tsv_args(args, i, argc, cfg) {
+        if i >= argc { return cfg }
+        let a = args:get(i)
+        if a != "-" && a:starts_with("-") { perform Fail:fail(2, "unknown flag: {a}") }
+        if cfg.has_file { perform Fail:fail(2, "too many files") }
+        self:parse_from_tsv_args(args, i + 1, argc, cfg#{ has_file = true, file_arg = a })
+    }
+
+    fn parse_join_args(args, i, argc, cfg) {
+        if i >= argc { return cfg }
+        let a = args:get(i)
+        if a == "--left" {
+            if i + 1 >= argc { perform Fail:fail(2, "--left requires a value") }
+            return self:parse_join_args(args, i + 2, argc, cfg#{ left_path = args:get(i + 1) })
+        }
+        if a == "--right" {
+            if i + 1 >= argc { perform Fail:fail(2, "--right requires a value") }
+            return self:parse_join_args(args, i + 2, argc, cfg#{ right_path = args:get(i + 1) })
+        }
+        if a == "--on" {
+            if i + 1 >= argc { perform Fail:fail(2, "--on requires a value") }
+            return self:parse_join_args(args, i + 2, argc, cfg#{ on_col = args:get(i + 1) })
+        }
+        if a == "--how" {
+            if i + 1 >= argc { perform Fail:fail(2, "--how requires a value") }
+            let h = args:get(i + 1)
+            if h != "inner" && h != "left" { perform Fail:fail(2, "--how must be inner or left") }
+            return self:parse_join_args(args, i + 2, argc, cfg#{ how = h })
+        }
+        if a == "--delim" {
+            if i + 1 >= argc { perform Fail:fail(2, "--delim requires a value") }
+            let d = csvkit_pure:parse_delim(args:get(i + 1))
+            if d < 0 { perform Fail:fail(2, "invalid --delim") }
+            return self:parse_join_args(args, i + 2, argc, cfg#{ delim = d })
+        }
+        perform Fail:fail(2, "unknown flag in join: {a}")
+    }
+
+    fn : {
+        let args = env:args():
+        let argc = args:len()
+        if argc == 0 { perform Fail:fail(2, "missing subcommand") }
+        let sub = args:get(0)
+
+        if sub == "validate" {
+            let cfg = self:parse_validate_args(args, 1, argc, #{ strict_cols = false, delim = 0x2C, has_file = false, file_arg = "" })
+            let fh = self:open_optional(cfg.has_file, cfg.file_arg)
+            let res = run_st { csvkit_st:run_validate(fh, cfg.delim, cfg.strict_cols) }
+            if !fh:is_nil() { fh:close() }
+            io:println("rows={res:first()} cols={res:second()}"):
+            return io:flush():
+        }
+        if sub == "select" {
+            let cfg = self:parse_select_args(args, 1, argc, #{ has_cols = false, cols_spec = "", delim = 0x2C, no_header = false, has_file = false, file_arg = "" })
+            if !cfg.has_cols || cfg.cols_spec:len() == 0 {
+                perform Fail:fail(2, "select requires non-empty --cols")
+            }
+            let spec_parts = cfg.cols_spec:split(",")
+            let preset = if cfg.no_header {
+                self:parse_no_header_idxs(spec_parts, 0, spec_parts:len(), [])
+            } else {
+                []
+            }
+            let fh = self:open_optional(cfg.has_file, cfg.file_arg)
+            run_st { csvkit_st:run_select(fh, cfg.delim, cfg.no_header, spec_parts, preset) }
+            if !fh:is_nil() { fh:close() }
+            return io:flush():
+        }
+        if sub == "to-tsv" {
+            let cfg = self:parse_to_tsv_args(args, 1, argc, #{ delim = 0x2C, has_file = false, file_arg = "" })
+            let fh = self:open_optional(cfg.has_file, cfg.file_arg)
+            run_st { csvkit_st:run_to_tsv(fh, cfg.delim) }
+            if !fh:is_nil() { fh:close() }
+            return io:flush():
+        }
+        if sub == "from-tsv" {
+            let cfg = self:parse_from_tsv_args(args, 1, argc, #{ has_file = false, file_arg = "" })
+            let fh = self:open_optional(cfg.has_file, cfg.file_arg)
+            run_st { csvkit_st:run_from_tsv(fh) }
+            if !fh:is_nil() { fh:close() }
+            return io:flush():
+        }
+        if sub == "join" {
+            let cfg = self:parse_join_args(args, 1, argc, #{ left_path = "", right_path = "", on_col = "", how = "inner", delim = 0x2C })
+            if cfg.left_path:len() == 0 || cfg.right_path:len() == 0 || cfg.on_col:len() == 0 {
+                perform Fail:fail(2, "join requires --left, --right, and --on")
+            }
+            run_st { csvkit_st:run_join(cfg.left_path, cfg.right_path, cfg.on_col, cfg.how, cfg.delim) }
+            return io:flush():
+        }
+        perform Fail:fail(2, "unknown subcommand: {sub}")
+    }
+}
+
+effect[IO, Env, FS, Sys] def csvkit(
+    using io;
+    using env;
+    using fs;
+    using sys;
+) {
+    fn : {
+        handle {
+            csvkit_app:
+        } with {
+            Fail:fail(code, msg) -> {
+                io:eprintln("csvkit: {msg}"):
+                sys:exit(code):
+            }
+        }
+    }
+}
+
+entry prod csvkit(io = io, env = env, fs = fs, sys = sys):

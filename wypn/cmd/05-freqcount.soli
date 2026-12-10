@@ -1,0 +1,264 @@
+// Challenge #05: High-Cardinality Hash Frequency Aggregator & Top-K (`freqcount`)
+// Pure field extraction & ASCII lower-folding + `run_st` hash map + exact `effect[IO, Env, FS, Sys]`.
+import "../lib/coreio.soli"
+import "../lib/mapx.soli"
+
+// 100% PURE helper module (zero IO/State/ST effects on its interface!)
+def freq_pure {
+    fn has_ascii_upper(bs, i, n) {
+        if i >= n { return false }
+        let b = bs:get(i)
+        if b >= 0x41 && b <= 0x5A { return true }
+        self:has_ascii_upper(bs, i + 1, n)
+    }
+
+    fn fold_ascii_lower(bs) {
+        let n = bs:len()
+        if !self:has_ascii_upper(bs, 0, n) {
+            return bs
+        }
+        run_st {
+            let out = st:bytes(n):
+            self:fold_loop(bs, 0, n, out)
+            out:to_bytes()
+        }
+    }
+
+    fn fold_loop(bs, i, n, out) {
+        if i >= n { return nil }
+        let b = bs:get(i)
+        out:push_byte(if b >= 0x41 && b <= 0x5A { b + 32 } else { b })
+        self:fold_loop(bs, i + 1, n, out)
+    }
+
+    fn extract_field(line, has_delim, delim_bytes, field) {
+        if field == 0 { return line }
+        let n = line:len()
+        if has_delim {
+            return self:extract_delim(line, n, delim_bytes, delim_bytes:len(), 0, 1, field)
+        }
+        self:extract_ws(line, n, 0, 0, field)
+    }
+
+    fn extract_delim(line, n, delim_bytes, dlen, pos, cur, field) {
+        let idx = line:index_of_bytes(delim_bytes, pos)
+        if idx < 0 {
+            if cur == field { return line:slice(pos, n) }
+            return nil
+        }
+        if cur == field { return line:slice(pos, idx) }
+        self:extract_delim(line, n, delim_bytes, dlen, idx + dlen, cur + 1, field)
+    }
+
+    fn skip_ws(line, pos, n) {
+        if pos >= n { return pos }
+        let b = line:get(pos)
+        if b != 0x20 && b != 0x09 { return pos }
+        self:skip_ws(line, pos + 1, n)
+    }
+
+    fn scan_word(line, pos, n) {
+        if pos >= n { return pos }
+        let b = line:get(pos)
+        if b == 0x20 || b == 0x09 { return pos }
+        self:scan_word(line, pos + 1, n)
+    }
+
+    fn extract_ws(line, n, pos, cur, field) {
+        let start = self:skip_ws(line, pos, n)
+        if start >= n { return nil }
+        let end = self:scan_word(line, start, n)
+        let next_cur = cur + 1
+        if next_cur == field {
+            return line:slice(start, end)
+        }
+        self:extract_ws(line, n, end, next_cur, field)
+    }
+}
+
+effect[IO, FS, ST] def freq_st(
+    using io;
+    using fs;
+    using st;
+    using mapx;
+    using freq_pure;
+) {
+    fn read_next(fh, sz) {
+        if fh:is_nil() { return io:read_bytes(sz): }
+        fh:read_bytes(sz)
+    }
+
+    fn record_line(counts, raw_line, has_delim, delim_bytes, field, ignore_case) {
+        let rn = raw_line:len()
+        let stripped = if rn > 0 && raw_line:get(rn - 1) == 0x0D {
+            raw_line:slice(0, rn - 1)
+        } else {
+            raw_line
+        }
+        let key = freq_pure:extract_field(stripped, has_delim, delim_bytes, field)
+        if key:is_nil() { return nil }
+        let final_key = if ignore_case { freq_pure:fold_ascii_lower(key) } else { key }
+        mapx:inc(counts, final_key)
+    }
+
+    fn scan_chunks(fh, chunk_sz, line_buf, counts, has_delim, delim_bytes, field, ignore_case) {
+        let chunk = self:read_next(fh, chunk_sz)
+        let n = chunk:len()
+        if n == 0 { return nil }
+        self:scan_lines(chunk, n, 0, line_buf, counts, has_delim, delim_bytes, field, ignore_case)
+        self:scan_chunks(fh, chunk_sz, line_buf, counts, has_delim, delim_bytes, field, ignore_case)
+    }
+
+    fn scan_lines(chunk, n, pos, line_buf, counts, has_delim, delim_bytes, field, ignore_case) {
+        if pos >= n { return nil }
+        let nl = chunk:index_of(0x0A, pos)
+        if nl >= 0 {
+            if nl > pos {
+                line_buf:push_bytes(chunk:slice(pos, nl))
+            }
+            let line = line_buf:take_bytes()
+            self:record_line(counts, line, has_delim, delim_bytes, field, ignore_case)
+            return self:scan_lines(chunk, n, nl + 1, line_buf, counts, has_delim, delim_bytes, field, ignore_case)
+        }
+        line_buf:push_bytes(chunk:slice(pos, n))
+    }
+
+    fn count_stream(fh, chunk_sz, has_delim, delim_bytes, field, ignore_case, min_count) {
+        let counts = mapx:make(64)
+        let line_buf = st:bytes(256):
+        self:scan_chunks(fh, chunk_sz, line_buf, counts, has_delim, delim_bytes, field, ignore_case)
+        if line_buf:len() > 0 {
+            self:record_line(counts, line_buf:take_bytes(), has_delim, delim_bytes, field, ignore_case)
+        }
+        mapx:collect_sorted_keys(counts, min_count)
+    }
+}
+
+effect[IO, Env, FS, Sys] def freqcount(
+    using io;
+    using env;
+    using fs;
+    using sys;
+    using coreio;
+) {
+
+    fn parse_cli(args, argc, ai, cfg) {
+        if ai >= argc { return cfg }
+        let a = args:get(ai)
+        if a == "-d" {
+            if ai + 1 >= argc {
+                io:eprintln("freqcount: -d requires a non-empty delimiter"):
+                sys:exit(2):
+            }
+            let d = args:get(ai + 1)
+            if d:len() == 0 {
+                io:eprintln("freqcount: -d delimiter cannot be empty"):
+                sys:exit(2):
+            }
+            return self:parse_cli(args, argc, ai + 2, cfg#{ has_delim = true, delim_str = d })
+        }
+        if a == "-f" {
+            if ai + 1 >= argc {
+                io:eprintln("freqcount: -f requires a positive integer"):
+                sys:exit(2):
+            }
+            let v = coreio:parse_uint_ascii(args:get(ai + 1))
+            if v <= 0 {
+                io:eprintln("freqcount: invalid -f field index"):
+                sys:exit(2):
+            }
+            return self:parse_cli(args, argc, ai + 2, cfg#{ has_field = true, field = v })
+        }
+        if a == "-i" {
+            return self:parse_cli(args, argc, ai + 1, cfg#{ ignore_case = true })
+        }
+        if a == "--min-count" {
+            if ai + 1 >= argc {
+                io:eprintln("freqcount: --min-count requires a positive integer"):
+                sys:exit(2):
+            }
+            let v = coreio:parse_uint_ascii(args:get(ai + 1))
+            if v <= 0 {
+                io:eprintln("freqcount: invalid --min-count"):
+                sys:exit(2):
+            }
+            return self:parse_cli(args, argc, ai + 2, cfg#{ min_count = v })
+        }
+        if a == "--top" {
+            if ai + 1 >= argc {
+                io:eprintln("freqcount: --top requires a non-negative integer"):
+                sys:exit(2):
+            }
+            let v = coreio:parse_uint_ascii(args:get(ai + 1))
+            if v < 0 {
+                io:eprintln("freqcount: invalid --top"):
+                sys:exit(2):
+            }
+            return self:parse_cli(args, argc, ai + 2, cfg#{ has_top = true, top_k = v })
+        }
+        if a != "-" && a:starts_with("-") {
+            io:eprintln("freqcount: unknown flag: {a}"):
+            sys:exit(2):
+        }
+        if cfg.has_file {
+            io:eprintln("freqcount: at most one input file may be specified"):
+            sys:exit(2):
+        }
+        self:parse_cli(args, argc, ai + 1, cfg#{ has_file = true, file_arg = a })
+    }
+
+    fn emit_sorted(sorted, i, limit, tab, lf) {
+        if i >= limit { return nil }
+        let item = sorted:get(i)
+        let cnt = -item:first()
+        let key = item:second()
+        io:print(to_str:(cnt)):
+        io:write_bytes(tab):
+        io:write_bytes(key):
+        io:write_bytes(lf):
+        self:emit_sorted(sorted, i + 1, limit, tab, lf)
+    }
+
+    fn : {
+        let args = env:args():
+        let init_cfg = #{
+            has_delim = false, delim_str = "",
+            has_field = false, field = 0,
+            ignore_case = false, min_count = 1,
+            has_top = false, top_k = 0,
+            has_file = false, file_arg = ""
+        }
+        let cfg = self:parse_cli(args, args:len(), 0, init_cfg)
+        let field = if cfg.has_delim && !cfg.has_field { 1 } else { cfg.field }
+        let delim_bytes = bytes_from_str:(cfg.delim_str)
+
+        let fh = if cfg.has_file && cfg.file_arg != "-" {
+            let res = fs:open_read(cfg.file_arg):
+            if res.tag == "err" {
+                io:eprintln("freqcount: {cfg.file_arg}: {res.error}"):
+                sys:exit(1):
+            }
+            res.value
+        } else {
+            nil
+        }
+
+        if cfg.has_top && cfg.top_k == 0 {
+            if !fh:is_nil() { fh:close() }
+            return nil
+        }
+
+        let entries = run_st {
+            freq_st:count_stream(fh, coreio:chunk_size(), cfg.has_delim, delim_bytes, field, cfg.ignore_case, cfg.min_count)
+        }
+        if !fh:is_nil() { fh:close() }
+
+        let sorted = sort_by(id):(entries)
+        let slen = sorted:len()
+        let limit = if cfg.has_top && cfg.top_k < slen { cfg.top_k } else { slen }
+        self:emit_sorted(sorted, 0, limit, bytes_from_list:([0x09]), bytes_from_list:([0x0A]))
+        io:flush():
+    }
+}
+
+entry prod freqcount(io = io, env = env, fs = fs, sys = sys):

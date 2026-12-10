@@ -1,0 +1,43 @@
+// Challenge #01: Minimal Streaming Line Numberer (`mininl`)
+// Pure coreio formatting + TCO streaming loop with exact `effect[IO]` boundary.
+import "../lib/coreio.soli"
+
+effect[IO] def mininl(
+    using io;
+    using coreio;
+) {
+    fn stream_chunks(chunk_sz, line_num, at_start) {
+        let chunk = io:read_bytes(chunk_sz):
+        let n = chunk:len()
+        if n == 0 {
+            return io:flush():
+        }
+        let next = self:emit_chunk(chunk, n, 0, line_num, at_start)
+        self:stream_chunks(chunk_sz, next:first(), next:second())
+    }
+
+    fn emit_chunk(chunk, n, pos, line_num, at_start) {
+        if pos >= n {
+            return (line_num, at_start)
+        }
+        let ln = if at_start {
+            io:print(coreio:format_line_prefix(line_num)):
+            line_num + 1
+        } else {
+            line_num
+        }
+        let nl = chunk:index_of(0x0A, pos)
+        if nl >= 0 {
+            io:write_bytes(chunk:slice(pos, nl + 1)):
+            return self:emit_chunk(chunk, n, nl + 1, ln, true)
+        }
+        io:write_bytes(chunk:slice(pos, n)):
+        (ln, false)
+    }
+
+    fn : {
+        self:stream_chunks(coreio:chunk_size(), 1, true)
+    }
+}
+
+entry prod mininl(io = io):

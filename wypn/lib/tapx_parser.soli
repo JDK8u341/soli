@@ -1,0 +1,248 @@
+// tapx_parser — Streaming indentation-stack hierarchical TAP v14 parser & aggregator (#10, module 2/3).
+// First-class `effect[IO, FS, ST]` parser (zero global `state` singletons, zero DOM retention!).
+
+effect[IO, FS, ST] def tap_parser(
+    using io;
+    using fs;
+    using st;
+    using coreio;
+    using tapx_lex;
+) {
+    fn make() {
+        #{
+            files = st:ref(0):,
+            total = st:ref(0):,
+            passed = st:ref(0):,
+            failed = st:ref(0):,
+            skipped = st:ref(0):,
+            todo_fail = st:ref(0):,
+            todo_pass = st:ref(0):,
+            subtests = st:ref(0):,
+            plan_ok = st:ref(true):,
+            bailed_out = st:ref(false):
+        }
+    }
+
+    fn summary(agg) {
+        let fl = agg.failed:get()
+        let pok = agg.plan_ok:get()
+        let bo = agg.bailed_out:get()
+        let f = agg.files:get()
+        let ok = (fl == 0) && pok && !bo && (f >= 1)
+        #{
+            files = f,
+            total = agg.total:get(),
+            passed = agg.passed:get(),
+            failed = fl,
+            skipped = agg.skipped:get(),
+            todo_fail = agg.todo_fail:get(),
+            todo_pass = agg.todo_pass:get(),
+            subtests = agg.subtests:get(),
+            plan_ok = pok,
+            bailed_out = bo,
+            status = if ok { "PASS" } else { "FAIL" },
+            ok = ok
+        }
+    }
+
+    fn make_stack() {
+        let stk = #{
+            depth = st:list(8):,
+            has_plan = st:list(8):,
+            planned = st:list(8):,
+            plan_at_end = st:list(8):,
+            seen = st:list(8):,
+            in_yaml = st:list(8):,
+            valid = st:list(8):,
+            seen_nonempty_top = st:ref(false):
+        }
+        self:push_frame(stk, 0)
+        stk
+    }
+
+    fn push_frame(stk, d) {
+        stk.depth:push(d)
+        stk.has_plan:push(false)
+        stk.planned:push(0)
+        stk.plan_at_end:push(false)
+        stk.seen:push(0)
+        stk.in_yaml:push(false)
+        stk.valid:push(true)
+    }
+
+    fn pop_and_finalize(agg, stk) {
+        let _d = stk.depth:pop()
+        let has_plan = stk.has_plan:pop()
+        let planned = stk.planned:pop()
+        let _pae = stk.plan_at_end:pop()
+        let seen = stk.seen:pop()
+        let in_yaml = stk.in_yaml:pop()
+        let valid = stk.valid:pop()
+        if in_yaml || !valid || !has_plan || planned != seen {
+            agg.plan_ok:set(false)
+        }
+    }
+
+    fn dedent_to(agg, stk, target_d) {
+        let top_idx = stk.depth:len() - 1
+        let top_d = stk.depth:get(top_idx)
+        if top_d <= target_d { return (top_idx, top_d) }
+        self:pop_and_finalize(agg, stk)
+        self:dedent_to(agg, stk, target_d)
+    }
+
+    fn unwind_all(agg, stk) {
+        if stk.depth:len() == 0 { return nil }
+        self:pop_and_finalize(agg, stk)
+        self:unwind_all(agg, stk)
+    }
+
+    fn read_chunk(fh, sz) {
+        if fh:is_nil() { return io:read_bytes(sz): }
+        fh:read_bytes(sz)
+    }
+
+    // Returns true if Bail out! halted the file.
+    fn process_line(agg, stk, line) {
+        let n0 = line:len()
+        let n = if n0 > 0 && line:get(n0 - 1) == 0x0D { n0 - 1 } else { n0 }
+        let indent = tapx_lex:count_leading_spaces(line, n)
+        if tapx_lex:is_blank_from(line, indent, n) { return false }
+
+        if tapx_lex:is_bail_out(line, indent, n) {
+            agg.bailed_out:set(true)
+            return true
+        }
+
+        let top_idx0 = stk.depth:len() - 1
+        let top_d0 = stk.depth:get(top_idx0)
+
+        if stk.in_yaml:get(top_idx0) {
+            let yaml_indent = top_d0 * 4 + 2
+            if indent == yaml_indent && tapx_lex:is_triple_char(line, indent, n, 0x2E) {
+                stk.in_yaml:set(top_idx0, false)
+                return false
+            }
+            if indent >= yaml_indent { return false }
+            stk.valid:set(top_idx0, false)
+            stk.in_yaml:set(top_idx0, false)
+        }
+
+        if indent == top_d0 * 4 + 2 && tapx_lex:is_triple_char(line, indent, n, 0x2D) {
+            if stk.seen:get(top_idx0) == 0 { stk.valid:set(top_idx0, false) }
+            stk.in_yaml:set(top_idx0, true)
+            return false
+        }
+
+        if (indent % 4) != 0 {
+            if line:get(indent) != 0x23 { stk.valid:set(top_idx0, false) }
+            return false
+        }
+
+        let target_d = indent / 4
+        let ded = self:dedent_to(agg, stk, target_d)
+        let top_idx1 = ded:first()
+        let top_d1 = ded:second()
+
+        let frame = if target_d == top_d1 + 1 {
+            agg.subtests:set(agg.subtests:get() + 1)
+            self:push_frame(stk, target_d)
+            (stk.depth:len() - 1, target_d)
+        } else if target_d > top_d1 + 1 {
+            stk.valid:set(top_idx1, false)
+            return false
+        } else {
+            (top_idx1, top_d1)
+        }
+        let top_idx = frame:first()
+        let top_d = frame:second()
+
+        let res = tapx_lex:classify(line, indent, n)
+        let kind = res:get(0)
+
+        if kind == 1 {
+            let valid_ver = res:get(1) == 1
+            if top_d != 0 || stk.seen_nonempty_top:get() || !valid_ver {
+                stk.valid:set(top_idx, false)
+            }
+        } else if kind == 2 {
+            let planned_n = res:get(1)
+            if planned_n < 0 || stk.has_plan:get(top_idx) {
+                stk.valid:set(top_idx, false)
+            } else {
+                stk.has_plan:set(top_idx, true)
+                stk.planned:set(top_idx, planned_n)
+                if stk.seen:get(top_idx) > 0 { stk.plan_at_end:set(top_idx, true) }
+            }
+        } else if kind == 3 {
+            let is_ok = res:get(1) == 1
+            let num = res:get(2)
+            let dir = res:get(3)
+            if stk.plan_at_end:get(top_idx) { stk.valid:set(top_idx, false) }
+            let next_seen = stk.seen:get(top_idx) + 1
+            stk.seen:set(top_idx, next_seen)
+            if num != -1 && num != next_seen { stk.valid:set(top_idx, false) }
+            if top_d == 0 {
+                agg.total:set(agg.total:get() + 1)
+                if dir == 1 {
+                    agg.skipped:set(agg.skipped:get() + 1)
+                } else if dir == 2 {
+                    if is_ok {
+                        agg.todo_pass:set(agg.todo_pass:get() + 1)
+                    } else {
+                        agg.todo_fail:set(agg.todo_fail:get() + 1)
+                    }
+                } else {
+                    if is_ok {
+                        agg.passed:set(agg.passed:get() + 1)
+                    } else {
+                        agg.failed:set(agg.failed:get() + 1)
+                    }
+                }
+            }
+        }
+
+        if top_d == 0 { stk.seen_nonempty_top:set(true) }
+        false
+    }
+
+    fn scan_lines(agg, stk, chunk, cn, pos, carry) {
+        if pos >= cn { return false }
+        let nl = chunk:index_of(0x0A, pos)
+        if nl < 0 {
+            carry:push_bytes(chunk:slice(pos, cn))
+            return false
+        }
+        let line = if carry:len() > 0 {
+            if nl > pos { carry:push_bytes(chunk:slice(pos, nl)) }
+            carry:take_bytes()
+        } else {
+            chunk:slice(pos, nl)
+        }
+        if self:process_line(agg, stk, line) { return true }
+        self:scan_lines(agg, stk, chunk, cn, nl + 1, carry)
+    }
+
+    fn scan_chunks(agg, stk, fh, csz, carry) {
+        let chunk = self:read_chunk(fh, csz)
+        let cn = chunk:len()
+        if cn == 0 { return false }
+        if self:scan_lines(agg, stk, chunk, cn, 0, carry) { return true }
+        self:scan_chunks(agg, stk, fh, csz, carry)
+    }
+
+    fn parse_stream(agg, fh) {
+        agg.files:set(agg.files:get() + 1)
+        let stk = self:make_stack()
+        let carry = st:bytes(256):
+        let bailed = self:scan_chunks(agg, stk, fh, coreio:chunk_size(), carry)
+        let bailed2 = if !bailed && carry:len() > 0 {
+            self:process_line(agg, stk, carry:take_bytes())
+        } else {
+            bailed
+        }
+        if !bailed2 {
+            self:unwind_all(agg, stk)
+        }
+    }
+}

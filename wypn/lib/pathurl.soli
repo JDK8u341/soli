@@ -1,0 +1,628 @@
+// pathurl — Lexical POSIX path normalizer/jail + strict RFC 3986 URL parser/resolver & query codec (#07).
+// 100% PURE `def pathurl` (zero IO/FS/State/ST effects on its API — uses TCO + locally discharged `run_st`!).
+
+def pathurl {
+    fn hex_val(b) {
+        if b >= 0x30 && b <= 0x39 { return b - 0x30 }
+        if b >= 0x41 && b <= 0x46 { return b - 0x41 + 10 }
+        if b >= 0x61 && b <= 0x66 { return b - 0x61 + 10 }
+        -1
+    }
+
+    fn lower_ascii(bs) {
+        let n = bs:len()
+        run_st {
+            let out = st:bytes(n):
+            self:lower_loop(bs, 0, n, out)
+            out:to_bytes()
+        }
+    }
+
+    fn lower_loop(bs, i, n, out) {
+        if i >= n { return nil }
+        let b = bs:get(i)
+        out:push_byte(if b >= 0x41 && b <= 0x5A { b + 32 } else { b })
+        self:lower_loop(bs, i + 1, n, out)
+    }
+
+    fn is_valid_scheme(bs) {
+        let n = bs:len()
+        if n == 0 { return false }
+        let b0 = bs:get(0)
+        let alpha0 = (b0 >= 0x41 && b0 <= 0x5A) || (b0 >= 0x61 && b0 <= 0x7A)
+        if !alpha0 { return false }
+        self:scheme_rest(bs, 1, n)
+    }
+
+    fn scheme_rest(bs, i, n) {
+        if i >= n { return true }
+        let b = bs:get(i)
+        let ok = (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39) || b == 0x2B || b == 0x2D || b == 0x2E
+        if !ok { return false }
+        self:scheme_rest(bs, i + 1, n)
+    }
+
+    // 1. Lexical POSIX path normalization. Returns #{ tag="ok", value=Bytes } or #{ tag="err", error=Str }.
+    fn norm_posix(path_bs) {
+        if path_bs:index_of(0x00, 0) >= 0 {
+            return #{ tag = "err", error = "path contains NUL byte" }
+        }
+        let n = path_bs:len()
+        let is_abs = n > 0 && path_bs:get(0) == 0x2F
+        let dot = bytes_from_str:(".")
+        let dotdot = bytes_from_str:("..")
+        run_st {
+            let stack = st:list(16):
+            self:norm_scan(path_bs, 0, n, is_abs, dot, dotdot, stack)
+            let sc = stack:len()
+            if sc == 0 {
+                if is_abs { return #{ tag = "ok", value = bytes_from_str:("/") } }
+                return #{ tag = "ok", value = dot }
+            }
+            let out = st:bytes(n + 1):
+            self:emit_stack_path(stack, 0, sc, is_abs, out)
+            #{ tag = "ok", value = out:to_bytes() }
+        }
+    }
+
+    fn norm_scan(path_bs, pos, n, is_abs, dot, dotdot, stack) {
+        if pos >= n { return nil }
+        let slash = path_bs:index_of(0x2F, pos)
+        let end = if slash >= 0 { slash } else { n }
+        if end > pos {
+            let seg = path_bs:slice(pos, end)
+            if seg == dot {
+                // skip '.'
+            } else if seg == dotdot {
+                if stack:len() > 0 && stack:get(stack:len() - 1) != dotdot {
+                    stack:pop()
+                } else if !is_abs {
+                    stack:push(dotdot)
+                }
+            } else {
+                stack:push(seg)
+            }
+        }
+        if slash < 0 { return nil }
+        self:norm_scan(path_bs, slash + 1, n, is_abs, dot, dotdot, stack)
+    }
+
+    fn emit_stack_path(stack, i, sc, is_abs, out) {
+        if i >= sc { return nil }
+        if is_abs || i > 0 { out:push_byte(0x2F) }
+        out:push_bytes(stack:get(i))
+        self:emit_stack_path(stack, i + 1, sc, is_abs, out)
+    }
+
+    fn split_nonempty_slash(bs) {
+        let n = bs:len()
+        let dot = bytes_from_str:(".")
+        if n == 0 || bs == dot { return [] }
+        run_st {
+            let out = st:list(16):
+            self:split_slash_loop(bs, 0, n, out)
+            out:to_list()
+        }
+    }
+
+    fn split_slash_loop(bs, pos, n, out) {
+        if pos >= n { return nil }
+        let slash = bs:index_of(0x2F, pos)
+        let end = if slash >= 0 { slash } else { n }
+        if end > pos { out:push(bs:slice(pos, end)) }
+        if slash < 0 { return nil }
+        self:split_slash_loop(bs, slash + 1, n, out)
+    }
+
+    fn count_common(a, b, i, al, bl) {
+        if i >= al || i >= bl { return i }
+        if a:get(i) != b:get(i) { return i }
+        self:count_common(a, b, i + 1, al, bl)
+    }
+
+    // 2. Shortest relative POSIX path from `base_bs` to `target_bs`.
+    fn rel_posix(base_bs, target_bs) {
+        let nb = self:norm_posix(base_bs)
+        if nb.tag == "err" { return nb }
+        let nt = self:norm_posix(target_bs)
+        if nt.tag == "err" { return nt }
+
+        let bnorm = nb.value
+        let tnorm = nt.value
+        let b_abs = bnorm:len() > 0 && bnorm:get(0) == 0x2F
+        let t_abs = tnorm:len() > 0 && tnorm:get(0) == 0x2F
+        if b_abs != t_abs {
+            return #{ tag = "err", error = "cannot compute relative path between absolute and relative paths" }
+        }
+
+        let bsegs = self:split_nonempty_slash(bnorm)
+        let tsegs = self:split_nonempty_slash(tnorm)
+        let bl = bsegs:len()
+        let tl = tsegs:len()
+        let common = self:count_common(bsegs, tsegs, 0, bl, tl)
+        let dotdot = bytes_from_str:("..")
+        if common < bl && bsegs:get(common) == dotdot {
+            return #{ tag = "err", error = "cannot make target relative to base with leading '..'" }
+        }
+        let ups = bl - common
+        let downs = tl - common
+        if ups == 0 && downs == 0 {
+            return #{ tag = "ok", value = bytes_from_str:(".") }
+        }
+        run_st {
+            let out = st:bytes(64):
+            let first1 = self:emit_ups(0, ups, true, dotdot, out)
+            self:emit_downs(tsegs, common, tl, first1, out)
+            #{ tag = "ok", value = out:to_bytes() }
+        }
+    }
+
+    fn emit_ups(i, ups, first, dotdot, out) {
+        if i >= ups { return first }
+        if !first { out:push_byte(0x2F) }
+        out:push_bytes(dotdot)
+        self:emit_ups(i + 1, ups, false, dotdot, out)
+    }
+
+    fn emit_downs(tsegs, i, tl, first, out) {
+        if i >= tl { return nil }
+        if !first { out:push_byte(0x2F) }
+        out:push_bytes(tsegs:get(i))
+        self:emit_downs(tsegs, i + 1, tl, false, out)
+    }
+
+    // 3. Step-by-step lexical path jail confinement.
+    fn jail_resolve(root_bs, rel_bs) {
+        if root_bs:len() == 0 || root_bs:get(0) != 0x2F || root_bs:index_of(0x00, 0) >= 0 {
+            return #{ tag = "err", error = "jail root must be an absolute POSIX path without NUL" }
+        }
+        if rel_bs:index_of(0x00, 0) >= 0 || rel_bs:index_of(0x5C, 0) >= 0 {
+            return #{ tag = "err", error = "relative path contains forbidden NUL or backslash" }
+        }
+        if rel_bs:len() > 0 && rel_bs:get(0) == 0x2F {
+            return #{ tag = "err", error = "relative path must not start with '/'" }
+        }
+        let nr = self:norm_posix(root_bs)
+        if nr.tag == "err" { return nr }
+        let base_segs = self:split_nonempty_slash(nr.value)
+        let dot = bytes_from_str:(".")
+        let dotdot = bytes_from_str:("..")
+        let rn = rel_bs:len()
+        run_st {
+            let rel_stack = st:list(16):
+            let ok = self:jail_scan(rel_bs, 0, rn, dot, dotdot, rel_stack)
+            if !ok {
+                return #{ tag = "err", error = "path traversal escapes jail root" }
+            }
+            let total = base_segs:len() + rel_stack:len()
+            if total == 0 {
+                return #{ tag = "ok", value = bytes_from_str:("/") }
+            }
+            let out = st:bytes(nr.value:len() + rn + 2):
+            self:emit_prefixed_segs(base_segs, 0, base_segs:len(), out)
+            self:emit_prefixed_segs(rel_stack, 0, rel_stack:len(), out)
+            #{ tag = "ok", value = out:to_bytes() }
+        }
+    }
+
+    fn jail_scan(rel_bs, pos, rn, dot, dotdot, rel_stack) {
+        if pos >= rn { return true }
+        let slash = rel_bs:index_of(0x2F, pos)
+        let end = if slash >= 0 { slash } else { rn }
+        if end > pos {
+            let seg = rel_bs:slice(pos, end)
+            if seg == dot {
+                // skip
+            } else if seg == dotdot {
+                if rel_stack:len() == 0 { return false }
+                rel_stack:pop()
+            } else {
+                rel_stack:push(seg)
+            }
+        }
+        if slash < 0 { return true }
+        self:jail_scan(rel_bs, slash + 1, rn, dot, dotdot, rel_stack)
+    }
+
+    fn emit_prefixed_segs(segs, i, n, out) {
+        if i >= n { return nil }
+        out:push_byte(0x2F)
+        out:push_bytes(segs:get(i))
+        self:emit_prefixed_segs(segs, i + 1, n, out)
+    }
+
+    // 4. Strict RFC 3986 URL parser.
+    fn validate_url_bytes(bs, i, n) {
+        if i >= n { return "" }
+        let b = bs:get(i)
+        if b <= 0x20 || b == 0x7F {
+            return "URL contains forbidden control character or space"
+        }
+        if b == 0x25 {
+            if i + 2 >= n || self:hex_val(bs:get(i + 1)) < 0 || self:hex_val(bs:get(i + 2)) < 0 {
+                return "malformed percent-encoding in URL"
+            }
+            return self:validate_url_bytes(bs, i + 3, n)
+        }
+        self:validate_url_bytes(bs, i + 1, n)
+    }
+
+    fn validate_port(port, pi, n, acc) {
+        if pi >= n { return "" }
+        let db = port:get(pi)
+        if db < 0x30 || db > 0x39 { return "non-numeric port in URL" }
+        let pnum = acc * 10 + (db - 0x30)
+        if pnum > 65535 { return "port out of range (> 65535)" }
+        self:validate_port(port, pi + 1, n, pnum)
+    }
+
+    fn parse_url(raw_bs) {
+        let n = raw_bs:len()
+        let verr = self:validate_url_bytes(raw_bs, 0, n)
+        if verr != "" { return #{ tag = "err", error = verr } }
+
+        let empty = bytes_empty:()
+        let hash = raw_bs:index_of(0x23, 0)
+        let has_fragment = hash >= 0
+        let fragment = if has_fragment { raw_bs:slice(hash + 1, n) } else { empty }
+        let end1 = if has_fragment { hash } else { n }
+
+        let qpos = raw_bs:slice(0, end1):index_of(0x3F, 0)
+        let has_query = qpos >= 0
+        let query = if has_query { raw_bs:slice(qpos + 1, end1) } else { empty }
+        let end2 = if has_query { qpos } else { end1 }
+
+        let hier = raw_bs:slice(0, end2)
+        let hlen = hier:len()
+        let colon = hier:index_of(0x3A, 0)
+        let first_slash = hier:index_of(0x2F, 0)
+
+        let scheme_res = if colon >= 0 && (first_slash < 0 || colon < first_slash) {
+            let cand = hier:slice(0, colon)
+            if !self:is_valid_scheme(cand) {
+                return #{ tag = "err", error = "invalid URI scheme" }
+            }
+            (true, self:lower_ascii(cand), colon + 1)
+        } else {
+            (false, empty, 0)
+        }
+        let has_scheme = scheme_res:get(0)
+        let scheme = scheme_res:get(1)
+        let pos = scheme_res:get(2)
+
+        if pos + 1 < hlen && hier:get(pos) == 0x2F && hier:get(pos + 1) == 0x2F {
+            let auth_start = pos + 2
+            let path_slash = hier:index_of(0x2F, auth_start)
+            let auth_end = if path_slash >= 0 { path_slash } else { hlen }
+            let path = if path_slash >= 0 { hier:slice(path_slash, hlen) } else { empty }
+            let auth = hier:slice(auth_start, auth_end)
+            let at = auth:index_of(0x40, 0)
+            let has_userinfo = at >= 0
+            let userinfo = if has_userinfo { auth:slice(0, at) } else { empty }
+            let hostport = if has_userinfo { auth:slice(at + 1, auth:len()) } else { auth }
+            let hplen = hostport:len()
+
+            let hp_res = if hplen > 0 && hostport:get(0) == 0x5B {
+                let rb = hostport:index_of(0x5D, 1)
+                if rb < 0 {
+                    return #{ tag = "err", error = "unclosed '[' in IPv6 host literal" }
+                }
+                let h = self:lower_ascii(hostport:slice(0, rb + 1))
+                if rb + 1 < hplen {
+                    if hostport:get(rb + 1) != 0x3A {
+                        return #{ tag = "err", error = "unexpected character after ']' in authority" }
+                    }
+                    (h, true, hostport:slice(rb + 2, hplen))
+                } else {
+                    (h, false, empty)
+                }
+            } else {
+                if hostport:index_of(0x5B, 0) >= 0 || hostport:index_of(0x5D, 0) >= 0 {
+                    return #{ tag = "err", error = "invalid bracket in host" }
+                }
+                let pcolon = hostport:index_of(0x3A, 0)
+                if pcolon >= 0 {
+                    (self:lower_ascii(hostport:slice(0, pcolon)), true, hostport:slice(pcolon + 1, hplen))
+                } else {
+                    (self:lower_ascii(hostport), false, empty)
+                }
+            }
+            let host = hp_res:get(0)
+            let has_port = hp_res:get(1)
+            let port = hp_res:get(2)
+            if has_port && port:len() > 0 {
+                let perr = self:validate_port(port, 0, port:len(), 0)
+                if perr != "" { return #{ tag = "err", error = perr } }
+            }
+            return #{
+                tag = "ok",
+                has_scheme = has_scheme, scheme = scheme,
+                has_authority = true, has_userinfo = has_userinfo, userinfo = userinfo,
+                host = host, has_port = has_port, port = port,
+                path = path, has_query = has_query, query = query,
+                has_fragment = has_fragment, fragment = fragment
+            }
+        }
+
+        #{
+            tag = "ok",
+            has_scheme = has_scheme, scheme = scheme,
+            has_authority = false, has_userinfo = false, userinfo = empty,
+            host = empty, has_port = false, port = empty,
+            path = hier:slice(pos, hlen), has_query = has_query, query = query,
+            has_fragment = has_fragment, fragment = fragment
+        }
+    }
+
+    // 5. O(n) exact RFC 3986 §5.2.4 `remove_dot_segments` cursor state machine (pure via TCO + run_st).
+    fn remove_dot_segments(input) {
+        let n = input:len()
+        let slash_bytes = bytes_from_str:("/")
+        run_st {
+            let out_segs = st:list(16):
+            self:rds_step(input, n, 0, false, slash_bytes, out_segs)
+            let out = st:bytes(n):
+            self:concat_segs(out_segs, 0, out_segs:len(), out)
+            out:to_bytes()
+        }
+    }
+
+    fn concat_segs(segs, i, n, out) {
+        if i >= n { return nil }
+        out:push_bytes(segs:get(i))
+        self:concat_segs(segs, i + 1, n, out)
+    }
+
+    fn rds_step(input, n, pos, virt_slash, slash_bytes, out_segs) {
+        if pos >= n && !virt_slash { return nil }
+        let rem = n - pos
+
+        // Rule A (no virtual leading slash): `../` or `./`
+        if !virt_slash {
+            if rem >= 3 && input:get(pos) == 0x2E && input:get(pos + 1) == 0x2E && input:get(pos + 2) == 0x2F {
+                return self:rds_step(input, n, pos + 3, false, slash_bytes, out_segs)
+            }
+            if rem >= 2 && input:get(pos) == 0x2E && input:get(pos + 1) == 0x2F {
+                return self:rds_step(input, n, pos + 2, false, slash_bytes, out_segs)
+            }
+        }
+
+        // Rule B: `/./` or exact `/.`
+        if virt_slash {
+            if rem >= 2 && input:get(pos) == 0x2E && input:get(pos + 1) == 0x2F {
+                return self:rds_step(input, n, pos + 2, true, slash_bytes, out_segs)
+            }
+            if rem == 1 && input:get(pos) == 0x2E {
+                return self:rds_step(input, n, n, true, slash_bytes, out_segs)
+            }
+        } else {
+            if rem >= 3 && input:get(pos) == 0x2F && input:get(pos + 1) == 0x2E && input:get(pos + 2) == 0x2F {
+                return self:rds_step(input, n, pos + 3, true, slash_bytes, out_segs)
+            }
+            if rem == 2 && input:get(pos) == 0x2F && input:get(pos + 1) == 0x2E {
+                return self:rds_step(input, n, n, true, slash_bytes, out_segs)
+            }
+        }
+
+        // Rule C: `/../` or exact `/..`
+        if virt_slash {
+            if rem >= 3 && input:get(pos) == 0x2E && input:get(pos + 1) == 0x2E && input:get(pos + 2) == 0x2F {
+                if out_segs:len() > 0 { out_segs:pop() }
+                return self:rds_step(input, n, pos + 3, true, slash_bytes, out_segs)
+            }
+            if rem == 2 && input:get(pos) == 0x2E && input:get(pos + 1) == 0x2E {
+                if out_segs:len() > 0 { out_segs:pop() }
+                return self:rds_step(input, n, n, true, slash_bytes, out_segs)
+            }
+        } else {
+            if rem >= 4 && input:get(pos) == 0x2F && input:get(pos + 1) == 0x2E && input:get(pos + 2) == 0x2E && input:get(pos + 3) == 0x2F {
+                if out_segs:len() > 0 { out_segs:pop() }
+                return self:rds_step(input, n, pos + 4, true, slash_bytes, out_segs)
+            }
+            if rem == 3 && input:get(pos) == 0x2F && input:get(pos + 1) == 0x2E && input:get(pos + 2) == 0x2E {
+                if out_segs:len() > 0 { out_segs:pop() }
+                return self:rds_step(input, n, n, true, slash_bytes, out_segs)
+            }
+        }
+
+        // Rule D (no virtual leading slash): exact `.` or `..`
+        if !virt_slash {
+            if (rem == 1 && input:get(pos) == 0x2E) || (rem == 2 && input:get(pos) == 0x2E && input:get(pos + 1) == 0x2E) {
+                return self:rds_step(input, n, n, false, slash_bytes, out_segs)
+            }
+        }
+
+        // Rule E: move first path segment to out_segs
+        if virt_slash {
+            if pos >= n {
+                out_segs:push(slash_bytes)
+                return self:rds_step(input, n, n, false, slash_bytes, out_segs)
+            }
+            let nxt = input:index_of(0x2F, pos)
+            if nxt < 0 {
+                out_segs:push(bytes_concat:(slash_bytes, input:slice(pos, n)))
+                return self:rds_step(input, n, n, false, slash_bytes, out_segs)
+            }
+            out_segs:push(bytes_concat:(slash_bytes, input:slice(pos, nxt)))
+            return self:rds_step(input, n, nxt, false, slash_bytes, out_segs)
+        }
+        let search_from = if input:get(pos) == 0x2F { pos + 1 } else { pos }
+        let nxt = input:index_of(0x2F, search_from)
+        if nxt < 0 {
+            out_segs:push(input:slice(pos, n))
+            return self:rds_step(input, n, n, false, slash_bytes, out_segs)
+        }
+        out_segs:push(input:slice(pos, nxt))
+        self:rds_step(input, n, nxt, false, slash_bytes, out_segs)
+    }
+
+    fn find_last_slash(bs, p, last) {
+        let nxt = bs:index_of(0x2F, p)
+        if nxt < 0 { return last }
+        self:find_last_slash(bs, nxt + 1, nxt)
+    }
+
+    // RFC 3986 §5.2.3 merge
+    fn merge_paths(base_has_auth, base_path, ref_path) {
+        if base_has_auth && base_path:len() == 0 {
+            return bytes_concat:(bytes_from_str:("/"), ref_path)
+        }
+        let last_slash = self:find_last_slash(base_path, 0, -1)
+        if last_slash < 0 { return ref_path }
+        bytes_concat:(base_path:slice(0, last_slash + 1), ref_path)
+    }
+
+    // RFC 3986 §5.3 Component Recomposition
+    fn format_url(u) {
+        run_st {
+            let out = st:bytes(64):
+            if u.has_scheme {
+                out:push_bytes(u.scheme)
+                out:push_byte(0x3A)
+            }
+            if u.has_authority {
+                out:push_str("//")
+                if u.has_userinfo {
+                    out:push_bytes(u.userinfo)
+                    out:push_byte(0x40)
+                }
+                out:push_bytes(u.host)
+                if u.has_port {
+                    out:push_byte(0x3A)
+                    out:push_bytes(u.port)
+                }
+            }
+            out:push_bytes(u.path)
+            if u.has_query {
+                out:push_byte(0x3F)
+                out:push_bytes(u.query)
+            }
+            if u.has_fragment {
+                out:push_byte(0x23)
+                out:push_bytes(u.fragment)
+            }
+            out:to_bytes()
+        }
+    }
+
+    // RFC 3986 §5.2 Transform References
+    fn resolve_url(base_bs, ref_bs) {
+        let b = self:parse_url(base_bs)
+        if b.tag == "err" { return b }
+        if !b.has_scheme {
+            return #{ tag = "err", error = "base URL must have a scheme" }
+        }
+        let r = self:parse_url(ref_bs)
+        if r.tag == "err" { return r }
+
+        let target = if r.has_scheme {
+            #{
+                has_scheme = true, scheme = r.scheme,
+                has_authority = r.has_authority, has_userinfo = r.has_userinfo, userinfo = r.userinfo,
+                host = r.host, has_port = r.has_port, port = r.port,
+                path = self:remove_dot_segments(r.path),
+                has_query = r.has_query, query = r.query,
+                has_fragment = r.has_fragment, fragment = r.fragment
+            }
+        } else if r.has_authority {
+            #{
+                has_scheme = true, scheme = b.scheme,
+                has_authority = true, has_userinfo = r.has_userinfo, userinfo = r.userinfo,
+                host = r.host, has_port = r.has_port, port = r.port,
+                path = self:remove_dot_segments(r.path),
+                has_query = r.has_query, query = r.query,
+                has_fragment = r.has_fragment, fragment = r.fragment
+            }
+        } else if r.path:len() == 0 {
+            #{
+                has_scheme = true, scheme = b.scheme,
+                has_authority = b.has_authority, has_userinfo = b.has_userinfo, userinfo = b.userinfo,
+                host = b.host, has_port = b.has_port, port = b.port,
+                path = b.path,
+                has_query = if r.has_query { true } else { b.has_query },
+                query = if r.has_query { r.query } else { b.query },
+                has_fragment = r.has_fragment, fragment = r.fragment
+            }
+        } else {
+            let p = if r.path:get(0) == 0x2F {
+                self:remove_dot_segments(r.path)
+            } else {
+                self:remove_dot_segments(self:merge_paths(b.has_authority, b.path, r.path))
+            }
+            #{
+                has_scheme = true, scheme = b.scheme,
+                has_authority = b.has_authority, has_userinfo = b.has_userinfo, userinfo = b.userinfo,
+                host = b.host, has_port = b.has_port, port = b.port,
+                path = p,
+                has_query = r.has_query, query = r.query,
+                has_fragment = r.has_fragment, fragment = r.fragment
+            }
+        }
+        #{ tag = "ok", value = self:format_url(target) }
+    }
+
+    // 6. application/x-www-form-urlencoded decoder (+ -> space, %XX -> byte)
+    fn decode_query_part(bs) {
+        let n = bs:len()
+        run_st {
+            let out = st:bytes(n):
+            let err = self:decode_qp_loop(bs, 0, n, out)
+            if err != "" { return #{ tag = "err", error = err } }
+            #{ tag = "ok", value = out:to_bytes() }
+        }
+    }
+
+    fn decode_qp_loop(bs, i, n, out) {
+        if i >= n { return "" }
+        let b = bs:get(i)
+        if b == 0x2B {
+            out:push_byte(0x20)
+            return self:decode_qp_loop(bs, i + 1, n, out)
+        }
+        if b == 0x25 {
+            if i + 2 >= n { return "truncated percent escape in query" }
+            let hi = self:hex_val(bs:get(i + 1))
+            let lo = self:hex_val(bs:get(i + 2))
+            if hi < 0 || lo < 0 { return "invalid hex digit in percent escape" }
+            out:push_byte((hi << 4) | lo)
+            return self:decode_qp_loop(bs, i + 3, n, out)
+        }
+        out:push_byte(b)
+        self:decode_qp_loop(bs, i + 1, n, out)
+    }
+
+    fn parse_query(raw_bs) {
+        let s = if raw_bs:len() > 0 && raw_bs:get(0) == 0x3F {
+            raw_bs:slice(1, raw_bs:len())
+        } else {
+            raw_bs
+        }
+        let n = s:len()
+        if n == 0 { return #{ tag = "ok", value = [] } }
+        run_st {
+            let pairs = st:list(8):
+            let err = self:parse_query_loop(s, 0, n, pairs)
+            if err != "" { return #{ tag = "err", error = err } }
+            #{ tag = "ok", value = pairs:to_list() }
+        }
+    }
+
+    fn parse_query_loop(s, pos, n, pairs) {
+        if pos >= n { return "" }
+        let amp = s:index_of(0x26, pos)
+        let end = if amp >= 0 { amp } else { n }
+        if end > pos {
+            let item = s:slice(pos, end)
+            let eq = item:index_of(0x3D, 0)
+            let rk = if eq >= 0 { item:slice(0, eq) } else { item }
+            let rv = if eq >= 0 { item:slice(eq + 1, item:len()) } else { bytes_empty:() }
+            let dk = self:decode_query_part(rk)
+            if dk.tag == "err" { return dk.error }
+            let dv = self:decode_query_part(rv)
+            if dv.tag == "err" { return dv.error }
+            pairs:push((dk.value, dv.value))
+        }
+        if amp < 0 { return "" }
+        self:parse_query_loop(s, amp + 1, n, pairs)
+    }
+}

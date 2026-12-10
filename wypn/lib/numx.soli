@@ -1,0 +1,263 @@
+// numx — Numerically stable online statistics, quantiles, and exact Decimal64 (#09).
+// 100% PURE `def numx` (zero effects!) — Neumaier sum, shifted-origin Welford variance,
+// pure Newton-Raphson sqrt, pure TCO Decimal64 parser/formatter & HALF_EVEN arithmetic.
+
+def numx {
+    fn norm_zero(x) {
+        if x == 0.0 { return 0.0 }
+        x
+    }
+
+    // Pure Soli Newton-Raphson square root (zero L2 libm dependency).
+    fn sqrt_newton(x) {
+        if x <= 0.0 { return 0.0 }
+        let g0 = if x >= 1.0 { x } else { 1.0 }
+        self:sqrt_step(x, g0, 0)
+    }
+
+    fn sqrt_step(x, g, it) {
+        if it >= 600 { return g }
+        let next = 0.5 * (g + x / g)
+        if next >= g { return g }
+        self:sqrt_step(x, next, it + 1)
+    }
+
+    // Linear-interpolated quantile over an ascending sorted List/MutList of finite Floats.
+    fn quantile_sorted(sorted, p) {
+        let n = sorted:len()
+        if n == 1 { return sorted:get(0) }
+        let idx = p * (n - 1):to_float()
+        let lo = idx:floor()
+        let hi = idx:ceil()
+        let xlo = sorted:get(lo)
+        if lo == hi { return xlo }
+        let xhi = sorted:get(hi)
+        xlo + (idx - lo:to_float()) * (xhi - xlo)
+    }
+
+    // --- Pure immutable OnlineStats (reusable in #48 bench-tap) ---
+    fn stats_init() {
+        #{
+            n = 0, skipped = 0,
+            sum = 0.0, comp = 0.0,
+            origin = 0.0, mean_shift = 0.0, m2 = 0.0,
+            minv = 0.0, maxv = 0.0
+        }
+    }
+
+    fn stats_skip(s) {
+        s#{ skipped = s.skipped + 1 }
+    }
+
+    fn stats_update(s, x) {
+        let n1 = s.n + 1
+        let t = s.sum + x
+        let comp1 = if s.sum:abs() >= x:abs() {
+            s.comp + ((s.sum - t) + x)
+        } else {
+            s.comp + ((x - t) + s.sum)
+        }
+        if n1 == 1 {
+            return #{
+                n = 1, skipped = s.skipped,
+                sum = t, comp = comp1,
+                origin = x, mean_shift = 0.0, m2 = 0.0,
+                minv = x, maxv = x
+            }
+        }
+        let dx = x - s.origin
+        let delta = dx - s.mean_shift
+        let ms1 = s.mean_shift + delta / n1:to_float()
+        let delta2 = dx - ms1
+        #{
+            n = n1, skipped = s.skipped,
+            sum = t, comp = comp1,
+            origin = s.origin, mean_shift = ms1, m2 = s.m2 + delta * delta2,
+            minv = if x < s.minv { x } else { s.minv },
+            maxv = if x > s.maxv { x } else { s.maxv }
+        }
+    }
+
+    fn stats_finalize(s) {
+        let total = s.sum + s.comp
+        let mean_v = if !total:is_inf() && !total:is_nan() {
+            total / s.n:to_float()
+        } else {
+            s.origin + s.mean_shift
+        }
+        let var_raw = if s.n <= 1 { 0.0 } else { s.m2 / (s.n - 1):to_float() }
+        let var_v = if var_raw < 0.0 { 0.0 } else { var_raw }
+        #{
+            count = s.n,
+            skipped = s.skipped,
+            sum = self:norm_zero(total),
+            mean = self:norm_zero(mean_v),
+            variance = self:norm_zero(var_v),
+            stddev = self:norm_zero(self:sqrt_newton(var_v)),
+            min = self:norm_zero(s.minv),
+            max = self:norm_zero(s.maxv)
+        }
+    }
+
+    // --- Decimal64 exact fixed-point arithmetic (100% pure TCO!) ---
+    fn pow10(scale) {
+        if scale == 0 { return 1 }
+        if scale == 1 { return 10 }
+        if scale == 2 { return 100 }
+        if scale == 3 { return 1000 }
+        if scale == 4 { return 10000 }
+        if scale == 5 { return 100000 }
+        1000000
+    }
+
+    fn trim_left(bs, s, e) {
+        if s >= e { return s }
+        let b = bs:get(s)
+        if b == 0x20 || b == 0x09 || b == 0x0D || b == 0x0A {
+            return self:trim_left(bs, s + 1, e)
+        }
+        s
+    }
+
+    fn trim_right(bs, s, e) {
+        if e <= s { return e }
+        let b = bs:get(e - 1)
+        if b == 0x20 || b == 0x09 || b == 0x0D || b == 0x0A {
+            return self:trim_right(bs, s, e - 1)
+        }
+        e
+    }
+
+    fn parse_dec64_bytes(bs, scale) {
+        let n = bs:len()
+        let s0 = self:trim_left(bs, 0, n)
+        let e = self:trim_right(bs, s0, n)
+        if s0 >= e { return #{ tag = "err", error = "empty decimal value" } }
+        let first = bs:get(s0)
+        let neg = first == 0x2D
+        let s = if first == 0x2D || first == 0x2B { s0 + 1 } else { s0 }
+        if s >= e { return #{ tag = "err", error = "sign without digits" } }
+        self:parse_dec_scan(bs, s, e, scale, neg, 0, 0, 0, false, 0x8000000000000000, -922337203685477580)
+    }
+
+    fn parse_dec_scan(bs, i, e, scale, neg, acc, int_d, frac_d, seen_dot, min_i64, min_div10) {
+        if i >= e {
+            if int_d + frac_d == 0 {
+                return #{ tag = "err", error = "decimal has no digits" }
+            }
+            return self:parse_dec_pad(acc, scale - frac_d, neg, min_i64, min_div10)
+        }
+        let b = bs:get(i)
+        if b == 0x2E {
+            if seen_dot { return #{ tag = "err", error = "multiple decimal points" } }
+            return self:parse_dec_scan(bs, i + 1, e, scale, neg, acc, int_d, frac_d, true, min_i64, min_div10)
+        }
+        if b < 0x30 || b > 0x39 {
+            return #{ tag = "err", error = "invalid character in decimal value" }
+        }
+        let d = b - 0x30
+        if seen_dot && frac_d + 1 > scale {
+            return #{ tag = "err", error = "too many fractional digits for scale" }
+        }
+        if acc < min_div10 {
+            return #{ tag = "err", error = "signed 64-bit integer overflow in decimal parse" }
+        }
+        let acc10 = acc * 10
+        if acc10 < min_i64 + d {
+            return #{ tag = "err", error = "signed 64-bit integer overflow in decimal parse" }
+        }
+        let next_int = if seen_dot { int_d } else { int_d + 1 }
+        let next_frac = if seen_dot { frac_d + 1 } else { frac_d }
+        self:parse_dec_scan(bs, i + 1, e, scale, neg, acc10 - d, next_int, next_frac, seen_dot, min_i64, min_div10)
+    }
+
+    fn parse_dec_pad(acc, pad, neg, min_i64, min_div10) {
+        if pad <= 0 {
+            if neg { return #{ tag = "ok", value = acc } }
+            if acc == min_i64 {
+                return #{ tag = "err", error = "signed 64-bit integer overflow (exceeds INT64_MAX)" }
+            }
+            return #{ tag = "ok", value = -acc }
+        }
+        if acc < min_div10 {
+            return #{ tag = "err", error = "signed 64-bit integer overflow while scaling decimal" }
+        }
+        self:parse_dec_pad(acc * 10, pad - 1, neg, min_i64, min_div10)
+    }
+
+    fn checked_add(a, b) {
+        let max_i64 = 0x7fffffffffffffff
+        let min_i64 = 0x8000000000000000
+        if b > 0 && a > max_i64 - b {
+            return #{ tag = "err", error = "signed 64-bit integer overflow in addition" }
+        }
+        if b < 0 && a < min_i64 - b {
+            return #{ tag = "err", error = "signed 64-bit integer underflow in addition" }
+        }
+        #{ tag = "ok", value = a + b }
+    }
+
+    fn mul_div_half_even(total, bps, denom) {
+        if total == 0 || bps == 0 {
+            return #{ tag = "ok", value = 0 }
+        }
+        let max_i64 = 0x7fffffffffffffff
+        let min_i64 = 0x8000000000000000
+        let q0 = total / denom
+        let r0 = total % denom
+
+        if total < 0 {
+            let prod_r = (-r0) * bps
+            let q_add = prod_r / denom
+            let rem = prod_r % denom
+            if q0 < min_i64 / bps {
+                return #{ tag = "err", error = "signed 64-bit integer overflow in tax multiply" }
+            }
+            let q_base = q0 * bps
+            if q_base < min_i64 + q_add {
+                return #{ tag = "err", error = "signed 64-bit integer overflow in tax add" }
+            }
+            let q_neg = q_base - q_add
+            let twice_rem = rem * 2
+            if twice_rem > denom || (twice_rem == denom && (q_neg % 2) != 0) {
+                if q_neg == min_i64 {
+                    return #{ tag = "err", error = "signed 64-bit integer overflow in tax rounding" }
+                }
+                return #{ tag = "ok", value = q_neg - 1 }
+            }
+            return #{ tag = "ok", value = q_neg }
+        }
+
+        let prod_r = r0 * bps
+        let q_add = prod_r / denom
+        let rem = prod_r % denom
+        if q0 > max_i64 / bps {
+            return #{ tag = "err", error = "signed 64-bit integer overflow in tax multiply" }
+        }
+        let q_base = q0 * bps
+        if q_base > max_i64 - q_add {
+            return #{ tag = "err", error = "signed 64-bit integer overflow in tax add" }
+        }
+        let q_pos = q_base + q_add
+        let twice_rem = rem * 2
+        if twice_rem > denom || (twice_rem == denom && (q_pos % 2) != 0) {
+            if q_pos == max_i64 {
+                return #{ tag = "err", error = "signed 64-bit integer overflow in tax rounding" }
+            }
+            return #{ tag = "ok", value = q_pos + 1 }
+        }
+        #{ tag = "ok", value = q_pos }
+    }
+
+    fn format_dec64(v, scale) {
+        if scale == 0 { return to_str:(v) }
+        let p = self:pow10(scale)
+        let neg = v < 0
+        let whole = if neg { -(v / p) } else { v / p }
+        let frac = if neg { -(v % p) } else { v % p }
+        let fs = to_str:(frac)
+        let pad = "0":repeat(scale - fs:len())
+        if neg { return "-{whole}.{pad}{fs}" }
+        "{whole}.{pad}{fs}"
+    }
+}

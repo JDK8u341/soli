@@ -74,6 +74,15 @@ func newBuiltins() map[string]*BuiltinDef {
 		"compose": builtinCompose(),
 		"assert":  builtinAssert(),
 		"panic":   builtinPanic(),
+
+		// Bytes constructors & safe numeric parsers
+		"bytes_empty":     builtinBytesEmpty(),
+		"bytes_from_str":  builtinBytesFromStr(),
+		"bytes_from_list": builtinBytesFromList(),
+		"bytes_repeat":    builtinBytesRepeat(),
+		"bytes_concat":    builtinBytesConcat(),
+		"parse_int":       builtinParseInt(),
+		"parse_float":     builtinParseFloat(),
 	}
 
 	registerEffectBuiltins(m)
@@ -167,6 +176,101 @@ func builtinParseIntString(s string) (int64, error) {
 }
 
 // --- Conversions & introspection ---
+
+func builtinParseInt() *BuiltinDef {
+	return &BuiltinDef{
+		Name:       "parse_int",
+		IsEffect:   false,
+		ParamCount: -1,
+		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
+			v, err := unaryArg("parse_int", self, args)
+			if err != nil {
+				return nil, err
+			}
+			var raw string
+			switch x := v.(type) {
+			case StrVal:
+				raw = x.V
+			case *BytesVal:
+				raw = string(x.Data)
+			default:
+				return &RecordVal{Fields: map[string]Value{
+					"tag":   StrVal{V: "err"},
+					"error": StrVal{V: fmt.Sprintf("parse_int: expected Str or Bytes, got %s", v.TypeName())},
+				}}, nil
+			}
+			s := strings.Trim(raw, " \t\r\n")
+			if s == "" || strings.ContainsRune(s, '_') {
+				return &RecordVal{Fields: map[string]Value{
+					"tag":   StrVal{V: "err"},
+					"error": StrVal{V: fmt.Sprintf("invalid integer: %q", raw)},
+				}}, nil
+			}
+			n, err := strconv.ParseInt(s, 10, 64)
+			if err != nil {
+				return &RecordVal{Fields: map[string]Value{
+					"tag":   StrVal{V: "err"},
+					"error": StrVal{V: err.Error()},
+				}}, nil
+			}
+			return &RecordVal{Fields: map[string]Value{
+				"tag":   StrVal{V: "ok"},
+				"value": IntVal{V: n},
+			}}, nil
+		},
+	}
+}
+
+func builtinParseFloat() *BuiltinDef {
+	return &BuiltinDef{
+		Name:       "parse_float",
+		IsEffect:   false,
+		ParamCount: -1,
+		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
+			v, err := unaryArg("parse_float", self, args)
+			if err != nil {
+				return nil, err
+			}
+			var raw string
+			switch x := v.(type) {
+			case StrVal:
+				raw = x.V
+			case *BytesVal:
+				raw = string(x.Data)
+			default:
+				return &RecordVal{Fields: map[string]Value{
+					"tag":   StrVal{V: "err"},
+					"error": StrVal{V: fmt.Sprintf("parse_float: expected Str or Bytes, got %s", v.TypeName())},
+				}}, nil
+			}
+			s := strings.Trim(raw, " \t\r\n")
+			if s == "" || strings.ContainsRune(s, '_') {
+				return &RecordVal{Fields: map[string]Value{
+					"tag":   StrVal{V: "err"},
+					"error": StrVal{V: fmt.Sprintf("invalid float: %q", raw)},
+				}}, nil
+			}
+			lower := strings.ToLower(s)
+			if strings.HasPrefix(lower, "0x") || strings.HasPrefix(lower, "+0x") || strings.HasPrefix(lower, "-0x") {
+				return &RecordVal{Fields: map[string]Value{
+					"tag":   StrVal{V: "err"},
+					"error": StrVal{V: fmt.Sprintf("invalid decimal float: %q", raw)},
+				}}, nil
+			}
+			f, err := strconv.ParseFloat(s, 64)
+			if err != nil {
+				return &RecordVal{Fields: map[string]Value{
+					"tag":   StrVal{V: "err"},
+					"error": StrVal{V: err.Error()},
+				}}, nil
+			}
+			return &RecordVal{Fields: map[string]Value{
+				"tag":   StrVal{V: "ok"},
+				"value": FloatVal{V: f},
+			}}, nil
+		},
+	}
+}
 
 func builtinToStr() *BuiltinDef {
 	return &BuiltinDef{
@@ -321,6 +425,21 @@ func builtinConcat() *BuiltinDef {
 				}
 				return StrVal{V: sb.String()}, nil
 			}
+			if _, isBytes := args[0].(*BytesVal); isBytes {
+				total := 0
+				for _, a := range args {
+					b, ok := a.(*BytesVal)
+					if !ok {
+						return nil, fmt.Errorf("concat: cannot mix Bytes with %s", a.TypeName())
+					}
+					total += len(b.Data)
+				}
+				out := make([]byte, 0, total)
+				for _, a := range args {
+					out = append(out, a.(*BytesVal).Data...)
+				}
+				return &BytesVal{Data: out}, nil
+			}
 			total := 0
 			for _, a := range args {
 				l, ok := a.(*ListVal)
@@ -357,6 +476,12 @@ func builtinLen() *BuiltinDef {
 				return IntVal{V: int64(len(x.Fields))}, nil
 			case StrVal:
 				return IntVal{V: int64(utf8.RuneCountInString(x.V))}, nil
+			case *BytesVal:
+				return IntVal{V: int64(len(x.Data))}, nil
+			case *ByteBufVal:
+				return IntVal{V: int64(len(x.Data))}, nil
+			case *MutListVal:
+				return IntVal{V: int64(len(x.Elems))}, nil
 			default:
 				return nil, fmt.Errorf("len: unsupported type %s", v.TypeName())
 			}

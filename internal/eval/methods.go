@@ -35,6 +35,16 @@ func evalValueMethod(target Value, name string, args []Value) (Value, error) {
 		res, ok, err = evalBoolMethod(v, name, args)
 	case StrVal:
 		res, ok, err = evalStrMethod(v, name, args)
+	case *BytesVal:
+		res, ok, err = evalBytesMethod(v, name, args)
+	case *ByteBufVal:
+		res, ok, err = evalByteBufMethod(v, name, args)
+	case *MutListVal:
+		res, ok, err = evalMutListMethod(v, name, args)
+	case *STRefVal:
+		res, ok, err = evalSTRefMethod(v, name, args)
+	case *FileHandleVal:
+		res, ok, err = evalFileHandleMethod(v, name, args)
 	case *ListVal:
 		res, ok, err = evalListMethod(v, name, args)
 	case *TupleVal:

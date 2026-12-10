@@ -29,8 +29,8 @@ def math {
         }
     }
 
-    // Factorial as a memoized parameterized singleton.
-    def fact(n)(
+    // Factorial as an explicitly memoized parameterized singleton.
+    memo def fact(n)(
         using fact(n - 1) -> prev;
     ) {
         fn : {
@@ -40,7 +40,7 @@ def math {
     }
 
     // Fibonacci as an automatic O(n) memoized singleton graph.
-    def fib(n)(
+    memo def fib(n)(
         using fib(n - 1) -> a;
         using fib(n - 2) -> b;
     ) {

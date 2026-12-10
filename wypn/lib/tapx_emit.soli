@@ -1,0 +1,123 @@
+// tapx_emit — TAP v14 assertion emitter & summary/JSON report formatter (#10, module 3/3).
+// Typed effects: `tap_report` requires only `IO`; `tap_emitter` requires `IO` + `State`.
+
+effect[IO] def tap_report(
+    using io;
+) {
+    fn write_summary(s) {
+        let f = s.files
+        let tot = s.total
+        let p = s.passed
+        let fl = s.failed
+        let sk = s.skipped
+        let tf = s.todo_fail
+        let tp = s.todo_pass
+        let st = s.subtests
+        let pok = s.plan_ok
+        let bo = s.bailed_out
+        let status = s.status
+        io:print("files={f}\n"):
+        io:print("total={tot}\n"):
+        io:print("passed={p}\n"):
+        io:print("failed={fl}\n"):
+        io:print("skipped={sk}\n"):
+        io:print("todo_fail={tf}\n"):
+        io:print("todo_pass={tp}\n"):
+        io:print("subtests={st}\n"):
+        io:print("plan_ok={pok}\n"):
+        io:print("bailed_out={bo}\n"):
+        io:print("status={status}\n"):
+    }
+
+    fn write_json(s) {
+        let f = s.files
+        let tot = s.total
+        let p = s.passed
+        let fl = s.failed
+        let sk = s.skipped
+        let tf = s.todo_fail
+        let tp = s.todo_pass
+        let st = s.subtests
+        let pok = s.plan_ok
+        let bo = s.bailed_out
+        let status = s.status
+        io:print("\{\"files\":{f},\"total\":{tot},\"passed\":{p},\"failed\":{fl},\"skipped\":{sk},\"todo_fail\":{tf},\"todo_pass\":{tp},\"subtests\":{st},\"plan_ok\":{pok},\"bailed_out\":{bo},\"status\":\"{status}\"}\n"):
+    }
+}
+
+// Reusable TAP Version 14 self-test assertion emitter (for #11..#100 stdlib tests).
+effect[IO, State] def tap_emitter(
+    using io;
+) {
+    state depth = 0
+    state seq = 0
+
+    fn init(indent_depth) {
+        depth = indent_depth
+        seq = 0
+    }
+
+    fn indent() { "    ":repeat(depth) }
+
+    fn version14() {
+        if depth == 0 { io:print("TAP version 14\n"): }
+    }
+
+    fn plan(n) {
+        let ind = self:indent()
+        io:print("{ind}1..{n}\n"):
+    }
+
+    fn plan_skip(reason) {
+        let ind = self:indent()
+        io:print("{ind}1..0 # SKIP {reason}\n"):
+    }
+
+    fn ok(desc) {
+        seq = seq + 1
+        let ind = self:indent()
+        io:print("{ind}ok {seq} - {desc}\n"):
+    }
+
+    fn not_ok(desc) {
+        seq = seq + 1
+        let ind = self:indent()
+        io:print("{ind}not ok {seq} - {desc}\n"):
+    }
+
+    fn skip(desc, reason) {
+        seq = seq + 1
+        let ind = self:indent()
+        io:print("{ind}ok {seq} - {desc} # SKIP {reason}\n"):
+    }
+
+    fn todo(passed_flag, desc, reason) {
+        seq = seq + 1
+        let ind = self:indent()
+        let prefix = if passed_flag { "ok" } else { "not ok" }
+        io:print("{ind}{prefix} {seq} - {desc} # TODO {reason}\n"):
+    }
+
+    fn diag_yaml_lines(ind, lines, i, n) {
+        if i >= n { return nil }
+        let ln = lines:get(i)
+        io:print("{ind}  {ln}\n"):
+        self:diag_yaml_lines(ind, lines, i + 1, n)
+    }
+
+    fn diag_yaml(lines) {
+        let ind = self:indent()
+        io:print("{ind}  ---\n"):
+        self:diag_yaml_lines(ind, lines, 0, lines:len())
+        io:print("{ind}  ...\n"):
+    }
+
+    fn subtest_comment(name) {
+        let ind = self:indent()
+        io:print("{ind}# Subtest: {name}\n"):
+    }
+
+    fn bail_out(reason) {
+        io:print("Bail out! {reason}\n"):
+    }
+}

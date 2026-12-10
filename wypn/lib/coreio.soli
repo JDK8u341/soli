@@ -1,0 +1,47 @@
+// coreio — Foundational buffered byte-stream & formatting utilities (#01).
+// Reused across #02..#10.
+
+def coreio {
+    fn chunk_size() { 32768 }
+
+    // Format a right-aligned 6-column ASCII decimal line number followed by '\t'.
+    fn format_line_prefix(num) {
+        let s = to_str:(num)
+        let n = s:len()
+        if n >= 6 {
+            return "{s}\t"
+        }
+        let pad = " ":repeat(6 - n)
+        "{pad}{s}\t"
+    }
+
+    // Parse a non-negative ASCII decimal integer string, returning -1 if invalid.
+    fn parse_uint_ascii(s) {
+        let bs = bytes_from_str:(s)
+        let n = bs:len()
+        if n == 0 {
+            return -1
+        }
+        return self:parse_uint_bytes(bs, 0, n)
+    }
+
+    fn parse_uint_bytes(bs, start, end) {
+        if start >= end {
+            return -1
+        }
+        let acc = 0
+        // Pure helper using digit validation via tail recursion on short decimal strings.
+        return self:parse_uint_rec(bs, start, end, acc)
+    }
+
+    fn parse_uint_rec(bs, i, end, acc) {
+        if i >= end {
+            return acc
+        }
+        let b = bs:get(i)
+        if b < 0x30 || b > 0x39 {
+            return -1
+        }
+        return self:parse_uint_rec(bs, i + 1, end, acc * 10 + (b - 0x30))
+    }
+}

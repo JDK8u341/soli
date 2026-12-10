@@ -1,0 +1,167 @@
+// mapx — Clean-room open-addressing hash map with FNV-1a 64-bit avalanche mixing (#05).
+// Pure `mapx_hash` + first-class `effect[ST] def mapx` (zero global singletons, zero IO/State!).
+
+def mapx_hash {
+    // FNV-1a 64-bit with SplitMix-style avalanche finalizer to defeat prefix-similar keys.
+    fn hash_bytes(bs) {
+        self:hash_step(bs, 0, bs:len(), 0xcbf29ce484222325, 0x100000001b3)
+    }
+
+    fn hash_step(bs, i, n, h, prime) {
+        if i >= n {
+            let h1 = h ^ (h >>> 33)
+            let h2 = h1 * 0xff51afd7ed558ccd
+            return h2 ^ (h2 >>> 33)
+        }
+        self:hash_step(bs, i + 1, n, (h ^ bs:get(i)) * prime, prime)
+    }
+
+    fn next_pow2(c, target) {
+        if c >= target { return c }
+        self:next_pow2(c << 1, target)
+    }
+}
+
+effect[ST] def mapx(
+    using st;
+    using mapx_hash;
+) {
+    fn make(initial_cap) {
+        let c = mapx_hash:next_pow2(16, initial_cap)
+        #{
+            cap = st:ref(c):,
+            len = st:ref(0):,
+            keys = st:ref(st:list_filled(c, nil):):,
+            hashes = st:ref(st:list_filled(c, 0):):,
+            vals = st:ref(st:list_filled(c, nil):):
+        }
+    }
+
+    fn size(m) { m.len:get() }
+
+    fn insert_rehash_slot(keys, hashes, vals, mask, idx, k, h, v) {
+        if keys:get(idx):is_nil() {
+            keys:set(idx, k)
+            hashes:set(idx, h)
+            vals:set(idx, v)
+            return nil
+        }
+        self:insert_rehash_slot(keys, hashes, vals, mask, (idx + 1) & mask, k, h, v)
+    }
+
+    fn rehash_loop(old_keys, old_hashes, old_vals, i, old_cap, keys, hashes, vals, mask) {
+        if i >= old_cap { return nil }
+        let k = old_keys:get(i)
+        if !k:is_nil() {
+            let h = old_hashes:get(i)
+            self:insert_rehash_slot(keys, hashes, vals, mask, h & mask, k, h, old_vals:get(i))
+        }
+        self:rehash_loop(old_keys, old_hashes, old_vals, i + 1, old_cap, keys, hashes, vals, mask)
+    }
+
+    fn resize(m, new_cap) {
+        let old_cap = m.cap:get()
+        let old_keys = m.keys:get()
+        let old_hashes = m.hashes:get()
+        let old_vals = m.vals:get()
+
+        let keys = st:list_filled(new_cap, nil):
+        let hashes = st:list_filled(new_cap, 0):
+        let vals = st:list_filled(new_cap, nil):
+        self:rehash_loop(old_keys, old_hashes, old_vals, 0, old_cap, keys, hashes, vals, new_cap - 1)
+
+        m.cap:set(new_cap)
+        m.keys:set(keys)
+        m.hashes:set(hashes)
+        m.vals:set(vals)
+    }
+
+    // Increment integer counter for Bytes key `k` by 1.
+    fn inc(m, k) {
+        let cur_len = m.len:get()
+        let cur_cap = m.cap:get()
+        if (cur_len + 1) * 10 > cur_cap * 7 {
+            self:resize(m, cur_cap << 1)
+        }
+        let h = mapx_hash:hash_bytes(k)
+        let cap_n = m.cap:get()
+        self:inc_probe(m, m.keys:get(), m.hashes:get(), m.vals:get(), cap_n - 1, h & (cap_n - 1), k, h)
+    }
+
+    fn inc_probe(m, keys, hashes, vals, mask, idx, k, h) {
+        let slot_k = keys:get(idx)
+        if slot_k:is_nil() {
+            keys:set(idx, k)
+            hashes:set(idx, h)
+            vals:set(idx, 1)
+            m.len:set(m.len:get() + 1)
+            return nil
+        }
+        if hashes:get(idx) == h && slot_k == k {
+            vals:set(idx, vals:get(idx) + 1)
+            return nil
+        }
+        self:inc_probe(m, keys, hashes, vals, mask, (idx + 1) & mask, k, h)
+    }
+
+    // Generic put/get (reused by #08 csvkit hash join!)
+    fn put(m, k, v) {
+        let cur_len = m.len:get()
+        let cur_cap = m.cap:get()
+        if (cur_len + 1) * 10 > cur_cap * 7 {
+            self:resize(m, cur_cap << 1)
+        }
+        let h = mapx_hash:hash_bytes(k)
+        let cap_n = m.cap:get()
+        self:put_probe(m, m.keys:get(), m.hashes:get(), m.vals:get(), cap_n - 1, h & (cap_n - 1), k, h, v)
+    }
+
+    fn put_probe(m, keys, hashes, vals, mask, idx, k, h, v) {
+        let slot_k = keys:get(idx)
+        if slot_k:is_nil() {
+            keys:set(idx, k)
+            hashes:set(idx, h)
+            vals:set(idx, v)
+            m.len:set(m.len:get() + 1)
+            return nil
+        }
+        if hashes:get(idx) == h && slot_k == k {
+            vals:set(idx, v)
+            return nil
+        }
+        self:put_probe(m, keys, hashes, vals, mask, (idx + 1) & mask, k, h, v)
+    }
+
+    fn get(m, k) {
+        let h = mapx_hash:hash_bytes(k)
+        let cap_n = m.cap:get()
+        self:get_probe(m.keys:get(), m.hashes:get(), m.vals:get(), cap_n - 1, h & (cap_n - 1), k, h)
+    }
+
+    fn get_probe(keys, hashes, vals, mask, idx, k, h) {
+        let slot_k = keys:get(idx)
+        if slot_k:is_nil() { return nil }
+        if hashes:get(idx) == h && slot_k == k {
+            return vals:get(idx)
+        }
+        self:get_probe(keys, hashes, vals, mask, (idx + 1) & mask, k, h)
+    }
+
+    // Collect surviving entries as immutable List of (-count, key) tuples for deterministic sorting.
+    fn collect_sorted_keys(m, min_count) {
+        let out = st:list(m.len:get()):
+        self:collect_loop(m.keys:get(), m.vals:get(), 0, m.cap:get(), min_count, out)
+    }
+
+    fn collect_loop(keys, vals, i, cap_n, min_count, out) {
+        if i >= cap_n { return out:to_list() }
+        let k = keys:get(i)
+        if !k:is_nil() {
+            let c = vals:get(i)
+            if c >= min_count {
+                out:push((-c, k))
+            }
+        }
+        self:collect_loop(keys, vals, i + 1, cap_n, min_count, out)
+    }
+}

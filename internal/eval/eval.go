@@ -43,22 +43,31 @@ func newWiringCtx() *WiringCtx {
 	}
 }
 
+type ioBuffers struct {
+	stdinSrc  io.Reader
+	stdinBuf  *bufio.Reader
+	stdoutSrc io.Writer
+	stdoutBuf *bufio.Writer
+}
+
 // Runtime executes a validated Soli AST Program.
 type Runtime struct {
-	Program   *ast.Program
-	TopDefs   map[string]*ast.DefDecl
-	Entries   []*ast.EntryDecl
-	Builtins  map[string]*BuiltinDef
-	Memo      map[string]*NodeInstance
-	Stdout    io.Writer
-	Stderr    io.Writer
-	Stdin     io.Reader
-	Args      []string
-	Stats     Stats
-	nextID    uint64
-	evalStack []string
-	stdinSrc     io.Reader
-	stdinBuf     *bufio.Reader
+	Program      *ast.Program
+	TopDefs      map[string]*ast.DefDecl
+	Entries      []*ast.EntryDecl
+	Builtins     map[string]*BuiltinDef
+	Memo         map[string]*NodeInstance
+	Stdout       io.Writer
+	Stderr       io.Writer
+	Stdin        io.Reader
+	Args         []string
+	Stats        Stats
+	stats        *Stats
+	nextID       uint64
+	nextIDPtr    *uint64
+	evalStack    []string
+	handlers     []*activeHandler
+	ioBufs       *ioBuffers
 	activeWiring *WiringCtx
 	initErr      error
 }
@@ -73,7 +82,10 @@ func New(prog *ast.Program) *Runtime {
 		Stdout:   os.Stdout,
 		Stderr:   os.Stderr,
 		Stdin:    os.Stdin,
+		ioBufs:   &ioBuffers{},
 	}
+	rt.stats = &rt.Stats
+	rt.nextIDPtr = &rt.nextID
 	if stdDefs, err := std.LoadDefs(); err != nil {
 		rt.initErr = err
 	} else {
@@ -92,6 +104,31 @@ func New(prog *ast.Program) *Runtime {
 	return rt
 }
 
+func (rt *Runtime) forkForFiber(ah *activeHandler) *Runtime {
+	evalCopy := make([]string, len(rt.evalStack))
+	copy(evalCopy, rt.evalStack)
+	handlersCopy := make([]*activeHandler, len(rt.handlers)+1)
+	copy(handlersCopy, rt.handlers)
+	handlersCopy[len(rt.handlers)] = ah
+	return &Runtime{
+		Program:      rt.Program,
+		TopDefs:      rt.TopDefs,
+		Entries:      rt.Entries,
+		Builtins:     rt.Builtins,
+		Memo:         rt.Memo,
+		Stdout:       rt.Stdout,
+		Stderr:       rt.Stderr,
+		Stdin:        rt.Stdin,
+		Args:         rt.Args,
+		stats:        rt.stats,
+		nextIDPtr:    rt.nextIDPtr,
+		evalStack:    evalCopy,
+		handlers:     handlersCopy,
+		ioBufs:       rt.ioBufs,
+		activeWiring: rt.activeWiring,
+	}
+}
+
 func (rt *Runtime) stdout() io.Writer {
 	if rt.Stdout == nil {
 		return os.Stdout
@@ -106,16 +143,33 @@ func (rt *Runtime) stderr() io.Writer {
 	return rt.Stderr
 }
 
+func (rt *Runtime) stdoutWriter() *bufio.Writer {
+	dst := rt.stdout()
+	if rt.ioBufs.stdoutBuf == nil || rt.ioBufs.stdoutSrc != dst {
+		rt.ioBufs.stdoutSrc = dst
+		rt.ioBufs.stdoutBuf = bufio.NewWriterSize(dst, 64*1024)
+	}
+	return rt.ioBufs.stdoutBuf
+}
+
+// Flush flushes any buffered stdout bytes.
+func (rt *Runtime) Flush() error {
+	if rt.ioBufs != nil && rt.ioBufs.stdoutBuf != nil {
+		return rt.ioBufs.stdoutBuf.Flush()
+	}
+	return nil
+}
+
 func (rt *Runtime) getStdinReader() *bufio.Reader {
 	src := rt.Stdin
 	if src == nil {
 		src = os.Stdin
 	}
-	if rt.stdinBuf == nil || rt.stdinSrc != src {
-		rt.stdinSrc = src
-		rt.stdinBuf = bufio.NewReader(src)
+	if rt.ioBufs.stdinBuf == nil || rt.ioBufs.stdinSrc != src {
+		rt.ioBufs.stdinSrc = src
+		rt.ioBufs.stdinBuf = bufio.NewReaderSize(src, 64*1024)
 	}
-	return rt.stdinBuf
+	return rt.ioBufs.stdinBuf
 }
 
 func (rt *Runtime) effectiveWiring(nodeWiring *WiringCtx) *WiringCtx {
@@ -126,8 +180,8 @@ func (rt *Runtime) effectiveWiring(nodeWiring *WiringCtx) *WiringCtx {
 }
 
 func (rt *Runtime) allocID() uint64 {
-	rt.nextID++
-	return rt.nextID
+	*rt.nextIDPtr++
+	return *rt.nextIDPtr
 }
 
 // RunEntry finds and runs the specified entry (or default/prod/first entry if empty).
@@ -187,7 +241,11 @@ func (rt *Runtime) RunEntry(entryName string) (Value, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: entry %q: %w", target.Pos, target.Name, err)
 	}
-	return rt.triggerNode(rootNode, nil)
+	res, err := rt.triggerNode(rootNode, nil)
+	if flushErr := rt.Flush(); err == nil && flushErr != nil {
+		return nil, flushErr
+	}
+	return res, err
 }
 
 func (rt *Runtime) evalWiringExpr(expr ast.Expr, wiring *WiringCtx) (*NodeInstance, error) {
@@ -258,49 +316,56 @@ func (rt *Runtime) instantiateUserDef(d *ast.DefDecl, parent *NodeInstance, args
 		return nil, fmt.Errorf("def %q expects %d parameter(s), got %d", d.Name, len(d.Params), len(args))
 	}
 
+	isEff := d.HasEffects()
+
 	// Effect singletons (0-arg, top-level, non-new): share per-entry singleton
-	if d.IsEffect && !isNew && parent == nil && len(args) == 0 && wiring != nil {
+	if isEff && !isNew && parent == nil && len(args) == 0 && wiring != nil {
 		if existing, ok := wiring.Singletons[d.Name]; ok {
 			return existing, nil
 		}
 	}
 
-	// Pure global parameterized singleton memoization
+	// Global memoization ONLY for:
+	//   - 0-arg pure singletons (lazy shared module/CAF), OR
+	//   - explicit `memo def(args)` DP singletons.
+	// Ordinary parameterized pure `def(args)` is GC-able and NOT pinned in rt.Memo!
 	var canonKey string
-	if !d.IsEffect && !isNew {
+	shouldMemo := !isEff && !isNew && (len(args) == 0 || d.IsMemo)
+	if shouldMemo {
 		key, ok := buildDefKey(d.Name, parent, args)
 		if ok {
 			canonKey = key
 			if cached, exists := rt.Memo[canonKey]; exists {
-				rt.Stats.MemoHits++
+				rt.stats.MemoHits++
 				return cached, nil
 			}
-			rt.Stats.MemoMisses++
+			rt.stats.MemoMisses++
 		}
 	} else if isNew {
-		rt.Stats.LocalNewNodes++
+		rt.stats.LocalNewNodes++
 	}
 
 	node := &NodeInstance{
 		ID:         rt.allocID(),
 		Name:       d.Name,
 		Def:        d,
-		IsEffect:   d.IsEffect,
-		IsGlobal:   !d.IsEffect && !isNew && canonKey != "",
+		IsEffect:   isEff,
+		IsGlobal:   shouldMemo && canonKey != "",
 		CanonKey:   canonKey,
 		Parent:     parent,
 		Wiring:     wiring,
-		Params:     make(map[string]Value, len(d.Params)),
 		ArgList:    args,
-		Slots:      make(map[string]*LazySlot),
-		States:     make(map[string]*StateCell),
 		Methods:    make(map[string]*ast.FnDecl),
 		NestedDefs: make(map[string]*ast.DefDecl),
-		callMemo:   make(map[string]*callMemoEntry),
 	}
-
-	for i, p := range d.Params {
-		node.Params[p] = args[i]
+	if len(d.Params) > 0 {
+		node.Params = make(map[string]Value, len(d.Params))
+		for i, p := range d.Params {
+			node.Params[p] = args[i]
+		}
+	}
+	if len(d.Usings) > 0 {
+		node.Slots = make(map[string]*LazySlot, len(d.Usings))
 	}
 
 	// Register lazy `using` slots (UNFORCED!)
@@ -332,6 +397,7 @@ func (rt *Runtime) instantiateUserDef(d *ast.DefDecl, parent *NodeInstance, args
 	}
 
 	// Register members (fn, nested def)
+	hasStates := false
 	for _, m := range d.Members {
 		switch mem := m.(type) {
 		case *ast.FnDecl:
@@ -342,24 +408,31 @@ func (rt *Runtime) instantiateUserDef(d *ast.DefDecl, parent *NodeInstance, args
 			}
 		case *ast.DefDecl:
 			node.NestedDefs[mem.Name] = mem
+		case *ast.StateDecl:
+			hasStates = true
 		}
+	}
+	if hasStates {
+		node.States = make(map[string]*StateCell)
 	}
 
 	// Store in singleton/memo registry BEFORE state init so recursive/shared refs see it.
 	if node.IsGlobal {
 		rt.Memo[canonKey] = node
-	} else if d.IsEffect && !isNew && parent == nil && len(args) == 0 && wiring != nil {
+	} else if isEff && !isNew && parent == nil && len(args) == 0 && wiring != nil {
 		wiring.Singletons[d.Name] = node
 	}
 
-	// Initialize `state` slots in source order (effect def only).
-	for _, m := range d.Members {
-		if st, ok := m.(*ast.StateDecl); ok {
-			val, err := rt.evalExpr(st.Init, node, nil, wiring)
-			if err != nil {
-				return nil, fmt.Errorf("%s: initializing state %q: %w", st.Pos, st.Name, err)
+	// Initialize `state` slots in source order (State effect only).
+	if hasStates {
+		for _, m := range d.Members {
+			if st, ok := m.(*ast.StateDecl); ok {
+				val, err := rt.evalExpr(st.Init, node, nil, wiring)
+				if err != nil {
+					return nil, fmt.Errorf("%s: initializing state %q: %w", st.Pos, st.Name, err)
+				}
+				node.States[st.Name] = &StateCell{Val: val}
 			}
-			node.States[st.Name] = &StateCell{Val: val}
 		}
 	}
 
@@ -378,15 +451,16 @@ func (rt *Runtime) instantiateBuiltinDef(b *BuiltinDef, parent *NodeInstance, ar
 	}
 
 	var canonKey string
-	if !b.IsEffect && !isNew {
+	shouldMemo := !b.IsEffect && !isNew && len(args) == 0
+	if shouldMemo {
 		key, ok := buildDefKey(b.Name, parent, args)
 		if ok {
 			canonKey = key
 			if cached, exists := rt.Memo[canonKey]; exists {
-				rt.Stats.MemoHits++
+				rt.stats.MemoHits++
 				return cached, nil
 			}
-			rt.Stats.MemoMisses++
+			rt.stats.MemoMisses++
 		}
 	}
 
@@ -395,12 +469,11 @@ func (rt *Runtime) instantiateBuiltinDef(b *BuiltinDef, parent *NodeInstance, ar
 		Name:     b.Name,
 		Builtin:  b,
 		IsEffect: b.IsEffect,
-		IsGlobal: !b.IsEffect && !isNew && canonKey != "",
+		IsGlobal: shouldMemo && canonKey != "",
 		CanonKey: canonKey,
 		Parent:   parent,
 		Wiring:   wiring,
 		ArgList:  args,
-		callMemo: make(map[string]*callMemoEntry),
 	}
 	if node.IsGlobal {
 		rt.Memo[canonKey] = node
@@ -452,7 +525,7 @@ func (rt *Runtime) forceSlot(slot *LazySlot) (Value, error) {
 		rt.evalStack = rt.evalStack[:len(rt.evalStack)-1]
 	}()
 
-	rt.Stats.ThunksForced++
+	rt.stats.ThunksForced++
 	val, err := rt.evalUsingItem(th.Item, th.Owner)
 	if err != nil {
 		th.State = stateUnforced
@@ -689,7 +762,7 @@ func (rt *Runtime) triggerNode(node *NodeInstance, args []Value) (Value, error) 
 			return nil, fmt.Errorf("built-in def %q has no default `fn :` behavior", node.Name)
 		}
 		if node.IsEffect {
-			rt.Stats.EffectCalls++
+			rt.stats.EffectCalls++
 			return node.Builtin.OnTrigger(rt, node, args)
 		}
 		return node.Builtin.OnTrigger(rt, node, args)
@@ -703,7 +776,7 @@ func (rt *Runtime) triggerNode(node *NodeInstance, args []Value) (Value, error) 
 	}
 
 	if node.IsEffect {
-		rt.Stats.EffectCalls++
+		rt.stats.EffectCalls++
 		return rt.execFn(node, node.DefaultFn, args)
 	}
 
@@ -731,144 +804,248 @@ func (rt *Runtime) triggerNode(node *NodeInstance, args []Value) (Value, error) 
 		return val, nil
 	}
 
-	// Pure node with arguments on `fn :(args)`: memoize per (node, argKey)
-	return rt.execPureMemoized(node, ":", node.DefaultFn, args)
+	return rt.execFn(node, node.DefaultFn, args)
 }
 
-func (rt *Runtime) execPureMemoized(node *NodeInstance, label string, fn *ast.FnDecl, args []Value) (Value, error) {
-	key, ok := buildCallKey(label, args)
-	if !ok {
-		return rt.execFn(node, fn, args)
-	}
-	entry, exists := node.callMemo[key]
-	if exists {
-		switch entry.state {
-		case stateDone:
-			return entry.val, nil
-		case stateEvaluating:
-			return nil, rt.makeCycleError(fmt.Sprintf("%s:%s", node.Display(), label))
-		}
-	} else {
-		entry = &callMemoEntry{state: stateUnforced}
-		node.callMemo[key] = entry
-	}
-
-	entry.state = stateEvaluating
-	frameLabel := fmt.Sprintf("%s:%s", node.Display(), label)
-	rt.evalStack = append(rt.evalStack, frameLabel)
-	defer func() {
-		rt.evalStack = rt.evalStack[:len(rt.evalStack)-1]
-	}()
-
-	val, err := rt.execFn(node, fn, args)
-	if err != nil {
-		entry.state = stateUnforced
-		return nil, err
-	}
-	entry.val = val
-	entry.state = stateDone
-	return val, nil
+type returnSignal struct {
+	val Value
 }
 
-func buildCallKey(name string, args []Value) (string, bool) {
-	var sb strings.Builder
-	sb.WriteString(name)
-	sb.WriteByte('(')
-	for i, a := range args {
-		if i > 0 {
-			sb.WriteByte(',')
-		}
-		ak, ok := a.CanonicalKey()
-		if !ok {
-			return "", false
-		}
-		sb.WriteString(ak)
-	}
-	sb.WriteByte(')')
-	return sb.String(), true
+func (*returnSignal) Error() string { return "internal: return" }
+
+type tailCallSignal struct {
+	node *NodeInstance
+	fn   *ast.FnDecl
+	args []Value
 }
 
+func (*tailCallSignal) Error() string { return "internal: tail call" }
+
+type localVar struct {
+	name string
+	val  Value
+}
+
+type fnScope struct {
+	locals []localVar
+}
+
+func (s *fnScope) get(name string) (Value, bool) {
+	if s == nil {
+		return nil, false
+	}
+	for i := len(s.locals) - 1; i >= 0; i-- {
+		if s.locals[i].name == name {
+			return s.locals[i].val, true
+		}
+	}
+	return nil, false
+}
+
+func (s *fnScope) unwind(mark int) {
+	if s == nil || len(s.locals) <= mark {
+		return
+	}
+	for i := mark; i < len(s.locals); i++ {
+		s.locals[i].val = nil
+	}
+	s.locals = s.locals[:mark]
+}
+
+// execFn runs a user `fn` with native Tail-Call Optimization (TCO):
+// self and mutual tail calls reuse the active trampoline loop and fnScope slice
+// with O(1) Go stack space and zero per-iteration scope allocation.
 func (rt *Runtime) execFn(node *NodeInstance, fn *ast.FnDecl, args []Value) (Value, error) {
-	fnEnv := make(map[string]Value, len(fn.Params))
-	for i, p := range fn.Params {
-		fnEnv[p] = args[i]
+	scope := &fnScope{
+		locals: make([]localVar, 0, len(fn.Params)+8),
 	}
-	val, _, err := rt.evalBlock(fn.Body, node, fnEnv, rt.effectiveWiring(node.Wiring))
-	return val, err
+	for {
+		scope.unwind(0)
+		for i, p := range fn.Params {
+			scope.locals = append(scope.locals, localVar{name: p, val: args[i]})
+		}
+		val, err := rt.evalBlockTail(fn.Body, node, scope, rt.effectiveWiring(node.Wiring), true)
+		if err != nil {
+			if tc, ok := err.(*tailCallSignal); ok {
+				node = tc.node
+				fn = tc.fn
+				args = tc.args
+				continue
+			}
+			if rs, ok := err.(*returnSignal); ok {
+				return rs.val, nil
+			}
+			return nil, err
+		}
+		return val, nil
+	}
 }
 
-func (rt *Runtime) evalBlock(blk *ast.Block, node *NodeInstance, fnEnv map[string]Value, wiring *WiringCtx) (Value, bool, error) {
+func (rt *Runtime) evalBlockTail(blk *ast.Block, node *NodeInstance, fnEnv *fnScope, wiring *WiringCtx, allowTail bool) (Value, error) {
+	return rt.evalBlockScoped(blk, node, fnEnv, wiring, allowTail, allowTail)
+}
+
+func (rt *Runtime) evalBlockScoped(blk *ast.Block, node *NodeInstance, fnEnv *fnScope, wiring *WiringCtx, exprTail bool, returnTail bool) (Value, error) {
+	mark := 0
+	if fnEnv != nil {
+		mark = len(fnEnv.locals)
+	}
+	v, err := rt.evalBlockBody(blk, node, fnEnv, wiring, exprTail, returnTail)
+	fnEnv.unwind(mark)
+	return v, err
+}
+
+func (rt *Runtime) evalBlockBody(blk *ast.Block, node *NodeInstance, fnEnv *fnScope, wiring *WiringCtx, exprTail bool, returnTail bool) (Value, error) {
 	var last Value = NilVal{}
-	for _, st := range blk.Stmts {
+	lastIdx := len(blk.Stmts) - 1
+	for i, st := range blk.Stmts {
+		isLast := i == lastIdx
 		switch s := st.(type) {
 		case *ast.ReturnStmt:
 			if s.Value == nil {
-				return NilVal{}, true, nil
+				return nil, &returnSignal{val: NilVal{}}
 			}
+			v, err := rt.evalExprTail(s.Value, node, fnEnv, wiring, returnTail)
+			if err != nil {
+				return nil, err
+			}
+			return nil, &returnSignal{val: v}
+
+		case *ast.LetStmt:
 			v, err := rt.evalExpr(s.Value, node, fnEnv, wiring)
 			if err != nil {
-				return nil, false, err
+				return nil, err
 			}
-			return v, true, nil
+			if fnEnv == nil {
+				fnEnv = &fnScope{}
+			}
+			fnEnv.locals = append(fnEnv.locals, localVar{name: s.Name, val: v})
+			last = v
 
 		case *ast.AssignStmt:
-			v, err := rt.evalExpr(s.Value, node, fnEnv, wiring)
-			if err != nil {
-				return nil, false, err
-			}
 			cell := lookupStateCell(node, s.Target)
 			if cell == nil {
-				return nil, false, fmt.Errorf("%s: unknown state %q", s.Pos, s.Target)
+				return nil, fmt.Errorf("%s: unknown state %q (local `let` bindings are immutable)", s.Pos, s.Target)
+			}
+			v, err := rt.evalExpr(s.Value, node, fnEnv, wiring)
+			if err != nil {
+				return nil, err
 			}
 			cell.Val = v
 			last = v
 
 		case *ast.ExprStmt:
-			// Special case: if-expression as statement may propagate an early `return`!
-			if ifExpr, ok := s.Expr.(*ast.IfExpr); ok {
-				v, returned, err := rt.evalIfExpr(ifExpr, node, fnEnv, wiring)
+			switch e := s.Expr.(type) {
+			case *ast.IfExpr:
+				v, err := rt.evalIfExprTail(e, node, fnEnv, wiring, exprTail && isLast, returnTail)
 				if err != nil {
-					return nil, false, err
-				}
-				if returned {
-					return v, true, nil
+					return nil, err
 				}
 				last = v
-				continue
+			case *ast.HandleExpr:
+				v, err := rt.evalHandle(e, node, fnEnv, wiring)
+				if err != nil {
+					return nil, err
+				}
+				last = v
+			case *ast.RunSTExpr:
+				v, err := rt.evalRunST(e, node, fnEnv, wiring)
+				if err != nil {
+					return nil, err
+				}
+				last = v
+			default:
+				v, err := rt.evalExprTail(s.Expr, node, fnEnv, wiring, exprTail && isLast)
+				if err != nil {
+					return nil, err
+				}
+				last = v
 			}
-			v, err := rt.evalExpr(s.Expr, node, fnEnv, wiring)
-			if err != nil {
-				return nil, false, err
-			}
-			last = v
 		}
 	}
-	return last, false, nil
+	return last, nil
 }
 
-func (rt *Runtime) evalIfExpr(e *ast.IfExpr, node *NodeInstance, fnEnv map[string]Value, wiring *WiringCtx) (Value, bool, error) {
+func (rt *Runtime) evalIfExprTail(e *ast.IfExpr, node *NodeInstance, fnEnv *fnScope, wiring *WiringCtx, exprTail bool, returnTail bool) (Value, error) {
 	cond, err := rt.evalExpr(e.Cond, node, fnEnv, wiring)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if IsTruthy(cond) {
-		return rt.evalBlock(e.Then, node, fnEnv, wiring)
+		return rt.evalBlockScoped(e.Then, node, fnEnv, wiring, exprTail, returnTail)
 	}
 	if e.Else == nil {
-		return NilVal{}, false, nil
+		return NilVal{}, nil
 	}
 	switch el := e.Else.(type) {
 	case *ast.Block:
-		return rt.evalBlock(el, node, fnEnv, wiring)
+		return rt.evalBlockScoped(el, node, fnEnv, wiring, exprTail, returnTail)
 	case *ast.IfExpr:
-		return rt.evalIfExpr(el, node, fnEnv, wiring)
+		return rt.evalIfExprTail(el, node, fnEnv, wiring, exprTail, returnTail)
 	default:
-		v, err := rt.evalExpr(el, node, fnEnv, wiring)
-		return v, false, err
+		return rt.evalExprTail(el, node, fnEnv, wiring, exprTail)
 	}
 }
 
-func (rt *Runtime) evalExprList(exprs []ast.Expr, node *NodeInstance, fnEnv map[string]Value, wiring *WiringCtx) ([]Value, error) {
+func (rt *Runtime) evalExprTail(expr ast.Expr, node *NodeInstance, fnEnv *fnScope, wiring *WiringCtx, tail bool) (Value, error) {
+	if !tail {
+		return rt.evalExpr(expr, node, fnEnv, wiring)
+	}
+	switch e := expr.(type) {
+	case *ast.IfExpr:
+		return rt.evalIfExprTail(e, node, fnEnv, wiring, true, true)
+	case *ast.Block:
+		return rt.evalBlockScoped(e, node, fnEnv, wiring, true, true)
+	case *ast.MemberExpr:
+		targetVal, err := rt.evalExpr(e.Target, node, fnEnv, wiring)
+		if err != nil {
+			return nil, err
+		}
+		args, err := rt.evalExprList(e.Args, node, fnEnv, wiring)
+		if err != nil {
+			return nil, err
+		}
+		return rt.evalMemberAccessTail(targetVal, e.Name, args, e.HasCall, e.Pos, wiring, true)
+	case *ast.TriggerExpr:
+		targetVal, err := rt.evalExpr(e.Target, node, fnEnv, wiring)
+		if err != nil {
+			return nil, err
+		}
+		args, err := rt.evalExprList(e.Args, node, fnEnv, wiring)
+		if err != nil {
+			return nil, err
+		}
+		return rt.triggerValueTail(targetVal, args, wiring)
+	default:
+		return rt.evalExpr(expr, node, fnEnv, wiring)
+	}
+}
+
+func (rt *Runtime) triggerValueTail(v Value, args []Value, wiring *WiringCtx) (Value, error) {
+	w := rt.effectiveWiring(wiring)
+	if ref, ok := v.(*DefRefVal); ok {
+		node, err := rt.instantiateRef(ref, nil, false, w)
+		if err != nil {
+			return nil, err
+		}
+		v = node
+	}
+	if inst, ok := v.(*NodeInstance); ok && inst.Builtin == nil && inst.DefaultFn != nil {
+		if len(args) != len(inst.DefaultFn.Params) {
+			return nil, fmt.Errorf("def %q `fn :` expects %d argument(s), got %d", inst.Name, len(inst.DefaultFn.Params), len(args))
+		}
+		// Tail-call directly if effectful, parameterized trigger, or non-global (no 3-state global latch needed).
+		if inst.IsEffect || len(args) > 0 || !inst.IsGlobal {
+			if inst.IsEffect {
+				rt.stats.EffectCalls++
+			}
+			return nil, &tailCallSignal{node: inst, fn: inst.DefaultFn, args: args}
+		}
+	}
+	return rt.triggerValueWithWiring(v, args, wiring)
+}
+
+func (rt *Runtime) evalExprList(exprs []ast.Expr, node *NodeInstance, fnEnv *fnScope, wiring *WiringCtx) ([]Value, error) {
 	out := make([]Value, len(exprs))
 	for i, ex := range exprs {
 		v, err := rt.evalExpr(ex, node, fnEnv, wiring)
@@ -880,7 +1057,7 @@ func (rt *Runtime) evalExprList(exprs []ast.Expr, node *NodeInstance, fnEnv map[
 	return out, nil
 }
 
-func (rt *Runtime) evalExpr(expr ast.Expr, node *NodeInstance, fnEnv map[string]Value, wiring *WiringCtx) (Value, error) {
+func (rt *Runtime) evalExpr(expr ast.Expr, node *NodeInstance, fnEnv *fnScope, wiring *WiringCtx) (Value, error) {
 	switch e := expr.(type) {
 	case *ast.IntLit:
 		return IntVal{V: e.Value}, nil
@@ -990,6 +1167,11 @@ func (rt *Runtime) evalExpr(expr ast.Expr, node *NodeInstance, fnEnv map[string]
 			}
 		case token.BANG:
 			return BoolVal{V: !IsTruthy(rv)}, nil
+		case token.TILDE:
+			if n, ok := rv.(IntVal); ok {
+				return IntVal{V: ^n.V}, nil
+			}
+			return nil, fmt.Errorf("%s: unary `~` expects Int, got %s", e.Pos, rv.TypeName())
 		default:
 			return nil, fmt.Errorf("%s: unknown unary op %s", e.Pos, e.Op)
 		}
@@ -1010,8 +1192,19 @@ func (rt *Runtime) evalExpr(expr ast.Expr, node *NodeInstance, fnEnv map[string]
 		return rt.triggerValueWithWiring(rightVal, []Value{leftVal}, wiring)
 
 	case *ast.IfExpr:
-		val, _, err := rt.evalIfExpr(e, node, fnEnv, wiring)
-		return val, err
+		return rt.evalIfExprTail(e, node, fnEnv, wiring, false, false)
+
+	case *ast.Block:
+		return rt.evalBlockTail(e, node, fnEnv, wiring, false)
+
+	case *ast.PerformExpr:
+		return rt.evalPerform(e, node, fnEnv, wiring)
+
+	case *ast.HandleExpr:
+		return rt.evalHandle(e, node, fnEnv, wiring)
+
+	case *ast.RunSTExpr:
+		return rt.evalRunST(e, node, fnEnv, wiring)
 
 	case *ast.NewExpr:
 		return rt.evalNewExpr(e, node, fnEnv, wiring)
@@ -1024,6 +1217,9 @@ func (rt *Runtime) evalExpr(expr ast.Expr, node *NodeInstance, fnEnv map[string]
 		args, err := rt.evalExprList(e.Args, node, fnEnv, wiring)
 		if err != nil {
 			return nil, err
+		}
+		if rv, ok := calleeVal.(*ResumeVal); ok {
+			return rt.callResume(rv, args, e.Pos)
 		}
 		ref, ok := calleeVal.(*DefRefVal)
 		if !ok {
@@ -1051,14 +1247,14 @@ func (rt *Runtime) evalExpr(expr ast.Expr, node *NodeInstance, fnEnv map[string]
 		if err != nil {
 			return nil, err
 		}
-		return rt.evalMemberAccess(targetVal, e.Name, args, e.HasCall, e.Pos, wiring)
+		return rt.evalMemberAccessTail(targetVal, e.Name, args, e.HasCall, e.Pos, wiring, false)
 
 	default:
 		return nil, fmt.Errorf("%s: unsupported expression %T", expr.Position(), expr)
 	}
 }
 
-func (rt *Runtime) evalNewExpr(e *ast.NewExpr, node *NodeInstance, fnEnv map[string]Value, wiring *WiringCtx) (Value, error) {
+func (rt *Runtime) evalNewExpr(e *ast.NewExpr, node *NodeInstance, fnEnv *fnScope, wiring *WiringCtx) (Value, error) {
 	switch inner := e.Expr.(type) {
 	case *ast.Ident:
 		refVal, err := rt.lookupIdent(inner.Name, node, fnEnv, wiring, inner.Pos)
@@ -1133,7 +1329,7 @@ func (rt *Runtime) evalNewExpr(e *ast.NewExpr, node *NodeInstance, fnEnv map[str
 	}
 }
 
-func (rt *Runtime) evalMemberAccess(target Value, name string, args []Value, hasCall bool, pos token.Pos, wiring *WiringCtx) (Value, error) {
+func (rt *Runtime) evalMemberAccessTail(target Value, name string, args []Value, hasCall bool, pos token.Pos, wiring *WiringCtx, tail bool) (Value, error) {
 	// If target is a LazySlot, force it to its underlying Node or Value first.
 	for {
 		slot, ok := target.(*LazySlot)
@@ -1168,7 +1364,7 @@ func (rt *Runtime) evalMemberAccess(target Value, name string, args []Value, has
 			}
 			if m, ok := inst.Builtin.Methods[name]; ok {
 				if inst.IsEffect {
-					rt.Stats.EffectCalls++
+					rt.stats.EffectCalls++
 				}
 				return m(rt, inst, args)
 			}
@@ -1180,31 +1376,31 @@ func (rt *Runtime) evalMemberAccess(target Value, name string, args []Value, has
 			return rt.instantiateUserDef(nestedDef, inst, args, false, w)
 		}
 
-		// 3. User `fn` method: executes immediately!
+		// 3. User `fn` method: executes immediately (or tail-calls in O(1) stack)!
 		if fnDecl, ok := inst.Methods[name]; ok {
 			if len(args) != len(fnDecl.Params) {
 				return nil, fmt.Errorf("%s: %s:%s expects %d argument(s), got %d", pos, inst.Name, name, len(fnDecl.Params), len(args))
 			}
 			if inst.IsEffect {
-				rt.Stats.EffectCalls++
-				return rt.execFn(inst, fnDecl, args)
+				rt.stats.EffectCalls++
 			}
-			return rt.execPureMemoized(inst, name, fnDecl, args)
+			if tail {
+				return nil, &tailCallSignal{node: inst, fn: fnDecl, args: args}
+			}
+			return rt.execFn(inst, fnDecl, args)
 		}
 
 		return nil, fmt.Errorf("%s: def %q has no member %q", pos, inst.Name, name)
 	}
 
-	// Built-in methods on immutable values (List, Tuple, Str, Record)
+	// Built-in methods on immutable values (List, Tuple, Str, Record, Bytes, ST handles)
 	return evalValueMethod(target, name, args)
 }
 
-func (rt *Runtime) lookupIdent(name string, node *NodeInstance, fnEnv map[string]Value, wiring *WiringCtx, pos token.Pos) (Value, error) {
-	// 1. Function local parameters
-	if fnEnv != nil {
-		if v, ok := fnEnv[name]; ok {
-			return v, nil
-		}
+func (rt *Runtime) lookupIdent(name string, node *NodeInstance, fnEnv *fnScope, wiring *WiringCtx, pos token.Pos) (Value, error) {
+	// 1. Function local parameters and let/var bindings
+	if v, ok := fnEnv.get(name); ok {
+		return v, nil
 	}
 
 	// 2. Walk lexical def instances (self -> parent -> ...)
@@ -1246,7 +1442,7 @@ func lookupStateCell(node *NodeInstance, name string) *StateCell {
 	return nil
 }
 
-func (rt *Runtime) evalBinary(e *ast.BinaryExpr, node *NodeInstance, fnEnv map[string]Value, wiring *WiringCtx) (Value, error) {
+func (rt *Runtime) evalBinary(e *ast.BinaryExpr, node *NodeInstance, fnEnv *fnScope, wiring *WiringCtx) (Value, error) {
 	// Short-circuit boolean operators
 	if e.Op == token.AND {
 		lv, err := rt.evalExpr(e.Left, node, fnEnv, wiring)
@@ -1288,10 +1484,34 @@ func (rt *Runtime) evalBinary(e *ast.BinaryExpr, node *NodeInstance, fnEnv map[s
 
 	switch e.Op {
 	case token.EQ:
+		if li, ok1 := lv.(IntVal); ok1 {
+			if ri, ok2 := rv.(IntVal); ok2 {
+				return BoolVal{V: li.V == ri.V}, nil
+			}
+		}
 		return BoolVal{V: lv.Equal(rv)}, nil
 	case token.NEQ:
+		if li, ok1 := lv.(IntVal); ok1 {
+			if ri, ok2 := rv.(IntVal); ok2 {
+				return BoolVal{V: li.V != ri.V}, nil
+			}
+		}
 		return BoolVal{V: !lv.Equal(rv)}, nil
 	case token.LT, token.LTE, token.GT, token.GTE:
+		if li, ok1 := lv.(IntVal); ok1 {
+			if ri, ok2 := rv.(IntVal); ok2 {
+				switch e.Op {
+				case token.LT:
+					return BoolVal{V: li.V < ri.V}, nil
+				case token.LTE:
+					return BoolVal{V: li.V <= ri.V}, nil
+				case token.GT:
+					return BoolVal{V: li.V > ri.V}, nil
+				case token.GTE:
+					return BoolVal{V: li.V >= ri.V}, nil
+				}
+			}
+		}
 		cmp, err := compareNums(lv, rv)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", e.Pos, err)
@@ -1315,6 +1535,35 @@ func (rt *Runtime) evalBinary(e *ast.BinaryExpr, node *NodeInstance, fnEnv map[s
 		return evalArith(lv, rv, token.PLUS, e.Pos)
 	case token.MINUS, token.STAR, token.SLASH, token.PERCENT:
 		return evalArith(lv, rv, e.Op, e.Pos)
+	case token.BIT_AND, token.BIT_OR, token.BIT_XOR, token.SHL, token.SHR, token.USHR:
+		li, ok1 := lv.(IntVal)
+		ri, ok2 := rv.(IntVal)
+		if !ok1 || !ok2 {
+			return nil, fmt.Errorf("%s: bitwise operator %s requires Int operands, got %s and %s", e.Pos, e.Op, lv.TypeName(), rv.TypeName())
+		}
+		switch e.Op {
+		case token.BIT_AND:
+			return IntVal{V: li.V & ri.V}, nil
+		case token.BIT_OR:
+			return IntVal{V: li.V | ri.V}, nil
+		case token.BIT_XOR:
+			return IntVal{V: li.V ^ ri.V}, nil
+		case token.SHL:
+			if ri.V < 0 {
+				return nil, fmt.Errorf("%s: negative shift count %d", e.Pos, ri.V)
+			}
+			return IntVal{V: li.V << uint(ri.V)}, nil
+		case token.SHR:
+			if ri.V < 0 {
+				return nil, fmt.Errorf("%s: negative shift count %d", e.Pos, ri.V)
+			}
+			return IntVal{V: li.V >> uint(ri.V)}, nil
+		case token.USHR:
+			if ri.V < 0 {
+				return nil, fmt.Errorf("%s: negative shift count %d", e.Pos, ri.V)
+			}
+			return IntVal{V: int64(uint64(li.V) >> uint(ri.V))}, nil
+		}
 	}
 	return nil, fmt.Errorf("%s: unsupported binary operator %s", e.Pos, e.Op)
 }

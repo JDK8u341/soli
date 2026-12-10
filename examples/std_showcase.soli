@@ -33,7 +33,7 @@ def annotate_err {
     fn :(e) { "error: {e}" }
 }
 
-effect def main(
+effect[IO, State] def main(
     using io;
     using testing;
 

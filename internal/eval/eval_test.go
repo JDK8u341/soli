@@ -66,7 +66,7 @@ func TestExamples(t *testing.T) {
 
 func TestUsingVsUsingNewMemoization(t *testing.T) {
 	srcMemo := `
-def fib(n)(
+memo def fib(n)(
     using fib(n - 1) -> left;
     using fib(n - 2) -> right;
 ) {
@@ -83,7 +83,7 @@ entry main():
 		t.Fatalf("fib(20) = %s, want 6765", valMemo.Display())
 	}
 	if rtMemo.Stats.MemoHits == 0 {
-		t.Fatalf("expected memo hits for `using fib(...)`, got 0")
+		t.Fatalf("expected memo hits for `memo def fib(...)`, got 0")
 	}
 
 	srcNew := `
@@ -163,7 +163,7 @@ entry bad():
 		{
 			name: "pure def using user effect def",
 			src: `
-effect def cnt {
+effect[State] def cnt {
     state n = 0
     fn : { n }
 }
@@ -195,29 +195,29 @@ entry bad():
 
 func TestSharedSingletonAndMockCapture(t *testing.T) {
 	src := `
-effect def cnt {
+effect[State] def cnt {
     state n = 0
     fn add() { n = n + 1 }
     fn :     { n }
 }
 
-effect def svc_a(using cnt;) {
+effect[State] def svc_a(using cnt;) {
     fn bump() { cnt:add() }
 }
 
-effect def svc_b(using cnt;) {
+effect[State] def svc_b(using cnt;) {
     fn bump() { cnt:add() }
 }
 
-effect def mock_io {
+effect[State] def mock_io {
     state captured = []
-    effect def println(v)(using v |> to_str -> s;) {
+    effect[State] def println(v)(using v |> to_str -> s;) {
         fn : { captured = captured:push(s:) }
     }
     fn captured() { captured }
 }
 
-effect def main(
+effect[IO, State] def main(
     using io;
     using svc_a;
     using svc_b;
@@ -270,9 +270,9 @@ entry pipeline():
 
 func TestNestedDefLaziness(t *testing.T) {
 	src := `
-effect def box {
+effect[State] def box {
     state fired = 0
-    effect def action(msg) {
+    effect[State] def action(msg) {
         fn : {
             fired = fired + 1
             msg
@@ -281,7 +281,7 @@ effect def box {
     fn fired() { fired }
 }
 
-effect def main(using box;) {
+effect[State] def main(using box;) {
     fn : {
         // Creating nested def node does NOT execute it until ':' is applied
         box:action("unused")

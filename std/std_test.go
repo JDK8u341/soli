@@ -59,8 +59,8 @@ func TestLoadDefs(t *testing.T) {
 		if defs1[i].Name != w.name {
 			t.Fatalf("defs[%d].Name = %q, want %q (deterministic sorted filename order)", i, defs1[i].Name, w.name)
 		}
-		if defs1[i].IsEffect != w.isEffect {
-			t.Fatalf("defs[%d] (%s) IsEffect = %v, want %v", i, w.name, defs1[i].IsEffect, w.isEffect)
+		if defs1[i].HasEffects() != w.isEffect {
+			t.Fatalf("defs[%d] (%s) HasEffects() = %v, want %v", i, w.name, defs1[i].HasEffects(), w.isEffect)
 		}
 	}
 
@@ -504,7 +504,7 @@ entry main():
 
 func TestStdTestingEffect(t *testing.T) {
 	src := `
-effect def suite(using testing;) {
+effect[State] def suite(using testing;) {
     fn : {
         testing:check(true, "truth")
         testing:check(false, "falsity")

@@ -201,7 +201,7 @@ func (l *Lexer) Next() (token.Token, error) {
 		return l.scanNumber(pos)
 	}
 
-	// Two-character operators
+	// Two- and three-character operators
 	next := l.peekNext()
 	switch {
 	case r == '-' && next == '>':
@@ -224,10 +224,22 @@ func (l *Lexer) Next() (token.Token, error) {
 		l.advance()
 		l.advance()
 		return token.Token{Type: token.LTE, Literal: "<=", Pos: pos}, nil
+	case r == '<' && next == '<':
+		l.advance()
+		l.advance()
+		return token.Token{Type: token.SHL, Literal: "<<", Pos: pos}, nil
 	case r == '>' && next == '=':
 		l.advance()
 		l.advance()
 		return token.Token{Type: token.GTE, Literal: ">=", Pos: pos}, nil
+	case r == '>' && next == '>':
+		l.advance()
+		l.advance()
+		if l.peek() == '>' {
+			l.advance()
+			return token.Token{Type: token.USHR, Literal: ">>>", Pos: pos}, nil
+		}
+		return token.Token{Type: token.SHR, Literal: ">>", Pos: pos}, nil
 	case r == '&' && next == '&':
 		l.advance()
 		l.advance()
@@ -277,6 +289,14 @@ func (l *Lexer) Next() (token.Token, error) {
 		return token.Token{Type: token.GT, Literal: ">", Pos: pos}, nil
 	case '!':
 		return token.Token{Type: token.BANG, Literal: "!", Pos: pos}, nil
+	case '&':
+		return token.Token{Type: token.BIT_AND, Literal: "&", Pos: pos}, nil
+	case '|':
+		return token.Token{Type: token.BIT_OR, Literal: "|", Pos: pos}, nil
+	case '^':
+		return token.Token{Type: token.BIT_XOR, Literal: "^", Pos: pos}, nil
+	case '~':
+		return token.Token{Type: token.TILDE, Literal: "~", Pos: pos}, nil
 	}
 
 	return token.Token{}, fmt.Errorf("%s: unexpected character %q", pos, r)
@@ -430,12 +450,12 @@ func (l *Lexer) scanNumber(startPos token.Pos) (token.Token, error) {
 			if digits.Len() == 0 {
 				return token.Token{}, fmt.Errorf("%s: %s literal has no digits", startPos, baseName)
 			}
-			val, err := strconv.ParseInt(digits.String(), base, 64)
+			uval, err := strconv.ParseUint(digits.String(), base, 64)
 			if err != nil {
 				return token.Token{}, fmt.Errorf("%s: invalid %s integer literal: %w", startPos, baseName, err)
 			}
-			// Normalize to base-10 string so parser.ParseInt(..., 10, 64) parses cleanly.
-			return token.Token{Type: token.INT, Literal: strconv.FormatInt(val, 10), Pos: startPos}, nil
+			// Preserve full 64-bit bit pattern (e.g. 0xcbf29ce484222325) as two's-complement int64.
+			return token.Token{Type: token.INT, Literal: strconv.FormatInt(int64(uval), 10), Pos: startPos}, nil
 		}
 	}
 

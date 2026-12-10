@@ -1,0 +1,11 @@
+[language]
+name = "Soli"
+version = "0.3.0"
+paradigm = "haskell-like-lazy-graph-algebraic-effects"
+host_runtime = "interpreter"
+
+[lifecycle]
+run_cmd = ["{workdir}/../bin/soli.exe", "run", "{workdir}/cmd/{id}-{slug}.soli", "--"]
+calibrate_cmd = ["{workdir}/../bin/soli.exe", "run", "{workdir}/cmd/01-mininl.soli", "--"]
+workdir = "."
+build_timeout_sec = 120

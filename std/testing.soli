@@ -1,7 +1,7 @@
 // Stateful test assertion collector.
-// Marked `effect def` so Soli's static checker prevents pure defs from depending on it.
+// Marked `effect[State] def` so Soli's static checker distinguishes state from IO and prevents pure defs from depending on it.
 
-effect def testing {
+effect[State] def testing {
     state passed = 0
     state failed = 0
     state failures = []

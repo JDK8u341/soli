@@ -86,7 +86,28 @@ func (p *Parser) parseProgram() (*ast.Program, error) {
 	p.skipTerminators()
 	for p.cur().Type != token.EOF {
 		switch p.cur().Type {
-		case token.EFFECT, token.DEF:
+		case token.IMPORT:
+			imp, err := p.parseImportDecl()
+			if err != nil {
+				return nil, err
+			}
+			prog.Decls = append(prog.Decls, imp)
+		case token.EFFECT:
+			next := p.peek(1)
+			if next.Type == token.IDENT {
+				ed, err := p.parseEffectDecl()
+				if err != nil {
+					return nil, err
+				}
+				prog.Decls = append(prog.Decls, ed)
+			} else {
+				d, err := p.parseDefDecl()
+				if err != nil {
+					return nil, err
+				}
+				prog.Decls = append(prog.Decls, d)
+			}
+		case token.MEMO, token.DEF:
 			d, err := p.parseDefDecl()
 			if err != nil {
 				return nil, err
@@ -99,19 +120,107 @@ func (p *Parser) parseProgram() (*ast.Program, error) {
 			}
 			prog.Decls = append(prog.Decls, e)
 		default:
-			return nil, fmt.Errorf("%s: unexpected token %s at top level (expected `def`, `effect def`, or `entry`)", p.cur().Pos, p.cur())
+			return nil, fmt.Errorf("%s: unexpected token %s at top level (expected `import`, `effect`, `memo def`, `def`, or `entry`)", p.cur().Pos, p.cur())
 		}
 		p.skipTerminators()
 	}
 	return prog, nil
 }
 
+func (p *Parser) parseImportDecl() (*ast.ImportDecl, error) {
+	pos := p.cur().Pos
+	if _, err := p.expect(token.IMPORT); err != nil {
+		return nil, err
+	}
+	pathTok, err := p.expect(token.STRING)
+	if err != nil {
+		return nil, err
+	}
+	return &ast.ImportDecl{Pos: pos, Path: pathTok.Literal}, nil
+}
+
+func (p *Parser) parseEffectDecl() (*ast.EffectDecl, error) {
+	pos := p.cur().Pos
+	if _, err := p.expect(token.EFFECT); err != nil {
+		return nil, err
+	}
+	nameTok, err := p.expect(token.IDENT)
+	if err != nil {
+		return nil, err
+	}
+	ed := &ast.EffectDecl{Pos: pos, Name: nameTok.Literal}
+	if p.cur().Type != token.LBRACE {
+		// Check next non-newline only if brace is on same line; nominal `effect Tag` without `{}` is allowed.
+		return ed, nil
+	}
+	p.advance() // '{'
+	p.skipTerminators()
+	for p.cur().Type != token.RBRACE && p.cur().Type != token.EOF {
+		opPos := p.cur().Pos
+		if _, err := p.expect(token.FN); err != nil {
+			return nil, fmt.Errorf("%s: expected `fn` operation inside `effect %s`: %w", opPos, ed.Name, err)
+		}
+		opNameTok, err := p.expect(token.IDENT)
+		if err != nil {
+			return nil, err
+		}
+		params, err := p.parseParamList()
+		if err != nil {
+			return nil, err
+		}
+		ed.Ops = append(ed.Ops, &ast.EffectOpDecl{
+			Pos:    opPos,
+			Name:   opNameTok.Literal,
+			Params: params,
+		})
+		p.skipTerminators()
+	}
+	if _, err := p.expect(token.RBRACE); err != nil {
+		return nil, err
+	}
+	return ed, nil
+}
+
 func (p *Parser) parseDefDecl() (*ast.DefDecl, error) {
 	pos := p.cur().Pos
-	isEffect := false
-	if p.cur().Type == token.EFFECT {
-		isEffect = true
+	isMemo := false
+	var effects []string
+	if p.cur().Type == token.MEMO {
+		isMemo = true
 		p.advance()
+		if p.cur().Type == token.EFFECT {
+			return nil, fmt.Errorf("%s: `memo` cannot be combined with `effect[...]` (only pure defs may be globally memoized)", p.cur().Pos)
+		}
+	} else if p.cur().Type == token.EFFECT {
+		p.advance()
+		if p.cur().Type == token.DEF {
+			return nil, fmt.Errorf("%s: bare `effect def` is not allowed; annotate explicit effect types such as `effect[IO] def` or `effect[State] def`", pos)
+		}
+		if _, err := p.expect(token.LBRACK); err != nil {
+			return nil, err
+		}
+		p.skipNewlines()
+		for p.cur().Type != token.RBRACK && p.cur().Type != token.EOF {
+			effTok, err := p.expect(token.IDENT)
+			if err != nil {
+				return nil, err
+			}
+			effects = append(effects, effTok.Literal)
+			p.skipNewlines()
+			if p.cur().Type == token.COMMA {
+				p.advance()
+				p.skipNewlines()
+			} else {
+				break
+			}
+		}
+		if _, err := p.expect(token.RBRACK); err != nil {
+			return nil, err
+		}
+		if len(effects) == 0 {
+			return nil, fmt.Errorf("%s: empty effect list `effect[]`; omit `effect[...]` for a pure `def`", pos)
+		}
+		p.skipNewlines()
 	}
 	if _, err := p.expect(token.DEF); err != nil {
 		return nil, err
@@ -122,9 +231,10 @@ func (p *Parser) parseDefDecl() (*ast.DefDecl, error) {
 	}
 
 	d := &ast.DefDecl{
-		Pos:      pos,
-		IsEffect: isEffect,
-		Name:     nameTok.Literal,
+		Pos:     pos,
+		Effects: effects,
+		IsMemo:  isMemo,
+		Name:    nameTok.Literal,
 	}
 
 	// Optional params `(...)` and/or using header `(using ...)`
@@ -162,7 +272,7 @@ func (p *Parser) parseDefDecl() (*ast.DefDecl, error) {
 
 	for p.cur().Type != token.RBRACE && p.cur().Type != token.EOF {
 		switch p.cur().Type {
-		case token.EFFECT, token.DEF:
+		case token.EFFECT, token.MEMO, token.DEF:
 			nested, err := p.parseDefDecl()
 			if err != nil {
 				return nil, err
@@ -429,7 +539,8 @@ func (p *Parser) parseBlock() (*ast.Block, error) {
 
 func (p *Parser) parseStmt() (ast.Stmt, error) {
 	pos := p.cur().Pos
-	if p.cur().Type == token.RETURN {
+	switch p.cur().Type {
+	case token.RETURN:
 		p.advance()
 		if p.cur().Type == token.NEWLINE || p.cur().Type == token.SEMI || p.cur().Type == token.RBRACE || p.cur().Type == token.EOF {
 			return &ast.ReturnStmt{Pos: pos}, nil
@@ -439,6 +550,21 @@ func (p *Parser) parseStmt() (ast.Stmt, error) {
 			return nil, err
 		}
 		return &ast.ReturnStmt{Pos: pos, Value: val}, nil
+
+	case token.LET:
+		p.advance()
+		nameTok, err := p.expect(token.IDENT)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := p.expect(token.ASSIGN); err != nil {
+			return nil, err
+		}
+		val, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		return &ast.LetStmt{Pos: pos, Name: nameTok.Literal, Value: val}, nil
 	}
 
 	if p.cur().Type == token.IDENT && p.peek(1).Type == token.ASSIGN {
@@ -517,11 +643,62 @@ func (p *Parser) parseOr() (ast.Expr, error) {
 }
 
 func (p *Parser) parseAnd() (ast.Expr, error) {
-	left, err := p.parseEquality()
+	left, err := p.parseBitOr()
 	if err != nil {
 		return nil, err
 	}
 	for p.cur().Type == token.AND {
+		tok := p.advance()
+		p.skipNewlines()
+		right, err := p.parseBitOr()
+		if err != nil {
+			return nil, err
+		}
+		left = &ast.BinaryExpr{Pos: tok.Pos, Left: left, Op: tok.Type, Right: right}
+	}
+	return left, nil
+}
+
+func (p *Parser) parseBitOr() (ast.Expr, error) {
+	left, err := p.parseBitXor()
+	if err != nil {
+		return nil, err
+	}
+	for p.cur().Type == token.BIT_OR {
+		tok := p.advance()
+		p.skipNewlines()
+		right, err := p.parseBitXor()
+		if err != nil {
+			return nil, err
+		}
+		left = &ast.BinaryExpr{Pos: tok.Pos, Left: left, Op: tok.Type, Right: right}
+	}
+	return left, nil
+}
+
+func (p *Parser) parseBitXor() (ast.Expr, error) {
+	left, err := p.parseBitAnd()
+	if err != nil {
+		return nil, err
+	}
+	for p.cur().Type == token.BIT_XOR {
+		tok := p.advance()
+		p.skipNewlines()
+		right, err := p.parseBitAnd()
+		if err != nil {
+			return nil, err
+		}
+		left = &ast.BinaryExpr{Pos: tok.Pos, Left: left, Op: tok.Type, Right: right}
+	}
+	return left, nil
+}
+
+func (p *Parser) parseBitAnd() (ast.Expr, error) {
+	left, err := p.parseEquality()
+	if err != nil {
+		return nil, err
+	}
+	for p.cur().Type == token.BIT_AND {
 		tok := p.advance()
 		p.skipNewlines()
 		right, err := p.parseEquality()
@@ -551,11 +728,28 @@ func (p *Parser) parseEquality() (ast.Expr, error) {
 }
 
 func (p *Parser) parseComparison() (ast.Expr, error) {
-	left, err := p.parseAdditive()
+	left, err := p.parseShift()
 	if err != nil {
 		return nil, err
 	}
 	for p.cur().Type == token.LT || p.cur().Type == token.LTE || p.cur().Type == token.GT || p.cur().Type == token.GTE {
+		tok := p.advance()
+		p.skipNewlines()
+		right, err := p.parseShift()
+		if err != nil {
+			return nil, err
+		}
+		left = &ast.BinaryExpr{Pos: tok.Pos, Left: left, Op: tok.Type, Right: right}
+	}
+	return left, nil
+}
+
+func (p *Parser) parseShift() (ast.Expr, error) {
+	left, err := p.parseAdditive()
+	if err != nil {
+		return nil, err
+	}
+	for p.cur().Type == token.SHL || p.cur().Type == token.SHR || p.cur().Type == token.USHR {
 		tok := p.advance()
 		p.skipNewlines()
 		right, err := p.parseAdditive()
@@ -602,7 +796,7 @@ func (p *Parser) parseMultiplicative() (ast.Expr, error) {
 }
 
 func (p *Parser) parseUnary() (ast.Expr, error) {
-	if p.cur().Type == token.MINUS || p.cur().Type == token.BANG {
+	if p.cur().Type == token.MINUS || p.cur().Type == token.BANG || p.cur().Type == token.TILDE {
 		tok := p.advance()
 		right, err := p.parseUnary()
 		if err != nil {
@@ -815,6 +1009,15 @@ func (p *Parser) parsePrimary() (ast.Expr, error) {
 	case token.IF:
 		return p.parseIfExpr()
 
+	case token.PERFORM:
+		return p.parsePerformExpr()
+
+	case token.HANDLE:
+		return p.parseHandleExpr()
+
+	case token.RUN_ST:
+		return p.parseRunSTExpr()
+
 	case token.NEW:
 		p.advance()
 		target, err := p.parsePrimary()
@@ -973,4 +1176,150 @@ func (p *Parser) parseIfExpr() (ast.Expr, error) {
 		}
 	}
 	return node, nil
+}
+
+func (p *Parser) parsePerformExpr() (ast.Expr, error) {
+	pos := p.cur().Pos
+	if _, err := p.expect(token.PERFORM); err != nil {
+		return nil, err
+	}
+	effTok, err := p.expect(token.IDENT)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := p.expect(token.COLON); err != nil {
+		return nil, err
+	}
+	opTok, err := p.expect(token.IDENT)
+	if err != nil {
+		return nil, err
+	}
+	args, err := p.parseArgList()
+	if err != nil {
+		return nil, err
+	}
+	return &ast.PerformExpr{
+		Pos:    pos,
+		Effect: effTok.Literal,
+		Op:     opTok.Literal,
+		Args:   args,
+	}, nil
+}
+
+func (p *Parser) parseHandleExpr() (ast.Expr, error) {
+	pos := p.cur().Pos
+	if _, err := p.expect(token.HANDLE); err != nil {
+		return nil, err
+	}
+	p.skipNewlines()
+	body, err := p.parseBlock()
+	if err != nil {
+		return nil, err
+	}
+	p.skipNewlines()
+	if _, err := p.expect(token.WITH); err != nil {
+		return nil, err
+	}
+	p.skipNewlines()
+	if _, err := p.expect(token.LBRACE); err != nil {
+		return nil, err
+	}
+	p.skipTerminators()
+
+	h := &ast.HandleExpr{Pos: pos, Body: body}
+	for p.cur().Type != token.RBRACE && p.cur().Type != token.EOF {
+		armPos := p.cur().Pos
+		if p.cur().Type == token.RETURN {
+			if h.ReturnBody != nil {
+				return nil, fmt.Errorf("%s: duplicate `return` clause in `handle`", armPos)
+			}
+			p.advance()
+			if _, err := p.expect(token.LPAREN); err != nil {
+				return nil, err
+			}
+			varTok, err := p.expect(token.IDENT)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := p.expect(token.RPAREN); err != nil {
+				return nil, err
+			}
+			if _, err := p.expect(token.ARROW); err != nil {
+				return nil, err
+			}
+			p.skipNewlines()
+			var rbody ast.Expr
+			if p.cur().Type == token.LBRACE {
+				rbody, err = p.parseBlock()
+			} else {
+				rbody, err = p.parseExpr()
+			}
+			if err != nil {
+				return nil, err
+			}
+			h.ReturnVar = varTok.Literal
+			h.ReturnBody = rbody
+		} else {
+			effTok, err := p.expect(token.IDENT)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := p.expect(token.COLON); err != nil {
+				return nil, err
+			}
+			opTok, err := p.expect(token.IDENT)
+			if err != nil {
+				return nil, err
+			}
+			params, err := p.parseParamList()
+			if err != nil {
+				return nil, err
+			}
+			if _, err := p.expect(token.ARROW); err != nil {
+				return nil, err
+			}
+			p.skipNewlines()
+			var armBody ast.Expr
+			if p.cur().Type == token.LBRACE {
+				armBody, err = p.parseBlock()
+			} else {
+				armBody, err = p.parseExpr()
+			}
+			if err != nil {
+				return nil, err
+			}
+			h.Arms = append(h.Arms, &ast.HandleArm{
+				Pos:    armPos,
+				Effect: effTok.Literal,
+				Op:     opTok.Literal,
+				Params: params,
+				Body:   armBody,
+			})
+		}
+		p.skipTerminators()
+		if p.cur().Type == token.COMMA {
+			p.advance()
+			p.skipTerminators()
+		}
+	}
+	if _, err := p.expect(token.RBRACE); err != nil {
+		return nil, err
+	}
+	if len(h.Arms) == 0 {
+		return nil, fmt.Errorf("%s: `handle` must specify at least one effect operation arm", pos)
+	}
+	return h, nil
+}
+
+func (p *Parser) parseRunSTExpr() (ast.Expr, error) {
+	pos := p.cur().Pos
+	if _, err := p.expect(token.RUN_ST); err != nil {
+		return nil, err
+	}
+	p.skipNewlines()
+	body, err := p.parseBlock()
+	if err != nil {
+		return nil, err
+	}
+	return &ast.RunSTExpr{Pos: pos, Body: body}, nil
 }

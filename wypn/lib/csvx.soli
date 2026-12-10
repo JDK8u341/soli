@@ -1,0 +1,263 @@
+// csvx — Streaming RFC 4180 CSV/TSV reader & writer (#08).
+// First-class `effect[IO, FS, ST]` reader & `effect[IO]` writer (zero global `state` singletons!).
+
+effect[IO, FS, ST] def csv_reader(
+    using io;
+    using fs;
+    using st;
+) {
+    fn make(file_handle, delim_byte) {
+        #{
+            fh = file_handle,
+            delim = delim_byte,
+            stops = bytes_from_list:([delim_byte, 0x22, 0x0D, 0x0A]),
+            chunk = st:ref(bytes_empty:()):,
+            pos = st:ref(0):,
+            n = st:ref(0):,
+            eof = st:ref(false):,
+            bom_done = st:ref(false):,
+            cur = st:bytes(256):
+        }
+    }
+
+    fn read_raw(fh, sz) {
+        if fh:is_nil() { return io:read_bytes(sz): }
+        fh:read_bytes(sz)
+    }
+
+    fn read_bom_fill(fh, bbuf) {
+        if bbuf:len() >= 3 { return bbuf:to_bytes() }
+        let more = self:read_raw(fh, 32768)
+        if more:len() == 0 { return bbuf:to_bytes() }
+        bbuf:push_bytes(more)
+        self:read_bom_fill(fh, bbuf)
+    }
+
+    fn refill(r) {
+        if r.eof:get() { return false }
+        let c0 = self:read_raw(r.fh, 32768)
+        let cn0 = c0:len()
+        if cn0 == 0 {
+            r.eof:set(true)
+            r.chunk:set(bytes_empty:())
+            r.pos:set(0)
+            r.n:set(0)
+            return false
+        }
+        if !r.bom_done:get() {
+            r.bom_done:set(true)
+            let c = if cn0 < 3 {
+                let bbuf = st:bytes(32768):
+                bbuf:push_bytes(c0)
+                self:read_bom_fill(r.fh, bbuf)
+            } else {
+                c0
+            }
+            let cn = c:len()
+            r.chunk:set(c)
+            r.n:set(cn)
+            if cn >= 3 && c:get(0) == 0xEF && c:get(1) == 0xBB && c:get(2) == 0xBF {
+                r.pos:set(3)
+                if 3 >= cn { return self:refill(r) }
+                return true
+            }
+            r.pos:set(0)
+            return true
+        }
+        r.chunk:set(c0)
+        r.pos:set(0)
+        r.n:set(cn0)
+        true
+    }
+
+    fn ensure_byte(r) {
+        if r.pos:get() < r.n:get() { return true }
+        self:refill(r)
+    }
+
+    // Read next RFC 4180 record.
+    // Returns: #{ tag = "eof" } | #{ tag = "ok", fields = MutList<Bytes> } | #{ tag = "err", error = Str }
+    fn next_record(r) {
+        if !self:ensure_byte(r) {
+            return #{ tag = "eof" }
+        }
+        let fields = st:list(16):
+        r.cur:clear()
+        self:rec_step(r, fields, 0, false)
+    }
+
+    // state: 0 = FIELD_START, 1 = UNQUOTED, 2 = QUOTED, 3 = AFTER_QUOTE
+    fn rec_step(r, fields, st_mode, seen_any) {
+        let p0 = r.pos:get()
+        let n0 = r.n:get()
+        if p0 >= n0 {
+            if !self:refill(r) {
+                if !seen_any { return #{ tag = "eof" } }
+                if st_mode == 2 {
+                    return #{ tag = "err", error = "unclosed quoted field at EOF" }
+                }
+                fields:push(r.cur:to_bytes())
+                r.cur:clear()
+                return #{ tag = "ok", fields = fields }
+            }
+        }
+        let chunk = r.chunk:get()
+        let pos = r.pos:get()
+        let n = r.n:get()
+        let delim = r.delim
+
+        if st_mode == 0 {
+            let b = chunk:get(pos)
+            if b == 0x22 {
+                r.pos:set(pos + 1)
+                return self:rec_step(r, fields, 2, true)
+            }
+            if b == delim {
+                r.pos:set(pos + 1)
+                fields:push(bytes_empty:())
+                return self:rec_step(r, fields, 0, true)
+            }
+            if b == 0x0A {
+                r.pos:set(pos + 1)
+                fields:push(bytes_empty:())
+                return #{ tag = "ok", fields = fields }
+            }
+            if b == 0x0D {
+                r.pos:set(pos + 1)
+                if self:ensure_byte(r) && r.chunk:get():get(r.pos:get()) == 0x0A {
+                    r.pos:set(r.pos:get() + 1)
+                }
+                fields:push(bytes_empty:())
+                return #{ tag = "ok", fields = fields }
+            }
+            return self:rec_step(r, fields, 1, true)
+        }
+
+        if st_mode == 1 {
+            let hit = chunk:index_of_any(r.stops, pos)
+            if hit < 0 {
+                r.cur:push_bytes(chunk:slice(pos, n))
+                r.pos:set(n)
+                return self:rec_step(r, fields, 1, true)
+            }
+            if hit > pos {
+                r.cur:push_bytes(chunk:slice(pos, hit))
+            }
+            let b = chunk:get(hit)
+            r.pos:set(hit + 1)
+            if b == delim {
+                fields:push(r.cur:to_bytes())
+                r.cur:clear()
+                return self:rec_step(r, fields, 0, true)
+            }
+            if b == 0x0A {
+                fields:push(r.cur:to_bytes())
+                r.cur:clear()
+                return #{ tag = "ok", fields = fields }
+            }
+            if b == 0x0D {
+                if self:ensure_byte(r) && r.chunk:get():get(r.pos:get()) == 0x0A {
+                    r.pos:set(r.pos:get() + 1)
+                }
+                fields:push(r.cur:to_bytes())
+                r.cur:clear()
+                return #{ tag = "ok", fields = fields }
+            }
+            return #{ tag = "err", error = "bare quote inside unquoted field" }
+        }
+
+        if st_mode == 2 {
+            let q = chunk:index_of(0x22, pos)
+            if q < 0 {
+                r.cur:push_bytes(chunk:slice(pos, n))
+                r.pos:set(n)
+                return self:rec_step(r, fields, 2, true)
+            }
+            if q > pos {
+                r.cur:push_bytes(chunk:slice(pos, q))
+            }
+            r.pos:set(q + 1)
+            return self:rec_step(r, fields, 3, true)
+        }
+
+        // st_mode == 3: AFTER_QUOTE
+        let b = chunk:get(pos)
+        if b == 0x22 {
+            r.cur:push_byte(0x22)
+            r.pos:set(pos + 1)
+            return self:rec_step(r, fields, 2, true)
+        }
+        if b == delim {
+            r.pos:set(pos + 1)
+            fields:push(r.cur:to_bytes())
+            r.cur:clear()
+            return self:rec_step(r, fields, 0, true)
+        }
+        if b == 0x0A {
+            r.pos:set(pos + 1)
+            fields:push(r.cur:to_bytes())
+            r.cur:clear()
+            return #{ tag = "ok", fields = fields }
+        }
+        if b == 0x0D {
+            r.pos:set(pos + 1)
+            if self:ensure_byte(r) && r.chunk:get():get(r.pos:get()) == 0x0A {
+                r.pos:set(r.pos:get() + 1)
+            }
+            fields:push(r.cur:to_bytes())
+            r.cur:clear()
+            return #{ tag = "ok", fields = fields }
+        }
+        #{ tag = "err", error = "unexpected character after closing quote" }
+    }
+}
+
+effect[IO] def csv_writer(
+    using io;
+) {
+    fn make(delim_byte) {
+        #{
+            delim_bs = bytes_from_list:([delim_byte]),
+            quote_bs = bytes_from_list:([0x22]),
+            dquote_bs = bytes_from_list:([0x22, 0x22]),
+            lf_bs = bytes_from_list:([0x0A]),
+            stops = bytes_from_list:([delim_byte, 0x22, 0x0D, 0x0A])
+        }
+    }
+
+    fn write_quoted_tail(w, f, pos, n) {
+        if pos >= n { return nil }
+        let q = f:index_of(0x22, pos)
+        if q < 0 {
+            io:write_bytes(f:slice(pos, n)):
+            return nil
+        }
+        if q > pos {
+            io:write_bytes(f:slice(pos, q)):
+        }
+        io:write_bytes(w.dquote_bs):
+        self:write_quoted_tail(w, f, q + 1, n)
+    }
+
+    fn write_field(w, f) {
+        if f:index_of_any(w.stops, 0) < 0 {
+            io:write_bytes(f):
+            return nil
+        }
+        io:write_bytes(w.quote_bs):
+        self:write_quoted_tail(w, f, 0, f:len())
+        io:write_bytes(w.quote_bs):
+    }
+
+    fn write_fields(w, fields, i, nf) {
+        if i >= nf { return nil }
+        if i > 0 { io:write_bytes(w.delim_bs): }
+        self:write_field(w, fields:get(i))
+        self:write_fields(w, fields, i + 1, nf)
+    }
+
+    fn write_record(w, fields) {
+        self:write_fields(w, fields, 0, fields:len())
+        io:write_bytes(w.lf_bs):
+    }
+}

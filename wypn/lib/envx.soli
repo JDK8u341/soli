@@ -1,0 +1,90 @@
+// envx — Reusable POSIX parameter template expander & env overlay (#03).
+// Reused by later challenges.
+
+def envx {
+    fn is_ident_start(b) {
+        (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || b == 0x5F
+    }
+
+    fn is_ident_cont(b) {
+        (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39) || b == 0x5F
+    }
+
+    // Scan leading identifier length in Bytes `bs`.
+    fn scan_ident_len(bs) {
+        let n = bs:len()
+        if n == 0 || !self:is_ident_start(bs:get(0)) {
+            return 0
+        }
+        return self:scan_ident_rec(bs, 1, n)
+    }
+
+    fn scan_ident_rec(bs, i, n) {
+        if i >= n || !self:is_ident_cont(bs:get(i)) {
+            return i
+        }
+        return self:scan_ident_rec(bs, i + 1, n)
+    }
+
+    // Evaluate `${expr}` given `(exists, value)` lookup result and `strict`.
+    // Returns Record: #{ tag = "ok", value = Bytes } or #{ tag = "err", error = Str }.
+    fn eval_modifier(name, rest, exists, val, strict) {
+        let rlen = rest:len()
+        let val_bytes = bytes_from_str:(val)
+        if rlen == 0 {
+            if !exists && strict {
+                return #{ tag = "err", error = "unset variable: {name}" }
+            }
+            if exists {
+                return #{ tag = "ok", value = val_bytes }
+            }
+            return #{ tag = "ok", value = bytes_empty:() }
+        }
+
+        let b0 = rest:get(0)
+        // `:-WORD` or `:?MSG`
+        if b0 == 0x3A && rlen >= 2 {
+            let b1 = rest:get(1)
+            if b1 == 0x2D {
+                // `:-`
+                if exists && val_bytes:len() > 0 {
+                    return #{ tag = "ok", value = val_bytes }
+                }
+                return #{ tag = "ok", value = rest:slice(2, rlen) }
+            }
+            if b1 == 0x3F {
+                // `:?`
+                if exists && val_bytes:len() > 0 {
+                    return #{ tag = "ok", value = val_bytes }
+                }
+                let msg = rest:slice(2, rlen):to_str()
+                if msg:len() > 0 {
+                    return #{ tag = "err", error = "{name}: {msg}" }
+                }
+                return #{ tag = "err", error = "{name}: parameter null or not set" }
+            }
+        }
+
+        // `-WORD`
+        if b0 == 0x2D {
+            if exists {
+                return #{ tag = "ok", value = val_bytes }
+            }
+            return #{ tag = "ok", value = rest:slice(1, rlen) }
+        }
+
+        // `?MSG`
+        if b0 == 0x3F {
+            if exists {
+                return #{ tag = "ok", value = val_bytes }
+            }
+            let msg = rest:slice(1, rlen):to_str()
+            if msg:len() > 0 {
+                return #{ tag = "err", error = "{name}: {msg}" }
+            }
+            return #{ tag = "err", error = "{name}: parameter not set" }
+        }
+
+        return #{ tag = "err", error = "unsupported operator in parameter expression for {name}" }
+    }
+}

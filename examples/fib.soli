@@ -1,7 +1,7 @@
 // Parameterized singleton = automatic O(n) memoized DP!
 // Change `using` to `using new` to disable global caching.
 
-def fib(n)(
+memo def fib(n)(
     using fib(n - 1) -> left;
     using fib(n - 2) -> right;
 ) {
@@ -11,7 +11,7 @@ def fib(n)(
     }
 }
 
-effect def main(
+effect[IO] def main(
     using io;
     using fib(40) -> ans;
 ) {

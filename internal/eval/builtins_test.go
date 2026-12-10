@@ -418,7 +418,7 @@ entry main():
 
 func TestHostEffectIO(t *testing.T) {
 	src := `
-effect def main(using io;) {
+effect[IO] def main(using io;) {
     fn : {
         io:print("hello "):
         io:println("world"):
@@ -462,7 +462,7 @@ entry main(io = io):
 
 func TestHostEffectClock(t *testing.T) {
 	src := `
-effect def main(using clock;) {
+effect[Clock] def main(using clock;) {
     fn : {
         #{
             ms  = clock:now_ms():,
@@ -498,7 +498,7 @@ entry main():
 func TestHostEffectEnv(t *testing.T) {
 	t.Setenv("SOLI_TEST_ENV_KEY", "soli_val")
 	src := `
-effect def main(using env;) {
+effect[Env] def main(using env;) {
     fn : {
         #{
             present  = env:get("SOLI_TEST_ENV_KEY"):,
@@ -537,7 +537,7 @@ func TestHostEffectFS(t *testing.T) {
 	filePath := filepath.ToSlash(filepath.Join(dir, "hello.txt"))
 
 	src := `
-effect def main(using fs;) {
+effect[FS] def main(using fs;) {
     fn : {
         #{
             before  = fs:exists("` + filePath + `"):,
@@ -570,7 +570,7 @@ entry main():
 	// Reading missing file returns runtime error
 	missing := filepath.ToSlash(filepath.Join(dir, "does_not_exist.txt"))
 	errSrc := `
-effect def main(using fs;) {
+effect[FS] def main(using fs;) {
     fn : { fs:read_text("` + missing + `"): }
 }
 entry main():
@@ -583,32 +583,32 @@ entry main():
 
 func TestEntryMockOverridingHostEffects(t *testing.T) {
 	src := `
-effect def mock_clock {
-    effect def now_ms()  { fn : { 1700000000123 } }
-    effect def now_sec() { fn : { 1700000000 } }
-    effect def iso()     { fn : { "2023-11-14T22:13:20Z" } }
+effect[Clock] def mock_clock {
+    effect[Clock] def now_ms()  { fn : { 1700000000123 } }
+    effect[Clock] def now_sec() { fn : { 1700000000 } }
+    effect[Clock] def iso()     { fn : { "2023-11-14T22:13:20Z" } }
 }
 
-effect def mock_env {
-    effect def get(k)           { fn : { "mock_" + k } }
-    effect def get_or(k, fb)    { fn : { if k == "MISSING" { fb } else { "mock_" + k } } }
-    effect def args()           { fn : { ["mock_arg1", "mock_arg2"] } }
+effect[Env] def mock_env {
+    effect[Env] def get(k)           { fn : { "mock_" + k } }
+    effect[Env] def get_or(k, fb)    { fn : { if k == "MISSING" { fb } else { "mock_" + k } } }
+    effect[Env] def args()           { fn : { ["mock_arg1", "mock_arg2"] } }
 }
 
-effect def mock_fs {
+effect[State] def mock_fs {
     state files = #{}
-    effect def write_text(p, c) {
+    effect[State] def write_text(p, c) {
         fn : { files = files:set(p, c) }
     }
-    effect def read_text(p) {
+    effect[State] def read_text(p) {
         fn : { files:get(p) }
     }
-    effect def exists(p) {
+    effect[State] def exists(p) {
         fn : { files:has(p) }
     }
 }
 
-effect def service(
+effect[Clock, Env, FS] def service(
     using clock;
     using env;
     using fs;
@@ -818,7 +818,7 @@ entry bad():
 		{
 			name: "cannot redefine builtin clock",
 			src: `
-effect def clock {
+effect[Clock] def clock {
     fn : { 0 }
 }
 entry clock():
@@ -828,7 +828,7 @@ entry clock():
 		{
 			name: "cannot redefine builtin env",
 			src: `
-effect def env {
+effect[Env] def env {
     fn : { 0 }
 }
 entry env():
@@ -838,7 +838,7 @@ entry env():
 		{
 			name: "cannot redefine builtin fs",
 			src: `
-effect def fs {
+effect[FS] def fs {
     fn : { 0 }
 }
 entry fs():
@@ -885,36 +885,36 @@ entry main():
 
 func TestHOFPropagatesEntryWiringMocks(t *testing.T) {
 	src := `
-effect def mock_io {
+effect[State] def mock_io {
     state captured = []
-    effect def println(v)(using v |> to_str -> s;) {
+    effect[State] def println(v)(using v |> to_str -> s;) {
         fn : { captured = captured:push(s:) }
     }
     fn captured() { captured }
 }
 
-effect def log_item(using io;) {
+effect[IO] def log_item(using io;) {
     fn :(x) {
         io:println("item={x}"):
         x * 10
     }
 }
 
-effect def log_pred(using io;) {
+effect[IO] def log_pred(using io;) {
     fn :(x) {
         io:println("check={x}"):
         x % 2 == 0
     }
 }
 
-effect def log_fold(using io;) {
+effect[IO] def log_fold(using io;) {
     fn :(acc, x) {
         io:println("fold={acc}+{x}"):
         acc + x
     }
 }
 
-effect def main(
+effect[IO, State] def main(
     using io;
     using mock_io;
 ) {
@@ -997,7 +997,7 @@ func TestNestedPureDefAndEntryEffectBoundaryLeaksRejected(t *testing.T) {
 		{
 			name: "pure nested def reading outer state",
 			src: `
-effect def outer {
+effect[State] def outer {
     state secret = 0
     def pure_leak { fn : { secret } }
     fn : { pure_leak: }
@@ -1009,9 +1009,9 @@ entry outer():
 		{
 			name: "pure nested def calling outer nested effect def",
 			src: `
-effect def outer {
+effect[State] def outer {
     state secret = 0
-    effect def bump { fn : { secret = secret + 1 } }
+    effect[State] def bump { fn : { secret = secret + 1 } }
     def pure_leak { fn : { bump: } }
     fn : { pure_leak: }
 }
@@ -1022,7 +1022,7 @@ entry outer():
 		{
 			name: "pure nested def using outer using io slot",
 			src: `
-effect def outer(using io;) {
+effect[IO] def outer(using io;) {
     def pure_leak { fn : { io:println("leak"): } }
     fn : { pure_leak: }
 }
@@ -1033,7 +1033,7 @@ entry outer(io = io):
 		{
 			name: "pure nested def using outer aliased effect slot",
 			src: `
-effect def outer(using io -> myio;) {
+effect[IO] def outer(using io -> myio;) {
     def pure_leak { fn : { myio:println("leak"): } }
     fn : { pure_leak: }
 }
@@ -1044,7 +1044,7 @@ entry outer(io = io):
 		{
 			name: "pure nested def using slot derived from outer state",
 			src: `
-effect def outer(using secret + 1 -> derived;) {
+effect[State] def outer(using secret + 1 -> derived;) {
     state secret = 41
     def pure_leak { fn : { derived: } }
     fn : { pure_leak: }
@@ -1069,7 +1069,7 @@ entry prod sneaky(myio = io):
 def sneaky(using myio;) {
     fn : { myio:println("x"): }
 }
-effect def main(using sneaky;) {
+effect[IO] def main(using sneaky;) {
     fn : { sneaky: }
 }
 entry prod main(myio = io):
@@ -1105,7 +1105,7 @@ entry prod pure_main(io = fake_io):
 
 	// Positive control: pure nested def inside effect def using only pure param or shadowing outer state.
 	okSrc := `
-effect def outer(k) {
+effect[State] def outer(k) {
     state secret = 100
     def pure_ok(secret) {
         fn : { secret + k }
@@ -1117,7 +1117,7 @@ effect def outer(k) {
         secret
     }
 }
-effect def main(using outer(7) -> o;) {
+effect[State] def main(using outer(7) -> o;) {
     fn : { o: }
 }
 entry main():

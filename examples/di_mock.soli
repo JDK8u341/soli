@@ -2,14 +2,14 @@
 // Run production: `soli run examples/di_mock.soli --entry prod`
 // Run test:       `soli run examples/di_mock.soli --entry test`
 
-effect def cnt {
+effect[State] def cnt {
     state n = 0
     fn add() { n = n + 1 }
     fn :     { n }
 }
 
 // Intermediate service uses `io` and `cnt` directly — caller never passes them through!
-effect def logger(
+effect[IO, State] def logger(
     using io;
     using cnt;
 ) {
@@ -19,7 +19,7 @@ effect def logger(
     }
 }
 
-effect def app(
+effect[IO, State] def app(
     using logger;
 ) {
     fn : {
@@ -29,9 +29,9 @@ effect def app(
 }
 
 // User-defined mock `io` with nested `effect def println` — no mocking library needed!
-effect def mock_io {
+effect[State] def mock_io {
     state lines = []
-    effect def println(v)(
+    effect[State] def println(v)(
         using v |> to_str -> s;
     ) {
         fn : {

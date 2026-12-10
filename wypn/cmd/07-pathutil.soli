@@ -1,0 +1,139 @@
+// Challenge #07: Semantic Path Normalizer & RFC 3986 URL Parser (`pathutil`)
+// Pure `pathurl` library + thin `effect[IO, Env, Sys]` CLI.
+import "../lib/pathurl.soli"
+
+effect[IO, Env, Sys] def pathutil(
+    using io;
+    using env;
+    using sys;
+    using pathurl;
+) {
+    fn emit_pairs(pairs, i, n, tab, lf) {
+        if i >= n { return nil }
+        let p = pairs:get(i)
+        io:write_bytes(p:first()):
+        io:write_bytes(tab):
+        io:write_bytes(p:second()):
+        io:write_bytes(lf):
+        self:emit_pairs(pairs, i + 1, n, tab, lf)
+    }
+
+    fn : {
+        let args = env:args():
+        let argc = args:len()
+        if argc == 0 {
+            io:eprintln("pathutil: missing subcommand"):
+            sys:exit(2):
+        }
+
+        let sub = args:get(0)
+        let lf = bytes_from_list:([0x0A])
+        let tab = bytes_from_list:([0x09])
+
+        if sub == "norm" {
+            if argc != 2 {
+                io:eprintln("pathutil: usage: pathutil norm <PATH>"):
+                sys:exit(2):
+            }
+            let res = pathurl:norm_posix(bytes_from_str:(args:get(1)))
+            if res.tag == "err" {
+                io:eprintln("pathutil: {res.error}"):
+                sys:exit(1):
+            }
+            io:write_bytes(res.value):
+            io:write_bytes(lf):
+            io:flush():
+            return nil
+        }
+
+        if sub == "rel" {
+            if argc != 3 {
+                io:eprintln("pathutil: usage: pathutil rel <BASE> <TARGET>"):
+                sys:exit(2):
+            }
+            let res = pathurl:rel_posix(bytes_from_str:(args:get(1)), bytes_from_str:(args:get(2)))
+            if res.tag == "err" {
+                io:eprintln("pathutil: {res.error}"):
+                sys:exit(1):
+            }
+            io:write_bytes(res.value):
+            io:write_bytes(lf):
+            io:flush():
+            return nil
+        }
+
+        if sub == "jail" {
+            if argc != 3 {
+                io:eprintln("pathutil: usage: pathutil jail <ROOT> <REL>"):
+                sys:exit(2):
+            }
+            let res = pathurl:jail_resolve(bytes_from_str:(args:get(1)), bytes_from_str:(args:get(2)))
+            if res.tag == "err" {
+                io:eprintln("pathutil: {res.error}"):
+                sys:exit(1):
+            }
+            io:write_bytes(res.value):
+            io:write_bytes(lf):
+            io:flush():
+            return nil
+        }
+
+        if sub == "url-parse" {
+            if argc != 2 {
+                io:eprintln("pathutil: usage: pathutil url-parse <URL>"):
+                sys:exit(2):
+            }
+            let u = pathurl:parse_url(bytes_from_str:(args:get(1)))
+            if u.tag == "err" {
+                io:eprintln("pathutil: {u.error}"):
+                sys:exit(1):
+            }
+            io:print("scheme="):; io:write_bytes(u.scheme):; io:write_bytes(lf):
+            io:print("userinfo="):; io:write_bytes(u.userinfo):; io:write_bytes(lf):
+            io:print("host="):; io:write_bytes(u.host):; io:write_bytes(lf):
+            io:print("port="):; io:write_bytes(u.port):; io:write_bytes(lf):
+            io:print("path="):; io:write_bytes(u.path):; io:write_bytes(lf):
+            io:print("query="):; io:write_bytes(u.query):; io:write_bytes(lf):
+            io:print("fragment="):; io:write_bytes(u.fragment):; io:write_bytes(lf):
+            io:flush():
+            return nil
+        }
+
+        if sub == "url-resolve" {
+            if argc != 3 {
+                io:eprintln("pathutil: usage: pathutil url-resolve <BASE> <REF>"):
+                sys:exit(2):
+            }
+            let res = pathurl:resolve_url(bytes_from_str:(args:get(1)), bytes_from_str:(args:get(2)))
+            if res.tag == "err" {
+                io:eprintln("pathutil: {res.error}"):
+                sys:exit(1):
+            }
+            io:write_bytes(res.value):
+            io:write_bytes(lf):
+            io:flush():
+            return nil
+        }
+
+        if sub == "query-parse" {
+            if argc != 2 {
+                io:eprintln("pathutil: usage: pathutil query-parse <QUERY>"):
+                sys:exit(2):
+            }
+            let res = pathurl:parse_query(bytes_from_str:(args:get(1)))
+            if res.tag == "err" {
+                io:eprintln("pathutil: {res.error}"):
+                sys:exit(1):
+            }
+            let pairs = res.value
+            self:emit_pairs(pairs, 0, pairs:len(), tab, lf)
+            io:flush():
+            return nil
+        }
+
+        io:eprintln("pathutil: unknown subcommand: {sub}"):
+        sys:exit(2):
+    }
+}
+
+entry prod pathutil(io = io, env = env, sys = sys):

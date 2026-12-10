@@ -31,15 +31,36 @@ type Expr interface {
 	Position() token.Pos
 }
 
-// DefDecl represents `effect? def Name(params)(using ...) { members }`.
-type DefDecl struct {
-	Pos      token.Pos
-	IsEffect bool
-	Name     string
-	Params   []string
-	Usings   []*UsingItem
-	Members  []Member
+// EffectOpDecl represents a single operation signature inside `effect Name { fn op(a, b) }`.
+type EffectOpDecl struct {
+	Pos    token.Pos
+	Name   string
+	Params []string
 }
+
+// EffectDecl represents a top-level algebraic effect type declaration:
+// `effect Name { fn op(args...) ... }` or nominal `effect Name`.
+type EffectDecl struct {
+	Pos  token.Pos
+	Name string
+	Ops  []*EffectOpDecl
+}
+
+func (*EffectDecl) declNode()           {}
+func (e *EffectDecl) Position() token.Pos { return e.Pos }
+
+// DefDecl represents `(memo | effect[E1, E2])? def Name(params)(using ...) { members }`.
+type DefDecl struct {
+	Pos     token.Pos
+	Effects []string
+	IsMemo  bool
+	Name    string
+	Params  []string
+	Usings  []*UsingItem
+	Members []Member
+}
+
+func (d *DefDecl) HasEffects() bool { return len(d.Effects) > 0 }
 
 func (*DefDecl) declNode()           {}
 func (*DefDecl) memberNode()         {}
@@ -75,6 +96,15 @@ type StateDecl struct {
 
 func (*StateDecl) memberNode()         {}
 func (s *StateDecl) Position() token.Pos { return s.Pos }
+
+// ImportDecl represents `import "rel/path.soli"`.
+type ImportDecl struct {
+	Pos  token.Pos
+	Path string
+}
+
+func (*ImportDecl) declNode()           {}
+func (i *ImportDecl) Position() token.Pos { return i.Pos }
 
 // EntryDecl represents `entry name? Target(k = v, ...):`.
 type EntryDecl struct {
@@ -112,7 +142,7 @@ type ReturnStmt struct {
 func (*ReturnStmt) stmtNode()           {}
 func (r *ReturnStmt) Position() token.Pos { return r.Pos }
 
-// AssignStmt represents `ident = expr` (state mutation).
+// AssignStmt represents `ident = expr` (state or local var mutation).
 type AssignStmt struct {
 	Pos    token.Pos
 	Target string
@@ -121,6 +151,16 @@ type AssignStmt struct {
 
 func (*AssignStmt) stmtNode()           {}
 func (a *AssignStmt) Position() token.Pos { return a.Pos }
+
+// LetStmt represents `let name = expr` (immutable local binding).
+type LetStmt struct {
+	Pos   token.Pos
+	Name  string
+	Value Expr
+}
+
+func (*LetStmt) stmtNode()           {}
+func (l *LetStmt) Position() token.Pos { return l.Pos }
 
 // ExprStmt wraps an expression as a statement.
 type ExprStmt struct {
@@ -324,3 +364,44 @@ type MemberExpr struct {
 
 func (*MemberExpr) exprNode()           {}
 func (m *MemberExpr) Position() token.Pos { return m.Pos }
+
+// PerformExpr represents `perform Effect:op(args...)`.
+type PerformExpr struct {
+	Pos    token.Pos
+	Effect string
+	Op     string
+	Args   []Expr
+}
+
+func (*PerformExpr) exprNode()           {}
+func (p *PerformExpr) Position() token.Pos { return p.Pos }
+
+// HandleArm represents `Effect:op(params...) -> expr` inside `handle ... with { ... }`.
+type HandleArm struct {
+	Pos    token.Pos
+	Effect string
+	Op     string
+	Params []string
+	Body   Expr
+}
+
+// HandleExpr represents `handle { body } with { arms... (return(v) -> expr)? }`.
+type HandleExpr struct {
+	Pos        token.Pos
+	Body       *Block
+	Arms       []*HandleArm
+	ReturnVar  string
+	ReturnBody Expr
+}
+
+func (*HandleExpr) exprNode()           {}
+func (h *HandleExpr) Position() token.Pos { return h.Pos }
+
+// RunSTExpr represents `run_st { body }` which discharges the ST effect back to pure.
+type RunSTExpr struct {
+	Pos  token.Pos
+	Body *Block
+}
+
+func (*RunSTExpr) exprNode()           {}
+func (r *RunSTExpr) Position() token.Pos { return r.Pos }

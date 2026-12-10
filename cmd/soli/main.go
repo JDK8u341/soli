@@ -1,13 +1,14 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"time"
 
 	"github.com/JDK8u341/soli/internal/checker"
 	"github.com/JDK8u341/soli/internal/eval"
-	"github.com/JDK8u341/soli/internal/parser"
+	"github.com/JDK8u341/soli/internal/loader"
 )
 
 const version = "0.1.0"
@@ -97,15 +98,9 @@ func cmdRun(args []string) int {
 	}
 
 	path := filePath
-	src, err := os.ReadFile(path)
+	prog, err := loader.LoadFile(path)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error reading %s: %v\n", path, err)
-		return 1
-	}
-
-	prog, err := parser.Parse(string(src))
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "parse error in %s:\n  %v\n", path, err)
+		fmt.Fprintf(os.Stderr, "load error in %s:\n  %v\n", path, err)
 		return 1
 	}
 
@@ -120,6 +115,10 @@ func cmdRun(args []string) int {
 	_, err = rt.RunEntry(entryName)
 	elapsed := time.Since(start)
 	if err != nil {
+		var exitErr *eval.ExitError
+		if errors.As(err, &exitErr) {
+			return exitErr.Code
+		}
 		fmt.Fprintf(os.Stderr, "runtime error in %s:\n  %v\n", path, err)
 		return 1
 	}
@@ -143,14 +142,9 @@ func cmdCheck(args []string) int {
 		return 2
 	}
 	path := args[0]
-	src, err := os.ReadFile(path)
+	prog, err := loader.LoadFile(path)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error reading %s: %v\n", path, err)
-		return 1
-	}
-	prog, err := parser.Parse(string(src))
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "parse error in %s:\n  %v\n", path, err)
+		fmt.Fprintf(os.Stderr, "load error in %s:\n  %v\n", path, err)
 		return 1
 	}
 	if err := checker.Check(prog); err != nil {

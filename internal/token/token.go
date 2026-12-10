@@ -57,12 +57,20 @@ const (
 	LTE    // <=
 	GT     // >
 	GTE    // >=
-	AND    // &&
-	OR     // ||
-	BANG   // !
+	AND     // &&
+	OR      // ||
+	BANG    // !
+	BIT_AND // &
+	BIT_OR  // |
+	BIT_XOR // ^
+	SHL     // <<
+	SHR     // >>
+	USHR    // >>>
+	TILDE   // ~
 
-	// Keywords (10)
+	// Keywords
 	DEF
+	MEMO
 	EFFECT
 	USING
 	NEW
@@ -72,6 +80,12 @@ const (
 	ELSE
 	RETURN
 	ENTRY
+	LET
+	PERFORM
+	HANDLE
+	WITH
+	RUN_ST
+	IMPORT
 
 	// Reserved literals (3)
 	TRUE
@@ -118,7 +132,15 @@ var typeNames = map[Type]string{
 	AND:         "&&",
 	OR:          "||",
 	BANG:        "!",
+	BIT_AND:     "&",
+	BIT_OR:      "|",
+	BIT_XOR:     "^",
+	SHL:         "<<",
+	SHR:         ">>",
+	USHR:        ">>>",
+	TILDE:       "~",
 	DEF:         "def",
+	MEMO:        "memo",
 	EFFECT:      "effect",
 	USING:       "using",
 	NEW:         "new",
@@ -128,6 +150,12 @@ var typeNames = map[Type]string{
 	ELSE:        "else",
 	RETURN:      "return",
 	ENTRY:       "entry",
+	LET:         "let",
+	PERFORM:     "perform",
+	HANDLE:      "handle",
+	WITH:        "with",
+	RUN_ST:      "run_st",
+	IMPORT:      "import",
 	TRUE:        "true",
 	FALSE:       "false",
 	NIL:         "nil",
@@ -141,19 +169,26 @@ func (t Type) String() string {
 }
 
 var keywords = map[string]Type{
-	"def":    DEF,
-	"effect": EFFECT,
-	"using":  USING,
-	"new":    NEW,
-	"fn":     FN,
-	"state":  STATE,
-	"if":     IF,
-	"else":   ELSE,
-	"return": RETURN,
-	"entry":  ENTRY,
-	"true":   TRUE,
-	"false":  FALSE,
-	"nil":    NIL,
+	"def":     DEF,
+	"memo":    MEMO,
+	"effect":  EFFECT,
+	"using":   USING,
+	"new":     NEW,
+	"fn":      FN,
+	"state":   STATE,
+	"if":      IF,
+	"else":    ELSE,
+	"return":  RETURN,
+	"entry":   ENTRY,
+	"let":     LET,
+	"perform": PERFORM,
+	"handle":  HANDLE,
+	"with":    WITH,
+	"run_st":  RUN_ST,
+	"import":  IMPORT,
+	"true":    TRUE,
+	"false":   FALSE,
+	"nil":     NIL,
 }
 
 // LookupIdent returns the keyword token type or IDENT.

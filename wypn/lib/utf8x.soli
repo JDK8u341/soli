@@ -1,0 +1,161 @@
+// utf8x — Strict RFC 3629 / Unicode Table 3-7 UTF-8 streaming validator & sanitizer (#02).
+// 100% PURE `def`: immutable DFA state transition `(state, chunk) -> (next_state, out_bytes)`
+// using native TCO and locally discharged `run_st` output builder (zero IO/State effects!).
+
+def utf8x {
+    // Bytes set of {0x0A, 0x80..0xFF} so ground-state ASCII runs skip straight to LF or non-ASCII.
+    fn make_stops() {
+        run_st {
+            let b = st:bytes(129):
+            b:push_byte(0x0A)
+            self:fill_high(b, 0x80)
+            b:to_bytes()
+        }
+    }
+
+    fn fill_high(b, cur) {
+        if cur > 0xFF { return nil }
+        b:push_byte(cur)
+        self:fill_high(b, cur + 1)
+    }
+
+    fn init_state() {
+        #{
+            p0 = 0, p1 = 0, p2 = 0, plen = 0,
+            need = 0, min_next = 0, max_next = 0,
+            bytes = 0, chars = 0, lines = 0, invalid = 0,
+            stops = self:make_stops()
+        }
+    }
+
+    fn emit_fffd(out) {
+        out:push_byte(0xEF)
+        out:push_byte(0xBF)
+        out:push_byte(0xBD)
+    }
+
+    fn emit_pending(out, p0, p1, p2, last_b, need) {
+        out:push_byte(p0)
+        if need >= 3 { out:push_byte(p1) }
+        if need >= 4 { out:push_byte(p2) }
+        out:push_byte(last_b)
+    }
+
+    // Pure chunk transition: `(state, chunk) -> (next_state, sanitized_bytes)`.
+    fn feed_chunk(s, chunk) {
+        let n = chunk:len()
+        run_st {
+            let out = st:bytes(n + 64):
+            let next_s = self:scan(
+                chunk, n, 0, out, s.stops,
+                s.p0, s.p1, s.p2, s.plen,
+                s.need, s.min_next, s.max_next,
+                s.bytes + n, s.chars, s.lines, s.invalid
+            )
+            (next_s, out:to_bytes())
+        }
+    }
+
+    fn scan(chunk, n, pos, out, stops, p0, p1, p2, plen, need, min_next, max_next, bytes, chars, lines, invalid) {
+        if pos >= n {
+            return #{
+                p0 = p0, p1 = p1, p2 = p2, plen = plen,
+                need = need, min_next = min_next, max_next = max_next,
+                bytes = bytes, chars = chars, lines = lines, invalid = invalid,
+                stops = stops
+            }
+        }
+
+        // Fast pure ASCII span skip when in ground state (`need == 0`)
+        if need == 0 {
+            let hit = chunk:index_of_any(stops, pos)
+            if hit < 0 {
+                out:push_bytes(chunk:slice(pos, n))
+                return #{
+                    p0 = p0, p1 = p1, p2 = p2, plen = plen,
+                    need = 0, min_next = 0, max_next = 0,
+                    bytes = bytes, chars = chars + (n - pos), lines = lines, invalid = invalid,
+                    stops = stops
+                }
+            }
+            if hit > pos {
+                out:push_bytes(chunk:slice(pos, hit))
+                let skipped = hit - pos
+                let b = chunk:get(hit)
+                if b == 0x0A {
+                    out:push_byte(0x0A)
+                    return self:scan(chunk, n, hit + 1, out, stops, 0, 0, 0, 0, 0, 0, 0, bytes, chars + skipped + 1, lines + 1, invalid)
+                }
+                return self:classify_lead(chunk, n, hit, b, out, stops, bytes, chars + skipped, lines, invalid)
+            }
+            let b = chunk:get(pos)
+            if b == 0x0A {
+                out:push_byte(0x0A)
+                return self:scan(chunk, n, pos + 1, out, stops, 0, 0, 0, 0, 0, 0, 0, bytes, chars + 1, lines + 1, invalid)
+            }
+            return self:classify_lead(chunk, n, pos, b, out, stops, bytes, chars, lines, invalid)
+        }
+
+        // Mid-sequence continuation check (`need > 0`)
+        let b = chunk:get(pos)
+        let lines2 = if b == 0x0A { lines + 1 } else { lines }
+        if b >= min_next && b <= max_next {
+            let plen2 = plen + 1
+            if plen2 == need {
+                self:emit_pending(out, p0, p1, p2, b, need)
+                return self:scan(chunk, n, pos + 1, out, stops, 0, 0, 0, 0, 0, 0, 0, bytes, chars + 1, lines2, invalid)
+            }
+            let np1 = if plen == 1 { b } else { p1 }
+            let np2 = if plen == 2 { b } else { p2 }
+            return self:scan(chunk, n, pos + 1, out, stops, p0, np1, np2, plen2, need, 0x80, 0xBF, bytes, chars, lines2, invalid)
+        }
+
+        // Invalid continuation: emit U+FFFD for maximal subpart, then re-process b in ground state
+        self:emit_fffd(out)
+        if b <= 0x7F {
+            out:push_byte(b)
+            return self:scan(chunk, n, pos + 1, out, stops, 0, 0, 0, 0, 0, 0, 0, bytes, chars + 2, lines2, invalid + 1)
+        }
+        self:classify_lead(chunk, n, pos, b, out, stops, bytes, chars + 1, lines2, invalid + 1)
+    }
+
+    fn classify_lead(chunk, n, pos, b, out, stops, bytes, chars, lines, invalid) {
+        if b >= 0xC2 && b <= 0xDF {
+            return self:scan(chunk, n, pos + 1, out, stops, b, 0, 0, 1, 2, 0x80, 0xBF, bytes, chars, lines, invalid)
+        }
+        if b == 0xE0 {
+            return self:scan(chunk, n, pos + 1, out, stops, b, 0, 0, 1, 3, 0xA0, 0xBF, bytes, chars, lines, invalid)
+        }
+        if (b >= 0xE1 && b <= 0xEC) || (b >= 0xEE && b <= 0xEF) {
+            return self:scan(chunk, n, pos + 1, out, stops, b, 0, 0, 1, 3, 0x80, 0xBF, bytes, chars, lines, invalid)
+        }
+        if b == 0xED {
+            return self:scan(chunk, n, pos + 1, out, stops, b, 0, 0, 1, 3, 0x80, 0x9F, bytes, chars, lines, invalid)
+        }
+        if b == 0xF0 {
+            return self:scan(chunk, n, pos + 1, out, stops, b, 0, 0, 1, 4, 0x90, 0xBF, bytes, chars, lines, invalid)
+        }
+        if b >= 0xF1 && b <= 0xF3 {
+            return self:scan(chunk, n, pos + 1, out, stops, b, 0, 0, 1, 4, 0x80, 0xBF, bytes, chars, lines, invalid)
+        }
+        if b == 0xF4 {
+            return self:scan(chunk, n, pos + 1, out, stops, b, 0, 0, 1, 4, 0x80, 0x8F, bytes, chars, lines, invalid)
+        }
+        // 0x80..0xC1 or 0xF5..0xFF: illegal lead byte (1-byte maximal subpart)
+        self:emit_fffd(out)
+        self:scan(chunk, n, pos + 1, out, stops, 0, 0, 0, 0, 0, 0, 0, bytes, chars + 1, lines, invalid + 1)
+    }
+
+    // Pure EOF finalization: `(state) -> (final_state, tail_bytes)`.
+    fn finish(s) {
+        if s.plen > 0 {
+            let final_s = s#{
+                plen = 0, need = 0,
+                chars = s.chars + 1,
+                invalid = s.invalid + 1
+            }
+            return (final_s, bytes_from_list:([0xEF, 0xBF, 0xBD]))
+        }
+        (s, bytes_empty:())
+    }
+}
