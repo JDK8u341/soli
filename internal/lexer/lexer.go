@@ -93,22 +93,27 @@ func (l *Lexer) advance() rune {
 	return r
 }
 
-func (l *Lexer) skipSpacesAndComments() (bool, error) {
+func (l *Lexer) skipSpacesAndComments() (bool, bool, error) {
+	sawSpace := false
 	sawNewline := false
 	for !l.eof() {
 		r := l.peek()
 		switch {
 		case r == ' ' || r == '\t' || r == '\r':
 			l.advance()
+			sawSpace = true
 		case r == '\n':
 			l.advance()
+			sawSpace = true
 			sawNewline = true
 		case r == '/' && l.peekNext() == '/':
+			sawSpace = true
 			for !l.eof() && l.peek() != '\n' {
 				l.advance()
 			}
 		case r == '/' && l.peekNext() == '*':
 			startPos := l.curPos()
+			sawSpace = true
 			l.advance()
 			l.advance()
 			closed := false
@@ -124,30 +129,30 @@ func (l *Lexer) skipSpacesAndComments() (bool, error) {
 				}
 			}
 			if !closed {
-				return false, fmt.Errorf("%s: unterminated block comment", startPos)
+				return false, false, fmt.Errorf("%s: unterminated block comment", startPos)
 			}
 		default:
-			return sawNewline, nil
+			return sawSpace, sawNewline, nil
 		}
 	}
-	return sawNewline, nil
+	return sawSpace, sawNewline, nil
 }
 
 // Next returns the next token from the input stream.
 func (l *Lexer) Next() (token.Token, error) {
 	nlPos := l.curPos()
-	sawNewline, err := l.skipSpacesAndComments()
+	sawSpace, sawNewline, err := l.skipSpacesAndComments()
 	if err != nil {
 		return token.Token{}, err
 	}
 	if sawNewline {
-		return token.Token{Type: token.NEWLINE, Literal: "\n", Pos: nlPos}, nil
+		return token.Token{Type: token.NEWLINE, Literal: "\n", Pos: nlPos, SpaceBefore: sawSpace}, nil
 	}
 	if l.eof() {
 		if len(l.interpStack) > 0 {
 			return token.Token{}, fmt.Errorf("%s: unterminated string interpolation", l.curPos())
 		}
-		return token.Token{Type: token.EOF, Pos: l.curPos()}, nil
+		return token.Token{Type: token.EOF, Pos: l.curPos(), SpaceBefore: sawSpace}, nil
 	}
 
 	pos := l.curPos()
@@ -156,7 +161,9 @@ func (l *Lexer) Next() (token.Token, error) {
 	// String literal or interpolated string start
 	if r == '"' {
 		l.advance()
-		return l.scanStringSegment(pos, false)
+		tok, err := l.scanStringSegment(pos, false)
+		tok.SpaceBefore = sawSpace
+		return tok, err
 	}
 
 	// Closing brace may resume an interpolated string
@@ -165,11 +172,13 @@ func (l *Lexer) Next() (token.Token, error) {
 		if l.interpStack[top] == 0 {
 			l.advance() // consume '}'
 			l.interpStack = l.interpStack[:top]
-			return l.scanStringSegment(pos, true)
+			tok, err := l.scanStringSegment(pos, true)
+			tok.SpaceBefore = sawSpace
+			return tok, err
 		}
 		l.interpStack[top]--
 		l.advance()
-		return token.Token{Type: token.RBRACE, Literal: "}", Pos: pos}, nil
+		return token.Token{Type: token.RBRACE, Literal: "}", Pos: pos, SpaceBefore: sawSpace}, nil
 	}
 
 	// Track nested '{' inside string interpolation
@@ -178,27 +187,21 @@ func (l *Lexer) Next() (token.Token, error) {
 			l.interpStack[len(l.interpStack)-1]++
 		}
 		l.advance()
-		return token.Token{Type: token.LBRACE, Literal: "{", Pos: pos}, nil
-	}
-
-	// Record opener `#{`
-	if r == '#' && l.peekNext() == '{' {
-		if len(l.interpStack) > 0 {
-			l.interpStack[len(l.interpStack)-1]++
-		}
-		l.advance()
-		l.advance()
-		return token.Token{Type: token.HASH_LBRACE, Literal: "#{", Pos: pos}, nil
+		return token.Token{Type: token.LBRACE, Literal: "{", Pos: pos, SpaceBefore: sawSpace}, nil
 	}
 
 	// Identifiers and keywords
 	if isIdentStart(r) {
-		return l.scanIdent(pos), nil
+		tok := l.scanIdent(pos)
+		tok.SpaceBefore = sawSpace
+		return tok, nil
 	}
 
 	// Numbers
 	if isDecDigit(r) {
-		return l.scanNumber(pos)
+		tok, err := l.scanNumber(pos)
+		tok.SpaceBefore = sawSpace
+		return tok, err
 	}
 
 	// Two- and three-character operators
@@ -207,96 +210,98 @@ func (l *Lexer) Next() (token.Token, error) {
 	case r == '-' && next == '>':
 		l.advance()
 		l.advance()
-		return token.Token{Type: token.ARROW, Literal: "->", Pos: pos}, nil
+		return token.Token{Type: token.ARROW, Literal: "->", Pos: pos, SpaceBefore: sawSpace}, nil
 	case r == '|' && next == '>':
 		l.advance()
 		l.advance()
-		return token.Token{Type: token.PIPE, Literal: "|>", Pos: pos}, nil
+		return token.Token{Type: token.PIPE, Literal: "|>", Pos: pos, SpaceBefore: sawSpace}, nil
 	case r == '=' && next == '=':
 		l.advance()
 		l.advance()
-		return token.Token{Type: token.EQ, Literal: "==", Pos: pos}, nil
+		return token.Token{Type: token.EQ, Literal: "==", Pos: pos, SpaceBefore: sawSpace}, nil
 	case r == '!' && next == '=':
 		l.advance()
 		l.advance()
-		return token.Token{Type: token.NEQ, Literal: "!=", Pos: pos}, nil
+		return token.Token{Type: token.NEQ, Literal: "!=", Pos: pos, SpaceBefore: sawSpace}, nil
 	case r == '<' && next == '=':
 		l.advance()
 		l.advance()
-		return token.Token{Type: token.LTE, Literal: "<=", Pos: pos}, nil
+		return token.Token{Type: token.LTE, Literal: "<=", Pos: pos, SpaceBefore: sawSpace}, nil
 	case r == '<' && next == '<':
 		l.advance()
 		l.advance()
-		return token.Token{Type: token.SHL, Literal: "<<", Pos: pos}, nil
+		return token.Token{Type: token.SHL, Literal: "<<", Pos: pos, SpaceBefore: sawSpace}, nil
 	case r == '>' && next == '=':
 		l.advance()
 		l.advance()
-		return token.Token{Type: token.GTE, Literal: ">=", Pos: pos}, nil
+		return token.Token{Type: token.GTE, Literal: ">=", Pos: pos, SpaceBefore: sawSpace}, nil
 	case r == '>' && next == '>':
 		l.advance()
 		l.advance()
 		if l.peek() == '>' {
 			l.advance()
-			return token.Token{Type: token.USHR, Literal: ">>>", Pos: pos}, nil
+			return token.Token{Type: token.USHR, Literal: ">>>", Pos: pos, SpaceBefore: sawSpace}, nil
 		}
-		return token.Token{Type: token.SHR, Literal: ">>", Pos: pos}, nil
+		return token.Token{Type: token.SHR, Literal: ">>", Pos: pos, SpaceBefore: sawSpace}, nil
 	case r == '&' && next == '&':
 		l.advance()
 		l.advance()
-		return token.Token{Type: token.AND, Literal: "&&", Pos: pos}, nil
+		return token.Token{Type: token.AND, Literal: "&&", Pos: pos, SpaceBefore: sawSpace}, nil
 	case r == '|' && next == '|':
 		l.advance()
 		l.advance()
-		return token.Token{Type: token.OR, Literal: "||", Pos: pos}, nil
+		return token.Token{Type: token.OR, Literal: "||", Pos: pos, SpaceBefore: sawSpace}, nil
 	}
 
 	// Single-character operators and punctuation
 	l.advance()
 	switch r {
 	case ':':
-		return token.Token{Type: token.COLON, Literal: ":", Pos: pos}, nil
+		return token.Token{Type: token.COLON, Literal: ":", Pos: pos, SpaceBefore: sawSpace}, nil
+	case '?':
+		return token.Token{Type: token.QUESTION, Literal: "?", Pos: pos, SpaceBefore: sawSpace}, nil
 	case '(':
-		return token.Token{Type: token.LPAREN, Literal: "(", Pos: pos}, nil
+		return token.Token{Type: token.LPAREN, Literal: "(", Pos: pos, SpaceBefore: sawSpace}, nil
 	case ')':
-		return token.Token{Type: token.RPAREN, Literal: ")", Pos: pos}, nil
+		return token.Token{Type: token.RPAREN, Literal: ")", Pos: pos, SpaceBefore: sawSpace}, nil
 	case '}':
-		return token.Token{Type: token.RBRACE, Literal: "}", Pos: pos}, nil
+		return token.Token{Type: token.RBRACE, Literal: "}", Pos: pos, SpaceBefore: sawSpace}, nil
 	case '[':
-		return token.Token{Type: token.LBRACK, Literal: "[", Pos: pos}, nil
+		return token.Token{Type: token.LBRACK, Literal: "[", Pos: pos, SpaceBefore: sawSpace}, nil
 	case ']':
-		return token.Token{Type: token.RBRACK, Literal: "]", Pos: pos}, nil
+		return token.Token{Type: token.RBRACK, Literal: "]", Pos: pos, SpaceBefore: sawSpace}, nil
 	case ',':
-		return token.Token{Type: token.COMMA, Literal: ",", Pos: pos}, nil
+		return token.Token{Type: token.COMMA, Literal: ",", Pos: pos, SpaceBefore: sawSpace}, nil
 	case ';':
-		return token.Token{Type: token.SEMI, Literal: ";", Pos: pos}, nil
+		return token.Token{Type: token.SEMI, Literal: ";", Pos: pos, SpaceBefore: sawSpace}, nil
 	case '.':
-		return token.Token{Type: token.DOT, Literal: ".", Pos: pos}, nil
+		return token.Token{Type: token.DOT, Literal: ".", Pos: pos, SpaceBefore: sawSpace}, nil
 	case '+':
-		return token.Token{Type: token.PLUS, Literal: "+", Pos: pos}, nil
+		return token.Token{Type: token.PLUS, Literal: "+", Pos: pos, SpaceBefore: sawSpace}, nil
 	case '-':
-		return token.Token{Type: token.MINUS, Literal: "-", Pos: pos}, nil
+		return token.Token{Type: token.MINUS, Literal: "-", Pos: pos, SpaceBefore: sawSpace}, nil
 	case '*':
-		return token.Token{Type: token.STAR, Literal: "*", Pos: pos}, nil
+		return token.Token{Type: token.STAR, Literal: "*", Pos: pos, SpaceBefore: sawSpace}, nil
 	case '/':
-		return token.Token{Type: token.SLASH, Literal: "/", Pos: pos}, nil
+		return token.Token{Type: token.SLASH, Literal: "/", Pos: pos, SpaceBefore: sawSpace}, nil
 	case '%':
-		return token.Token{Type: token.PERCENT, Literal: "%", Pos: pos}, nil
+		return token.Token{Type: token.PERCENT, Literal: "%", Pos: pos, SpaceBefore: sawSpace}, nil
 	case '=':
-		return token.Token{Type: token.ASSIGN, Literal: "=", Pos: pos}, nil
+		return token.Token{Type: token.ASSIGN, Literal: "=", Pos: pos, SpaceBefore: sawSpace}, nil
 	case '<':
-		return token.Token{Type: token.LT, Literal: "<", Pos: pos}, nil
+		return token.Token{Type: token.LT, Literal: "<", Pos: pos, SpaceBefore: sawSpace}, nil
 	case '>':
-		return token.Token{Type: token.GT, Literal: ">", Pos: pos}, nil
+		return token.Token{Type: token.GT, Literal: ">", Pos: pos, SpaceBefore: sawSpace}, nil
 	case '!':
-		return token.Token{Type: token.BANG, Literal: "!", Pos: pos}, nil
+		return token.Token{Type: token.BANG, Literal: "!", Pos: pos, SpaceBefore: sawSpace}, nil
 	case '&':
-		return token.Token{Type: token.BIT_AND, Literal: "&", Pos: pos}, nil
+		return token.Token{Type: token.BIT_AND, Literal: "&", Pos: pos, SpaceBefore: sawSpace}, nil
 	case '|':
-		return token.Token{Type: token.BIT_OR, Literal: "|", Pos: pos}, nil
+		return token.Token{Type: token.BIT_OR, Literal: "|", Pos: pos, SpaceBefore: sawSpace}, nil
 	case '^':
-		return token.Token{Type: token.BIT_XOR, Literal: "^", Pos: pos}, nil
+		return token.Token{Type: token.BIT_XOR, Literal: "^", Pos: pos, SpaceBefore: sawSpace}, nil
 	case '~':
-		return token.Token{Type: token.TILDE, Literal: "~", Pos: pos}, nil
+		return token.Token{Type: token.TILDE, Literal: "~", Pos: pos, SpaceBefore: sawSpace}, nil
 	}
 
 	return token.Token{}, fmt.Errorf("%s: unexpected character %q", pos, r)

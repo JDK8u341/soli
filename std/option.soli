@@ -1,41 +1,13 @@
-// Pure Option helpers represented as immutable tagged records:
-//   some(v) -> #{ tag = "some", value = v }
-//   none()  -> #{ tag = "none" }
+// Pure Option ADT built directly on `def` data constructors:
+//   option.some(v) / option.none
 
 def option {
-    fn some(v) {
-        #{ tag = "some", value = v }
-    }
+    def some(value)
+    def none
 
-    fn none() {
-        #{ tag = "none" }
-    }
-
-    fn is_some(o) {
-        o.tag == "some"
-    }
-
-    fn is_none(o) {
-        o.tag == "none"
-    }
-
-    fn unwrap_or(o, fallback) {
-        if o.tag == "some" { o.value } else { fallback }
-    }
-
-    fn map(o, f) {
-        if o.tag == "some" {
-            #{ tag = "some", value = f:(o.value) }
-        } else {
-            #{ tag = "none" }
-        }
-    }
-
-    fn and_then(o, f) {
-        if o.tag == "some" {
-            f:(o.value)
-        } else {
-            #{ tag = "none" }
-        }
-    }
+    def is_some(o) { is(o, some): }
+    def is_none(o) { is(o, none): }
+    def unwrap_or(o, fallback) { is(o, some): ? o.value : fallback }
+    def map(o, f) { is(o, some): ? some(f(o.value):) : none }
+    def and_then(o, f) { is(o, some): ? f(o.value): : none }
 }

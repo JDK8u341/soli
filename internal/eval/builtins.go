@@ -7,20 +7,33 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/JDK8u341/soli/internal/token"
 )
 
-// BuiltinDef defines a host-provided pure or effect def.
+// BuiltinDef defines a host-provided pure def with 0-arg `__getvalue__` (`:`).
 type BuiltinDef struct {
-	Name       string
-	IsEffect   bool
-	ParamCount int // -1 means variadic / flexible
-	OnTrigger  func(rt *Runtime, self *NodeInstance, args []Value) (Value, error)
-	Nested     map[string]*BuiltinDef
-	Methods    map[string]func(rt *Runtime, self *NodeInstance, args []Value) (Value, error)
+	Name          string
+	ParamCount    int // -1 means variadic / flexible
+	OnTrigger     func(rt *Runtime, self *NodeInstance) (Value, error)
+	FastCall      func(rt *Runtime, args []Value) (Value, error) // optional zero-NodeInstance fast path
+	Nested        map[string]*BuiltinDef
+	SingletonNode *NodeInstance // cached 0-arg global instance for fast `name:` / module triggers
+}
+
+func fastBuiltin(name string, paramCount int, fn func(rt *Runtime, args []Value) (Value, error)) *BuiltinDef {
+	return &BuiltinDef{
+		Name:       name,
+		ParamCount: paramCount,
+		FastCall:   fn,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			return fn(rt, self.ArgList)
+		},
+	}
 }
 
 func newBuiltins() map[string]*BuiltinDef {
-	m := map[string]*BuiltinDef{
+	return map[string]*BuiltinDef{
 		// Conversions & introspection
 		"to_str":   builtinToStr(),
 		"to_int":   builtinToInt(),
@@ -28,6 +41,13 @@ func newBuiltins() map[string]*BuiltinDef {
 		"to_bool":  builtinToBool(),
 		"type_of":  builtinTypeOf(),
 		"is_nil":   builtinIsNil(),
+		"is":       builtinIs(),
+
+		// Built-in primitive modules (`list` and `str` primitives merge onto stdlib defs)
+		"bytes": builtinBytesModule(),
+		"tuple": builtinTupleModule(),
+		"float": builtinFloatModule(),
+		"int":   builtinIntModule(),
 
 		// Collections & HOFs
 		"concat":     builtinConcat(),
@@ -75,80 +95,34 @@ func newBuiltins() map[string]*BuiltinDef {
 		"assert":  builtinAssert(),
 		"panic":   builtinPanic(),
 
-		// Bytes constructors & safe numeric parsers
-		"bytes_empty":     builtinBytesEmpty(),
-		"bytes_from_str":  builtinBytesFromStr(),
-		"bytes_from_list": builtinBytesFromList(),
-		"bytes_repeat":    builtinBytesRepeat(),
-		"bytes_concat":    builtinBytesConcat(),
-		"parse_int":       builtinParseInt(),
-		"parse_float":     builtinParseFloat(),
+		// Safe numeric parsers
+		"parse_int":   builtinParseInt(),
+		"parse_float": builtinParseFloat(),
 	}
-
-	registerEffectBuiltins(m)
-	return m
 }
 
-// --- Argument extraction helpers ---
+// --- Argument extraction helpers (all parameters live on def `self.ArgList`) ---
 
-func unaryArg(name string, self *NodeInstance, args []Value) (Value, error) {
-	if len(self.ArgList) == 0 && len(args) == 1 {
-		return args[0], nil
+func listAndArg(name string, self *NodeInstance) (*ListVal, Value, error) {
+	if len(self.ArgList) != 2 {
+		return nil, nil, fmt.Errorf("%s: expects 2 arguments (list, arg), got %d", name, len(self.ArgList))
 	}
-	if len(self.ArgList) == 1 && len(args) == 0 {
-		return self.ArgList[0], nil
+	lv, ok := self.ArgList[0].(*ListVal)
+	if !ok {
+		return nil, nil, fmt.Errorf("%s: expected List as first argument, got %s", name, self.ArgList[0].TypeName())
 	}
-	return nil, fmt.Errorf("%s: expects 1 argument, got %d", name, len(self.ArgList)+len(args))
+	return lv, self.ArgList[1], nil
 }
 
-func binaryArgs(name string, self *NodeInstance, args []Value) (Value, Value, error) {
-	if len(self.ArgList) == 0 && len(args) == 2 {
-		return args[0], args[1], nil
+func listAndTwoArgs(name string, self *NodeInstance) (*ListVal, Value, Value, error) {
+	if len(self.ArgList) != 3 {
+		return nil, nil, nil, fmt.Errorf("%s: expects 3 arguments (list, init, f), got %d", name, len(self.ArgList))
 	}
-	if len(self.ArgList) == 2 && len(args) == 0 {
-		return self.ArgList[0], self.ArgList[1], nil
+	lv, ok := self.ArgList[0].(*ListVal)
+	if !ok {
+		return nil, nil, nil, fmt.Errorf("%s: expected List as first argument, got %s", name, self.ArgList[0].TypeName())
 	}
-	if len(self.ArgList) == 1 && len(args) == 1 {
-		// Piped / curried form: `a |> op(b)` === `op(b):(a)`
-		return args[0], self.ArgList[0], nil
-	}
-	return nil, nil, fmt.Errorf("%s: expects 2 arguments (use `%s:(a, b)` or `a |> %s(b)`)", name, name, name)
-}
-
-func listAndArg(name, argName string, self *NodeInstance, args []Value) (*ListVal, Value, error) {
-	if len(self.ArgList) == 1 && len(args) == 1 {
-		lv, ok := args[0].(*ListVal)
-		if !ok {
-			return nil, nil, fmt.Errorf("%s: expected List, got %s", name, args[0].TypeName())
-		}
-		return lv, self.ArgList[0], nil
-	}
-	if len(self.ArgList) == 0 && len(args) == 2 {
-		lv, ok := args[0].(*ListVal)
-		if !ok {
-			return nil, nil, fmt.Errorf("%s: expected List as first argument, got %s", name, args[0].TypeName())
-		}
-		return lv, args[1], nil
-	}
-	return nil, nil, fmt.Errorf("%s: use `%s(%s):(list)` or `%s:(list, %s)`", name, name, argName, name, argName)
-}
-
-func listAndTwoArgs(name, a1Name, a2Name string, self *NodeInstance, args []Value) (*ListVal, Value, Value, error) {
-	if len(self.ArgList) == 2 && len(args) == 1 {
-		lv, ok := args[0].(*ListVal)
-		if !ok {
-			return nil, nil, nil, fmt.Errorf("%s: expected List, got %s", name, args[0].TypeName())
-		}
-		return lv, self.ArgList[0], self.ArgList[1], nil
-	}
-	if len(self.ArgList) == 0 && len(args) == 3 {
-		lv, ok := args[0].(*ListVal)
-		if !ok {
-			return nil, nil, nil, fmt.Errorf("%s: expected List as first argument, got %s", name, args[0].TypeName())
-		}
-		return lv, args[1], args[2], nil
-	}
-	return nil, nil, nil, fmt.Errorf("%s: use `%s(%s, %s):(list)` or `%s:(list, %s, %s)`", name, name, a1Name, a2Name, name, a1Name, a2Name)
+	return lv, self.ArgList[1], self.ArgList[2], nil
 }
 
 func floatToInt64(name string, f float64) (int64, error) {
@@ -178,107 +152,63 @@ func builtinParseIntString(s string) (int64, error) {
 // --- Conversions & introspection ---
 
 func builtinParseInt() *BuiltinDef {
-	return &BuiltinDef{
-		Name:       "parse_int",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			v, err := unaryArg("parse_int", self, args)
-			if err != nil {
-				return nil, err
-			}
-			var raw string
-			switch x := v.(type) {
-			case StrVal:
-				raw = x.V
-			case *BytesVal:
-				raw = string(x.Data)
-			default:
-				return &RecordVal{Fields: map[string]Value{
-					"tag":   StrVal{V: "err"},
-					"error": StrVal{V: fmt.Sprintf("parse_int: expected Str or Bytes, got %s", v.TypeName())},
-				}}, nil
-			}
-			s := strings.Trim(raw, " \t\r\n")
-			if s == "" || strings.ContainsRune(s, '_') {
-				return &RecordVal{Fields: map[string]Value{
-					"tag":   StrVal{V: "err"},
-					"error": StrVal{V: fmt.Sprintf("invalid integer: %q", raw)},
-				}}, nil
-			}
-			n, err := strconv.ParseInt(s, 10, 64)
-			if err != nil {
-				return &RecordVal{Fields: map[string]Value{
-					"tag":   StrVal{V: "err"},
-					"error": StrVal{V: err.Error()},
-				}}, nil
-			}
-			return &RecordVal{Fields: map[string]Value{
-				"tag":   StrVal{V: "ok"},
-				"value": IntVal{V: n},
-			}}, nil
-		},
-	}
+	return fastBuiltin("parse_int", 1, func(rt *Runtime, args []Value) (Value, error) {
+		v := args[0]
+		var raw string
+		switch x := v.(type) {
+		case StrVal:
+			raw = x.V
+		case *BytesVal:
+			raw = string(x.Bytes())
+		default:
+			return rt.makeResultNode("err", StrVal{V: fmt.Sprintf("parse_int: expected Str or Bytes, got %s", v.TypeName())})
+		}
+		s := strings.Trim(raw, " \t\r\n")
+		if s == "" || strings.ContainsRune(s, '_') {
+			return rt.makeResultNode("err", StrVal{V: fmt.Sprintf("invalid integer: %q", raw)})
+		}
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return rt.makeResultNode("err", StrVal{V: err.Error()})
+		}
+		return rt.makeResultNode("ok", boxInt(n))
+	})
 }
 
 func builtinParseFloat() *BuiltinDef {
-	return &BuiltinDef{
-		Name:       "parse_float",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			v, err := unaryArg("parse_float", self, args)
-			if err != nil {
-				return nil, err
-			}
-			var raw string
-			switch x := v.(type) {
-			case StrVal:
-				raw = x.V
-			case *BytesVal:
-				raw = string(x.Data)
-			default:
-				return &RecordVal{Fields: map[string]Value{
-					"tag":   StrVal{V: "err"},
-					"error": StrVal{V: fmt.Sprintf("parse_float: expected Str or Bytes, got %s", v.TypeName())},
-				}}, nil
-			}
-			s := strings.Trim(raw, " \t\r\n")
-			if s == "" || strings.ContainsRune(s, '_') {
-				return &RecordVal{Fields: map[string]Value{
-					"tag":   StrVal{V: "err"},
-					"error": StrVal{V: fmt.Sprintf("invalid float: %q", raw)},
-				}}, nil
-			}
-			lower := strings.ToLower(s)
-			if strings.HasPrefix(lower, "0x") || strings.HasPrefix(lower, "+0x") || strings.HasPrefix(lower, "-0x") {
-				return &RecordVal{Fields: map[string]Value{
-					"tag":   StrVal{V: "err"},
-					"error": StrVal{V: fmt.Sprintf("invalid decimal float: %q", raw)},
-				}}, nil
-			}
-			f, err := strconv.ParseFloat(s, 64)
-			if err != nil {
-				return &RecordVal{Fields: map[string]Value{
-					"tag":   StrVal{V: "err"},
-					"error": StrVal{V: err.Error()},
-				}}, nil
-			}
-			return &RecordVal{Fields: map[string]Value{
-				"tag":   StrVal{V: "ok"},
-				"value": FloatVal{V: f},
-			}}, nil
-		},
-	}
+	return fastBuiltin("parse_float", 1, func(rt *Runtime, args []Value) (Value, error) {
+		v := args[0]
+		var raw string
+		switch x := v.(type) {
+		case StrVal:
+			raw = x.V
+		case *BytesVal:
+			raw = string(x.Bytes())
+		default:
+			return rt.makeResultNode("err", StrVal{V: fmt.Sprintf("parse_float: expected Str or Bytes, got %s", v.TypeName())})
+		}
+		s := strings.Trim(raw, " \t\r\n")
+		if s == "" || strings.ContainsRune(s, '_') {
+			return rt.makeResultNode("err", StrVal{V: fmt.Sprintf("invalid float: %q", raw)})
+		}
+		lower := strings.ToLower(s)
+		if strings.HasPrefix(lower, "0x") || strings.HasPrefix(lower, "+0x") || strings.HasPrefix(lower, "-0x") {
+			return rt.makeResultNode("err", StrVal{V: fmt.Sprintf("invalid decimal float: %q", raw)})
+		}
+		f, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return rt.makeResultNode("err", StrVal{V: err.Error()})
+		}
+		return rt.makeResultNode("ok", FloatVal{V: f})
+	})
 }
 
 func builtinToStr() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "to_str",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			v, err := unaryArg("to_str", self, args)
+		ParamCount: 1,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			v, err := rt.deepResolveValue(self.ArgList[0])
 			if err != nil {
 				return nil, err
 			}
@@ -290,13 +220,9 @@ func builtinToStr() *BuiltinDef {
 func builtinToInt() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "to_int",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			v, err := unaryArg("to_int", self, args)
-			if err != nil {
-				return nil, err
-			}
+		ParamCount: 1,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			v := self.ArgList[0]
 			switch x := v.(type) {
 			case IntVal:
 				return x, nil
@@ -327,13 +253,9 @@ func builtinToInt() *BuiltinDef {
 func builtinToFloat() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "to_float",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			v, err := unaryArg("to_float", self, args)
-			if err != nil {
-				return nil, err
-			}
+		ParamCount: 1,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			v := self.ArgList[0]
 			switch x := v.(type) {
 			case FloatVal:
 				return x, nil
@@ -360,47 +282,53 @@ func builtinToFloat() *BuiltinDef {
 func builtinToBool() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "to_bool",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			v, err := unaryArg("to_bool", self, args)
-			if err != nil {
-				return nil, err
-			}
-			return BoolVal{V: IsTruthy(v)}, nil
+		ParamCount: 1,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			return BoolVal{V: IsTruthy(self.ArgList[0])}, nil
 		},
 	}
 }
 
 func builtinTypeOf() *BuiltinDef {
-	return &BuiltinDef{
-		Name:       "type_of",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			v, err := unaryArg("type_of", self, args)
-			if err != nil {
-				return nil, err
-			}
-			return StrVal{V: v.TypeName()}, nil
-		},
-	}
+	return fastBuiltin("type_of", 1, func(rt *Runtime, args []Value) (Value, error) {
+		return StrVal{V: args[0].TypeName()}, nil
+	})
 }
 
 func builtinIsNil() *BuiltinDef {
-	return &BuiltinDef{
-		Name:       "is_nil",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			v, err := unaryArg("is_nil", self, args)
-			if err != nil {
-				return nil, err
-			}
-			_, ok := v.(NilVal)
-			return BoolVal{V: ok}, nil
-		},
-	}
+	return fastBuiltin("is_nil", 1, func(rt *Runtime, args []Value) (Value, error) {
+		_, ok := args[0].(NilVal)
+		return boxBool(ok), nil
+	})
+}
+
+func builtinIs() *BuiltinDef {
+	return fastBuiltin("is", 2, func(rt *Runtime, args []Value) (Value, error) {
+		target := args[0]
+		if target == nil {
+			target = NilVal{}
+		}
+		var wantCD *compiledDef
+		var wantB *BuiltinDef
+		switch w := args[1].(type) {
+		case *DefRefVal:
+			wantCD = w.Compiled
+			wantB = w.Builtin
+		case *NodeInstance:
+			wantCD = w.Compiled
+			wantB = w.Builtin
+		default:
+			return nil, fmt.Errorf("is(val, Def): second argument must be a Def or Node blueprint, got %s", args[1].TypeName())
+		}
+		switch t := target.(type) {
+		case *NodeInstance:
+			return boxBool(t.Compiled == wantCD && t.Builtin == wantB), nil
+		case *DefRefVal:
+			return boxBool(t.Compiled == wantCD && t.Builtin == wantB), nil
+		default:
+			return falseVal, nil
+		}
+	})
 }
 
 // --- Collections & HOFs ---
@@ -408,11 +336,11 @@ func builtinIsNil() *BuiltinDef {
 func builtinConcat() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "concat",
-		IsEffect:   false,
-		ParamCount: 0,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
+		ParamCount: -1,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			args := self.ArgList
 			if len(args) == 0 {
-				return &ListVal{}, nil
+				return emptyListVal, nil
 			}
 			if _, isStr := args[0].(StrVal); isStr {
 				var sb strings.Builder
@@ -426,19 +354,15 @@ func builtinConcat() *BuiltinDef {
 				return StrVal{V: sb.String()}, nil
 			}
 			if _, isBytes := args[0].(*BytesVal); isBytes {
-				total := 0
+				res := emptyBytesVal
 				for _, a := range args {
 					b, ok := a.(*BytesVal)
 					if !ok {
 						return nil, fmt.Errorf("concat: cannot mix Bytes with %s", a.TypeName())
 					}
-					total += len(b.Data)
+					res = ConcatBytes(res, b)
 				}
-				out := make([]byte, 0, total)
-				for _, a := range args {
-					out = append(out, a.(*BytesVal).Data...)
-				}
-				return &BytesVal{Data: out}, nil
+				return res, nil
 			}
 			total := 0
 			for _, a := range args {
@@ -446,62 +370,44 @@ func builtinConcat() *BuiltinDef {
 				if !ok {
 					return nil, fmt.Errorf("concat: expected List, got %s", a.TypeName())
 				}
-				total += len(l.Elems)
+				total += l.Len()
 			}
 			out := make([]Value, 0, total)
 			for _, a := range args {
-				out = append(out, a.(*ListVal).Elems...)
+				a.(*ListVal).ForEach(func(_ int, el Value) bool {
+					out = append(out, el)
+					return true
+				})
 			}
-			return &ListVal{Elems: out}, nil
+			return NewListVal(out), nil
 		},
 	}
 }
 
 func builtinLen() *BuiltinDef {
-	return &BuiltinDef{
-		Name:       "len",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			v, err := unaryArg("len", self, args)
-			if err != nil {
-				return nil, err
-			}
-			switch x := v.(type) {
-			case *ListVal:
-				return IntVal{V: int64(len(x.Elems))}, nil
-			case *TupleVal:
-				return IntVal{V: int64(len(x.Elems))}, nil
-			case *RecordVal:
-				return IntVal{V: int64(len(x.Fields))}, nil
-			case StrVal:
-				return IntVal{V: int64(utf8.RuneCountInString(x.V))}, nil
-			case *BytesVal:
-				return IntVal{V: int64(len(x.Data))}, nil
-			case *ByteBufVal:
-				return IntVal{V: int64(len(x.Data))}, nil
-			case *MutListVal:
-				return IntVal{V: int64(len(x.Elems))}, nil
-			default:
-				return nil, fmt.Errorf("len: unsupported type %s", v.TypeName())
-			}
-		},
-	}
+	return fastBuiltin("len", 1, func(rt *Runtime, args []Value) (Value, error) {
+		v := args[0]
+		switch x := v.(type) {
+		case *ListVal:
+			return boxInt(int64(x.Len())), nil
+		case *TupleVal:
+			return boxInt(int64(len(x.Elems))), nil
+		case StrVal:
+			return boxInt(int64(utf8.RuneCountInString(x.V))), nil
+		case *BytesVal:
+			return boxInt(int64(x.Len())), nil
+		default:
+			return nil, fmt.Errorf("len: unsupported type %s", v.TypeName())
+		}
+	})
 }
 
 func builtinRange() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "range",
-		IsEffect:   false,
 		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
 			params := self.ArgList
-			if len(params) == 0 {
-				params = args
-			} else if len(args) > 0 {
-				return nil, fmt.Errorf("range: unexpected extra trigger arguments")
-			}
-
 			var start, end, step int64
 			switch len(params) {
 			case 1:
@@ -535,7 +441,7 @@ func builtinRange() *BuiltinDef {
 			var out []Value
 			if step > 0 {
 				if end <= start {
-					return &ListVal{}, nil
+					return emptyListVal, nil
 				}
 				out = make([]Value, 0, (end-start+step-1)/step)
 				for i := start; i < end; i += step {
@@ -543,7 +449,7 @@ func builtinRange() *BuiltinDef {
 				}
 			} else {
 				if end >= start {
-					return &ListVal{}, nil
+					return emptyListVal, nil
 				}
 				negStep := -step
 				out = make([]Value, 0, (start-end+negStep-1)/negStep)
@@ -551,7 +457,7 @@ func builtinRange() *BuiltinDef {
 					out = append(out, IntVal{V: i})
 				}
 			}
-			return &ListVal{Elems: out}, nil
+			return NewListVal(out), nil
 		},
 	}
 }
@@ -559,25 +465,17 @@ func builtinRange() *BuiltinDef {
 func builtinRepeat() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "repeat",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			val, countVal, err := binaryArgs("repeat", self, args)
-			if err != nil {
-				return nil, err
-			}
+		ParamCount: 2,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			val, countVal := self.ArgList[0], self.ArgList[1]
 			n, ok := countVal.(IntVal)
 			if !ok {
 				return nil, fmt.Errorf("repeat: count must be Int, got %s", countVal.TypeName())
 			}
 			if n.V <= 0 {
-				return &ListVal{}, nil
+				return emptyListVal, nil
 			}
-			out := make([]Value, n.V)
-			for i := int64(0); i < n.V; i++ {
-				out[i] = val
-			}
-			return &ListVal{Elems: out}, nil
+			return NewFilledListVal(int(n.V), val), nil
 		},
 	}
 }
@@ -585,23 +483,27 @@ func builtinRepeat() *BuiltinDef {
 func builtinMap() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "map",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			listVal, fn, err := listAndArg("map", "f", self, args)
+		ParamCount: 2,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			listVal, fn, err := listAndArg("map", self)
 			if err != nil {
 				return nil, err
 			}
-			out := make([]Value, len(listVal.Elems))
-			w := rt.effectiveWiring(self.Wiring)
-			for i, el := range listVal.Elems {
-				res, err := rt.triggerValueWithWiring(fn, []Value{el}, w)
+			out := make([]Value, listVal.Len())
+			var callErr error
+			listVal.ForEach(func(i int, el Value) bool {
+				res, err := rt.callCallback(fn, []Value{el}, token.Pos{})
 				if err != nil {
-					return nil, err
+					callErr = err
+					return false
 				}
 				out[i] = res
+				return true
+			})
+			if callErr != nil {
+				return nil, callErr
 			}
-			return &ListVal{Elems: out}, nil
+			return NewListVal(out), nil
 		},
 	}
 }
@@ -609,25 +511,29 @@ func builtinMap() *BuiltinDef {
 func builtinFilter() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "filter",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			listVal, pred, err := listAndArg("filter", "pred", self, args)
+		ParamCount: 2,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			listVal, pred, err := listAndArg("filter", self)
 			if err != nil {
 				return nil, err
 			}
 			var out []Value
-			w := rt.effectiveWiring(self.Wiring)
-			for _, el := range listVal.Elems {
-				res, err := rt.triggerValueWithWiring(pred, []Value{el}, w)
+			var callErr error
+			listVal.ForEach(func(_ int, el Value) bool {
+				res, err := rt.callCallback(pred, []Value{el}, token.Pos{})
 				if err != nil {
-					return nil, err
+					callErr = err
+					return false
 				}
 				if IsTruthy(res) {
 					out = append(out, el)
 				}
+				return true
+			})
+			if callErr != nil {
+				return nil, callErr
 			}
-			return &ListVal{Elems: out}, nil
+			return NewListVal(out), nil
 		},
 	}
 }
@@ -635,27 +541,35 @@ func builtinFilter() *BuiltinDef {
 func builtinFlatMap() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "flat_map",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			listVal, fn, err := listAndArg("flat_map", "f", self, args)
+		ParamCount: 2,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			listVal, fn, err := listAndArg("flat_map", self)
 			if err != nil {
 				return nil, err
 			}
 			var out []Value
-			w := rt.effectiveWiring(self.Wiring)
-			for _, el := range listVal.Elems {
-				res, err := rt.triggerValueWithWiring(fn, []Value{el}, w)
+			var callErr error
+			listVal.ForEach(func(_ int, el Value) bool {
+				res, err := rt.callCallback(fn, []Value{el}, token.Pos{})
 				if err != nil {
-					return nil, err
+					callErr = err
+					return false
 				}
 				sub, ok := res.(*ListVal)
 				if !ok {
-					return nil, fmt.Errorf("flat_map: callback must return List, got %s", res.TypeName())
+					callErr = fmt.Errorf("flat_map: callback must return List, got %s", res.TypeName())
+					return false
 				}
-				out = append(out, sub.Elems...)
+				sub.ForEach(func(_ int, sel Value) bool {
+					out = append(out, sel)
+					return true
+				})
+				return true
+			})
+			if callErr != nil {
+				return nil, callErr
 			}
-			return &ListVal{Elems: out}, nil
+			return NewListVal(out), nil
 		},
 	}
 }
@@ -663,39 +577,36 @@ func builtinFlatMap() *BuiltinDef {
 func builtinFold() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "fold",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			listVal, acc, fn, err := listAndTwoArgs("fold", "init", "f", self, args)
+		ParamCount: 3,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			listVal, acc, fn, err := listAndTwoArgs("fold", self)
 			if err != nil {
 				return nil, err
 			}
-			w := rt.effectiveWiring(self.Wiring)
-			for _, el := range listVal.Elems {
-				acc, err = rt.triggerValueWithWiring(fn, []Value{acc, el}, w)
-				if err != nil {
-					return nil, err
-				}
+			var callErr error
+			listVal.ForEach(func(_ int, el Value) bool {
+				acc, callErr = rt.callCallback(fn, []Value{acc, el}, token.Pos{})
+				return callErr == nil
+			})
+			if callErr != nil {
+				return nil, callErr
 			}
 			return acc, nil
 		},
 	}
 }
 
-// builtinFoldRight evaluates a right fold: f:(x_0, f:(x_1, ... f:(x_{n-1}, init))).
 func builtinFoldRight() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "fold_right",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			listVal, acc, fn, err := listAndTwoArgs("fold_right", "init", "f", self, args)
+		ParamCount: 3,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			listVal, acc, fn, err := listAndTwoArgs("fold_right", self)
 			if err != nil {
 				return nil, err
 			}
-			w := rt.effectiveWiring(self.Wiring)
-			for i := len(listVal.Elems) - 1; i >= 0; i-- {
-				acc, err = rt.triggerValueWithWiring(fn, []Value{listVal.Elems[i], acc}, w)
+			for i := listVal.Len() - 1; i >= 0; i-- {
+				acc, err = rt.callCallback(fn, []Value{listVal.Get(i), acc}, token.Pos{})
 				if err != nil {
 					return nil, err
 				}
@@ -708,27 +619,31 @@ func builtinFoldRight() *BuiltinDef {
 func builtinPartition() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "partition",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			listVal, pred, err := listAndArg("partition", "pred", self, args)
+		ParamCount: 2,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			listVal, pred, err := listAndArg("partition", self)
 			if err != nil {
 				return nil, err
 			}
 			var yes, no []Value
-			w := rt.effectiveWiring(self.Wiring)
-			for _, el := range listVal.Elems {
-				res, err := rt.triggerValueWithWiring(pred, []Value{el}, w)
+			var callErr error
+			listVal.ForEach(func(_ int, el Value) bool {
+				res, err := rt.callCallback(pred, []Value{el}, token.Pos{})
 				if err != nil {
-					return nil, err
+					callErr = err
+					return false
 				}
 				if IsTruthy(res) {
 					yes = append(yes, el)
 				} else {
 					no = append(no, el)
 				}
+				return true
+			})
+			if callErr != nil {
+				return nil, callErr
 			}
-			return &TupleVal{Elems: []Value{&ListVal{Elems: yes}, &ListVal{Elems: no}}}, nil
+			return &TupleVal{Elems: []Value{NewListVal(yes), NewListVal(no)}}, nil
 		},
 	}
 }
@@ -736,27 +651,23 @@ func builtinPartition() *BuiltinDef {
 func builtinZip() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "zip",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			aVal, bVal, err := binaryArgs("zip", self, args)
-			if err != nil {
-				return nil, err
-			}
+		ParamCount: 2,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			aVal, bVal := self.ArgList[0], self.ArgList[1]
 			xs, ok1 := aVal.(*ListVal)
 			ys, ok2 := bVal.(*ListVal)
 			if !ok1 || !ok2 {
 				return nil, fmt.Errorf("zip: expected two Lists, got %s and %s", aVal.TypeName(), bVal.TypeName())
 			}
-			n := len(xs.Elems)
-			if len(ys.Elems) < n {
-				n = len(ys.Elems)
+			n := xs.Len()
+			if ys.Len() < n {
+				n = ys.Len()
 			}
 			out := make([]Value, n)
 			for i := 0; i < n; i++ {
-				out[i] = &TupleVal{Elems: []Value{xs.Elems[i], ys.Elems[i]}}
+				out[i] = &TupleVal{Elems: []Value{xs.Get(i), ys.Get(i)}}
 			}
-			return &ListVal{Elems: out}, nil
+			return NewListVal(out), nil
 		},
 	}
 }
@@ -764,49 +675,27 @@ func builtinZip() *BuiltinDef {
 func builtinZipWith() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "zip_with",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			var xsVal, ysVal, fn Value
-			switch {
-			case len(self.ArgList) == 2 && len(args) == 1:
-				// xs |> zip_with(ys, f)
-				xsVal = args[0]
-				ysVal = self.ArgList[0]
-				fn = self.ArgList[1]
-			case len(self.ArgList) == 1 && len(args) == 2:
-				// zip_with(f):(xs, ys)
-				xsVal = args[0]
-				ysVal = args[1]
-				fn = self.ArgList[0]
-			case len(self.ArgList) == 0 && len(args) == 3:
-				// zip_with:(xs, ys, f)
-				xsVal = args[0]
-				ysVal = args[1]
-				fn = args[2]
-			default:
-				return nil, fmt.Errorf("zip_with: use `xs |> zip_with(ys, f)`, `zip_with(f):(xs, ys)`, or `zip_with:(xs, ys, f)`")
-			}
-
+		ParamCount: 3,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			xsVal, ysVal, fn := self.ArgList[0], self.ArgList[1], self.ArgList[2]
 			xs, ok1 := xsVal.(*ListVal)
 			ys, ok2 := ysVal.(*ListVal)
 			if !ok1 || !ok2 {
 				return nil, fmt.Errorf("zip_with: expected two Lists, got %s and %s", xsVal.TypeName(), ysVal.TypeName())
 			}
-			n := len(xs.Elems)
-			if len(ys.Elems) < n {
-				n = len(ys.Elems)
+			n := xs.Len()
+			if ys.Len() < n {
+				n = ys.Len()
 			}
 			out := make([]Value, n)
-			w := rt.effectiveWiring(self.Wiring)
 			for i := 0; i < n; i++ {
-				res, err := rt.triggerValueWithWiring(fn, []Value{xs.Elems[i], ys.Elems[i]}, w)
+				res, err := rt.callCallback(fn, []Value{xs.Get(i), ys.Get(i)}, token.Pos{})
 				if err != nil {
 					return nil, err
 				}
 				out[i] = res
 			}
-			return &ListVal{Elems: out}, nil
+			return NewListVal(out), nil
 		},
 	}
 }
@@ -814,24 +703,30 @@ func builtinZipWith() *BuiltinDef {
 func builtinAny() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "any",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			listVal, pred, err := listAndArg("any", "pred", self, args)
+		ParamCount: 2,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			listVal, pred, err := listAndArg("any", self)
 			if err != nil {
 				return nil, err
 			}
-			w := rt.effectiveWiring(self.Wiring)
-			for _, el := range listVal.Elems {
-				res, err := rt.triggerValueWithWiring(pred, []Value{el}, w)
+			found := false
+			var callErr error
+			listVal.ForEach(func(_ int, el Value) bool {
+				res, err := rt.callCallback(pred, []Value{el}, token.Pos{})
 				if err != nil {
-					return nil, err
+					callErr = err
+					return false
 				}
 				if IsTruthy(res) {
-					return BoolVal{V: true}, nil
+					found = true
+					return false
 				}
+				return true
+			})
+			if callErr != nil {
+				return nil, callErr
 			}
-			return BoolVal{V: false}, nil
+			return BoolVal{V: found}, nil
 		},
 	}
 }
@@ -839,24 +734,30 @@ func builtinAny() *BuiltinDef {
 func builtinAll() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "all",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			listVal, pred, err := listAndArg("all", "pred", self, args)
+		ParamCount: 2,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			listVal, pred, err := listAndArg("all", self)
 			if err != nil {
 				return nil, err
 			}
-			w := rt.effectiveWiring(self.Wiring)
-			for _, el := range listVal.Elems {
-				res, err := rt.triggerValueWithWiring(pred, []Value{el}, w)
+			okAll := true
+			var callErr error
+			listVal.ForEach(func(_ int, el Value) bool {
+				res, err := rt.callCallback(pred, []Value{el}, token.Pos{})
 				if err != nil {
-					return nil, err
+					callErr = err
+					return false
 				}
 				if !IsTruthy(res) {
-					return BoolVal{V: false}, nil
+					okAll = false
+					return false
 				}
+				return true
+			})
+			if callErr != nil {
+				return nil, callErr
 			}
-			return BoolVal{V: true}, nil
+			return BoolVal{V: okAll}, nil
 		},
 	}
 }
@@ -864,24 +765,30 @@ func builtinAll() *BuiltinDef {
 func builtinFind() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "find",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			listVal, pred, err := listAndArg("find", "pred", self, args)
+		ParamCount: 2,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			listVal, pred, err := listAndArg("find", self)
 			if err != nil {
 				return nil, err
 			}
-			w := rt.effectiveWiring(self.Wiring)
-			for _, el := range listVal.Elems {
-				res, err := rt.triggerValueWithWiring(pred, []Value{el}, w)
+			var found Value = NilVal{}
+			var callErr error
+			listVal.ForEach(func(_ int, el Value) bool {
+				res, err := rt.callCallback(pred, []Value{el}, token.Pos{})
 				if err != nil {
-					return nil, err
+					callErr = err
+					return false
 				}
 				if IsTruthy(res) {
-					return el, nil
+					found = el
+					return false
 				}
+				return true
+			})
+			if callErr != nil {
+				return nil, callErr
 			}
-			return NilVal{}, nil
+			return found, nil
 		},
 	}
 }
@@ -889,23 +796,27 @@ func builtinFind() *BuiltinDef {
 func builtinCount() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "count",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			listVal, pred, err := listAndArg("count", "pred", self, args)
+		ParamCount: 2,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			listVal, pred, err := listAndArg("count", self)
 			if err != nil {
 				return nil, err
 			}
 			var n int64
-			w := rt.effectiveWiring(self.Wiring)
-			for _, el := range listVal.Elems {
-				res, err := rt.triggerValueWithWiring(pred, []Value{el}, w)
+			var callErr error
+			listVal.ForEach(func(_ int, el Value) bool {
+				res, err := rt.callCallback(pred, []Value{el}, token.Pos{})
 				if err != nil {
-					return nil, err
+					callErr = err
+					return false
 				}
 				if IsTruthy(res) {
 					n++
 				}
+				return true
+			})
+			if callErr != nil {
+				return nil, callErr
 			}
 			return IntVal{V: n}, nil
 		},
@@ -915,10 +826,9 @@ func builtinCount() *BuiltinDef {
 func builtinTake() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "take",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			listVal, nVal, err := listAndArg("take", "n", self, args)
+		ParamCount: 2,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			listVal, nVal, err := listAndArg("take", self)
 			if err != nil {
 				return nil, err
 			}
@@ -926,16 +836,15 @@ func builtinTake() *BuiltinDef {
 			if !ok {
 				return nil, fmt.Errorf("take: count must be Int, got %s", nVal.TypeName())
 			}
-			if n.V <= 0 || len(listVal.Elems) == 0 {
-				return &ListVal{}, nil
+			ln := listVal.Len()
+			if n.V <= 0 || ln == 0 {
+				return emptyListVal, nil
 			}
 			k := int(n.V)
-			if int64(k) != n.V || k > len(listVal.Elems) {
-				k = len(listVal.Elems)
+			if int64(k) != n.V || k > ln {
+				k = ln
 			}
-			out := make([]Value, k)
-			copy(out, listVal.Elems[:k])
-			return &ListVal{Elems: out}, nil
+			return listVal.Slice(0, k), nil
 		},
 	}
 }
@@ -943,10 +852,9 @@ func builtinTake() *BuiltinDef {
 func builtinDrop() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "drop",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			listVal, nVal, err := listAndArg("drop", "n", self, args)
+		ParamCount: 2,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			listVal, nVal, err := listAndArg("drop", self)
 			if err != nil {
 				return nil, err
 			}
@@ -954,18 +862,14 @@ func builtinDrop() *BuiltinDef {
 			if !ok {
 				return nil, fmt.Errorf("drop: count must be Int, got %s", nVal.TypeName())
 			}
+			ln := listVal.Len()
 			if n.V <= 0 {
-				out := make([]Value, len(listVal.Elems))
-				copy(out, listVal.Elems)
-				return &ListVal{Elems: out}, nil
+				return listVal, nil
 			}
-			if n.V >= int64(len(listVal.Elems)) {
-				return &ListVal{}, nil
+			if n.V >= int64(ln) {
+				return emptyListVal, nil
 			}
-			k := int(n.V)
-			out := make([]Value, len(listVal.Elems)-k)
-			copy(out, listVal.Elems[k:])
-			return &ListVal{Elems: out}, nil
+			return listVal.Slice(int(n.V), ln), nil
 		},
 	}
 }
@@ -973,26 +877,30 @@ func builtinDrop() *BuiltinDef {
 func builtinTakeWhile() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "take_while",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			listVal, pred, err := listAndArg("take_while", "pred", self, args)
+		ParamCount: 2,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			listVal, pred, err := listAndArg("take_while", self)
 			if err != nil {
 				return nil, err
 			}
 			var out []Value
-			w := rt.effectiveWiring(self.Wiring)
-			for _, el := range listVal.Elems {
-				res, err := rt.triggerValueWithWiring(pred, []Value{el}, w)
+			var callErr error
+			listVal.ForEach(func(_ int, el Value) bool {
+				res, err := rt.callCallback(pred, []Value{el}, token.Pos{})
 				if err != nil {
-					return nil, err
+					callErr = err
+					return false
 				}
 				if !IsTruthy(res) {
-					break
+					return false
 				}
 				out = append(out, el)
+				return true
+			})
+			if callErr != nil {
+				return nil, callErr
 			}
-			return &ListVal{Elems: out}, nil
+			return NewListVal(out), nil
 		},
 	}
 }
@@ -1000,17 +908,16 @@ func builtinTakeWhile() *BuiltinDef {
 func builtinDropWhile() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "drop_while",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			listVal, pred, err := listAndArg("drop_while", "pred", self, args)
+		ParamCount: 2,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			listVal, pred, err := listAndArg("drop_while", self)
 			if err != nil {
 				return nil, err
 			}
 			idx := 0
-			w := rt.effectiveWiring(self.Wiring)
-			for idx < len(listVal.Elems) {
-				res, err := rt.triggerValueWithWiring(pred, []Value{listVal.Elems[idx]}, w)
+			ln := listVal.Len()
+			for idx < ln {
+				res, err := rt.callCallback(pred, []Value{listVal.Get(idx)}, token.Pos{})
 				if err != nil {
 					return nil, err
 				}
@@ -1019,9 +926,7 @@ func builtinDropWhile() *BuiltinDef {
 				}
 				idx++
 			}
-			out := make([]Value, len(listVal.Elems)-idx)
-			copy(out, listVal.Elems[idx:])
-			return &ListVal{Elems: out}, nil
+			return listVal.Slice(idx, ln), nil
 		},
 	}
 }
@@ -1029,21 +934,18 @@ func builtinDropWhile() *BuiltinDef {
 func builtinReverse() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "reverse",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			v, err := unaryArg("reverse", self, args)
-			if err != nil {
-				return nil, err
-			}
+		ParamCount: 1,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			v := self.ArgList[0]
 			switch x := v.(type) {
 			case *ListVal:
-				n := len(x.Elems)
+				n := x.Len()
 				out := make([]Value, n)
-				for i := 0; i < n; i++ {
-					out[i] = x.Elems[n-1-i]
-				}
-				return &ListVal{Elems: out}, nil
+				x.ForEach(func(i int, el Value) bool {
+					out[n-1-i] = el
+					return true
+				})
+				return NewListVal(out), nil
 			case StrVal:
 				runes := []rune(x.V)
 				for i, j := 0, len(runes)-1; i < j; i, j = i+1, j-1 {
@@ -1057,28 +959,62 @@ func builtinReverse() *BuiltinDef {
 	}
 }
 
+func isIdentityKeyFn(v Value) bool {
+	switch k := v.(type) {
+	case *DefRefVal:
+		return k.Builtin != nil && k.Builtin.Name == "id"
+	case *NodeInstance:
+		return k.Builtin != nil && k.Builtin.Name == "id" && len(k.ArgList) == 0
+	default:
+		return false
+	}
+}
+
 func builtinSortBy() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "sort_by",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			listVal, keyFn, err := listAndArg("sort_by", "key_fn", self, args)
+		ParamCount: 2,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			listVal, keyFn, err := listAndArg("sort_by", self)
 			if err != nil {
 				return nil, err
+			}
+			if isIdentityKeyFn(keyFn) {
+				out := listVal.ToSlice()
+				var cmpErr error
+				sort.SliceStable(out, func(i, j int) bool {
+					if cmpErr != nil {
+						return false
+					}
+					c, err := compareNums(out[i], out[j])
+					if err != nil {
+						cmpErr = err
+						return false
+					}
+					return c < 0
+				})
+				if cmpErr != nil {
+					return nil, fmt.Errorf("sort_by: %w", cmpErr)
+				}
+				return NewListVal(out), nil
 			}
 			type keyed struct {
 				elem Value
 				key  Value
 			}
-			items := make([]keyed, len(listVal.Elems))
-			w := rt.effectiveWiring(self.Wiring)
-			for i, el := range listVal.Elems {
-				k, err := rt.triggerValueWithWiring(keyFn, []Value{el}, w)
+			items := make([]keyed, listVal.Len())
+			var callErr error
+			listVal.ForEach(func(i int, el Value) bool {
+				k, err := rt.callCallback(keyFn, []Value{el}, token.Pos{})
 				if err != nil {
-					return nil, err
+					callErr = err
+					return false
 				}
 				items[i] = keyed{elem: el, key: k}
+				return true
+			})
+			if callErr != nil {
+				return nil, callErr
 			}
 			var cmpErr error
 			sort.SliceStable(items, func(i, j int) bool {
@@ -1099,7 +1035,7 @@ func builtinSortBy() *BuiltinDef {
 			for i, it := range items {
 				out[i] = it.elem
 			}
-			return &ListVal{Elems: out}, nil
+			return NewListVal(out), nil
 		},
 	}
 }
@@ -1107,28 +1043,36 @@ func builtinSortBy() *BuiltinDef {
 func builtinGroupBy() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "group_by",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			listVal, keyFn, err := listAndArg("group_by", "key_fn", self, args)
+		ParamCount: 2,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			listVal, keyFn, err := listAndArg("group_by", self)
 			if err != nil {
 				return nil, err
 			}
+			var order []string
 			groups := make(map[string][]Value)
-			w := rt.effectiveWiring(self.Wiring)
-			for _, el := range listVal.Elems {
-				k, err := rt.triggerValueWithWiring(keyFn, []Value{el}, w)
+			var callErr error
+			listVal.ForEach(func(_ int, el Value) bool {
+				k, err := rt.callCallback(keyFn, []Value{el}, token.Pos{})
 				if err != nil {
-					return nil, err
+					callErr = err
+					return false
 				}
 				keyStr := k.Display()
+				if _, exists := groups[keyStr]; !exists {
+					order = append(order, keyStr)
+				}
 				groups[keyStr] = append(groups[keyStr], el)
+				return true
+			})
+			if callErr != nil {
+				return nil, callErr
 			}
-			fields := make(map[string]Value, len(groups))
-			for k, elems := range groups {
-				fields[k] = &ListVal{Elems: elems}
+			out := make([]Value, len(order))
+			for i, k := range order {
+				out[i] = &TupleVal{Elems: []Value{StrVal{V: k}, NewListVal(groups[k])}}
 			}
-			return &RecordVal{Fields: fields}, nil
+			return NewListVal(out), nil
 		},
 	}
 }
@@ -1136,10 +1080,9 @@ func builtinGroupBy() *BuiltinDef {
 func builtinChunk() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "chunk",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			listVal, sizeVal, err := listAndArg("chunk", "size", self, args)
+		ParamCount: 2,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			listVal, sizeVal, err := listAndArg("chunk", self)
 			if err != nil {
 				return nil, err
 			}
@@ -1150,9 +1093,9 @@ func builtinChunk() *BuiltinDef {
 			if sz.V <= 0 {
 				return nil, fmt.Errorf("chunk: size must be positive, got %d", sz.V)
 			}
-			n := len(listVal.Elems)
+			n := listVal.Len()
 			if n == 0 {
-				return &ListVal{}, nil
+				return emptyListVal, nil
 			}
 			step := int(sz.V)
 			if int64(step) != sz.V || step > n {
@@ -1164,11 +1107,9 @@ func builtinChunk() *BuiltinDef {
 				if end > n {
 					end = n
 				}
-				part := make([]Value, end-i)
-				copy(part, listVal.Elems[i:end])
-				out = append(out, &ListVal{Elems: part})
+				out = append(out, listVal.Slice(i, end))
 			}
-			return &ListVal{Elems: out}, nil
+			return NewListVal(out), nil
 		},
 	}
 }
@@ -1176,13 +1117,9 @@ func builtinChunk() *BuiltinDef {
 func builtinSum() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "sum",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			v, err := unaryArg("sum", self, args)
-			if err != nil {
-				return nil, err
-			}
+		ParamCount: 1,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			v := self.ArgList[0]
 			lv, ok := v.(*ListVal)
 			if !ok {
 				return nil, fmt.Errorf("sum: expected List, got %s", v.TypeName())
@@ -1190,7 +1127,8 @@ func builtinSum() *BuiltinDef {
 			var intAcc int64
 			var floatAcc float64
 			isFloat := false
-			for _, el := range lv.Elems {
+			var typeErr error
+			lv.ForEach(func(_ int, el Value) bool {
 				switch n := el.(type) {
 				case IntVal:
 					if isFloat {
@@ -1205,8 +1143,13 @@ func builtinSum() *BuiltinDef {
 					}
 					floatAcc += n.V
 				default:
-					return nil, fmt.Errorf("sum: expected Int or Float, got %s", el.TypeName())
+					typeErr = fmt.Errorf("sum: expected Int or Float, got %s", el.TypeName())
+					return false
 				}
+				return true
+			})
+			if typeErr != nil {
+				return nil, typeErr
 			}
 			if isFloat {
 				return FloatVal{V: floatAcc}, nil
@@ -1219,13 +1162,9 @@ func builtinSum() *BuiltinDef {
 func builtinProduct() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "product",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			v, err := unaryArg("product", self, args)
-			if err != nil {
-				return nil, err
-			}
+		ParamCount: 1,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			v := self.ArgList[0]
 			lv, ok := v.(*ListVal)
 			if !ok {
 				return nil, fmt.Errorf("product: expected List, got %s", v.TypeName())
@@ -1233,7 +1172,8 @@ func builtinProduct() *BuiltinDef {
 			var intAcc int64 = 1
 			var floatAcc float64 = 1
 			isFloat := false
-			for _, el := range lv.Elems {
+			var typeErr error
+			lv.ForEach(func(_ int, el Value) bool {
 				switch n := el.(type) {
 				case IntVal:
 					if isFloat {
@@ -1248,8 +1188,13 @@ func builtinProduct() *BuiltinDef {
 					}
 					floatAcc *= n.V
 				default:
-					return nil, fmt.Errorf("product: expected Int or Float, got %s", el.TypeName())
+					typeErr = fmt.Errorf("product: expected Int or Float, got %s", el.TypeName())
+					return false
 				}
+				return true
+			})
+			if typeErr != nil {
+				return nil, typeErr
 			}
 			if isFloat {
 				return FloatVal{V: floatAcc}, nil
@@ -1264,13 +1209,9 @@ func builtinProduct() *BuiltinDef {
 func builtinAbs() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "abs",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			v, err := unaryArg("abs", self, args)
-			if err != nil {
-				return nil, err
-			}
+		ParamCount: 1,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			v := self.ArgList[0]
 			switch x := v.(type) {
 			case IntVal:
 				if x.V < 0 {
@@ -1289,13 +1230,9 @@ func builtinAbs() *BuiltinDef {
 func builtinMin() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "min",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			a, b, err := binaryArgs("min", self, args)
-			if err != nil {
-				return nil, err
-			}
+		ParamCount: 2,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			a, b := self.ArgList[0], self.ArgList[1]
 			cmp, err := compareNums(a, b)
 			if err != nil {
 				return nil, err
@@ -1311,13 +1248,9 @@ func builtinMin() *BuiltinDef {
 func builtinMax() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "max",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			a, b, err := binaryArgs("max", self, args)
-			if err != nil {
-				return nil, err
-			}
+		ParamCount: 2,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			a, b := self.ArgList[0], self.ArgList[1]
 			cmp, err := compareNums(a, b)
 			if err != nil {
 				return nil, err
@@ -1333,24 +1266,9 @@ func builtinMax() *BuiltinDef {
 func builtinClamp() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "clamp",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			var x, lo, hi Value
-			switch {
-			case len(self.ArgList) == 2 && len(args) == 1:
-				// x |> clamp(lo, hi) === clamp(lo, hi):(x)
-				x, lo, hi = args[0], self.ArgList[0], self.ArgList[1]
-			case len(self.ArgList) == 0 && len(args) == 3:
-				// clamp:(x, lo, hi)
-				x, lo, hi = args[0], args[1], args[2]
-			case len(self.ArgList) == 3 && len(args) == 0:
-				// clamp(x, lo, hi):
-				x, lo, hi = self.ArgList[0], self.ArgList[1], self.ArgList[2]
-			default:
-				return nil, fmt.Errorf("clamp: use `clamp:(x, lo, hi)` or `x |> clamp(lo, hi)`")
-			}
-
+		ParamCount: 3,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			x, lo, hi := self.ArgList[0], self.ArgList[1], self.ArgList[2]
 			boundCmp, err := compareNums(lo, hi)
 			if err != nil {
 				return nil, fmt.Errorf("clamp: %w", err)
@@ -1380,13 +1298,9 @@ func builtinClamp() *BuiltinDef {
 func builtinPow() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "pow",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			base, exp, err := binaryArgs("pow", self, args)
-			if err != nil {
-				return nil, err
-			}
+		ParamCount: 2,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			base, exp := self.ArgList[0], self.ArgList[1]
 			if bi, ok1 := base.(IntVal); ok1 {
 				if ei, ok2 := exp.(IntVal); ok2 {
 					if ei.V >= 0 {
@@ -1420,13 +1334,9 @@ func builtinPow() *BuiltinDef {
 func builtinSqrt() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "sqrt",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			v, err := unaryArg("sqrt", self, args)
-			if err != nil {
-				return nil, err
-			}
+		ParamCount: 1,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			v := self.ArgList[0]
 			f, ok := toFloat(v)
 			if !ok {
 				return nil, fmt.Errorf("sqrt: expected number, got %s", v.TypeName())
@@ -1442,13 +1352,9 @@ func builtinSqrt() *BuiltinDef {
 func builtinFloor() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "floor",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			v, err := unaryArg("floor", self, args)
-			if err != nil {
-				return nil, err
-			}
+		ParamCount: 1,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			v := self.ArgList[0]
 			switch x := v.(type) {
 			case IntVal:
 				return x, nil
@@ -1468,13 +1374,9 @@ func builtinFloor() *BuiltinDef {
 func builtinCeil() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "ceil",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			v, err := unaryArg("ceil", self, args)
-			if err != nil {
-				return nil, err
-			}
+		ParamCount: 1,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			v := self.ArgList[0]
 			switch x := v.(type) {
 			case IntVal:
 				return x, nil
@@ -1494,13 +1396,9 @@ func builtinCeil() *BuiltinDef {
 func builtinRound() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "round",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			v, err := unaryArg("round", self, args)
-			if err != nil {
-				return nil, err
-			}
+		ParamCount: 1,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			v := self.ArgList[0]
 			switch x := v.(type) {
 			case IntVal:
 				return x, nil
@@ -1522,62 +1420,67 @@ func builtinRound() *BuiltinDef {
 func builtinID() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "id",
-		IsEffect:   false,
-		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			return unaryArg("id", self, args)
+		ParamCount: 1,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			return self.ArgList[0], nil
 		},
 	}
+}
+
+var builtinConstApplyDef = &BuiltinDef{
+	Name:       "const_fn",
+	ParamCount: 1,
+	OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+		return self.Parent.ArgList[0], nil
+	},
 }
 
 func builtinConst() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "const",
-		IsEffect:   false,
 		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			if len(self.ArgList) == 1 {
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			switch len(self.ArgList) {
+			case 1:
+				return &DefRefVal{Name: "const_fn", Builtin: builtinConstApplyDef, Parent: self}, nil
+			case 2:
 				return self.ArgList[0], nil
+			default:
+				return nil, fmt.Errorf("const: expects 1 argument (`const(v):` returning a callback) or 2 arguments (`const(v, ignored):`), got %d", len(self.ArgList))
 			}
-			if len(self.ArgList) == 0 && len(args) == 2 {
-				return args[0], nil
-			}
-			return nil, fmt.Errorf("const: use `const(v):(ignored)` or `const:(v, ignored)`")
 		},
 	}
+}
+
+var builtinComposeApplyDef = &BuiltinDef{
+	Name:       "composed",
+	ParamCount: -1,
+	OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+		fns := self.Parent.ArgList
+		last := len(fns) - 1
+		val, err := rt.callCallback(fns[last], self.ArgList, token.Pos{})
+		if err != nil {
+			return nil, err
+		}
+		for i := last - 1; i >= 0; i-- {
+			val, err = rt.callCallback(fns[i], []Value{val}, token.Pos{})
+			if err != nil {
+				return nil, err
+			}
+		}
+		return val, nil
+	},
 }
 
 func builtinCompose() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "compose",
-		IsEffect:   false,
 		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			w := rt.effectiveWiring(self.Wiring)
-			// Curried form: compose(f, g):(x) -> f:(g:(x)) (supports 2+ functions)
-			if len(self.ArgList) >= 2 {
-				last := len(self.ArgList) - 1
-				val, err := rt.triggerValueWithWiring(self.ArgList[last], args, w)
-				if err != nil {
-					return nil, err
-				}
-				for i := last - 1; i >= 0; i-- {
-					val, err = rt.triggerValueWithWiring(self.ArgList[i], []Value{val}, w)
-					if err != nil {
-						return nil, err
-					}
-				}
-				return val, nil
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			if len(self.ArgList) < 2 {
+				return nil, fmt.Errorf("compose: expects at least 2 def callbacks, got %d", len(self.ArgList))
 			}
-			// Direct form: compose:(f, g, x) -> f:(g:(x))
-			if len(self.ArgList) == 0 && len(args) == 3 {
-				mid, err := rt.triggerValueWithWiring(args[1], []Value{args[2]}, w)
-				if err != nil {
-					return nil, err
-				}
-				return rt.triggerValueWithWiring(args[0], []Value{mid}, w)
-			}
-			return nil, fmt.Errorf("compose: use `compose(f, g):(x)` or `compose:(f, g, x)`")
+			return &DefRefVal{Name: "composed", Builtin: builtinComposeApplyDef, Parent: self}, nil
 		},
 	}
 }
@@ -1585,25 +1488,16 @@ func builtinCompose() *BuiltinDef {
 func builtinAssert() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "assert",
-		IsEffect:   false,
 		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			var cond Value
-			var msg Value
-			switch {
-			case len(self.ArgList) == 0 && len(args) == 1:
-				cond = args[0]
-			case len(self.ArgList) == 0 && len(args) == 2:
-				cond, msg = args[0], args[1]
-			case len(self.ArgList) == 1 && len(args) == 0:
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			var cond, msg Value
+			switch len(self.ArgList) {
+			case 1:
 				cond = self.ArgList[0]
-			case len(self.ArgList) == 2 && len(args) == 0:
+			case 2:
 				cond, msg = self.ArgList[0], self.ArgList[1]
-			case len(self.ArgList) == 1 && len(args) == 1:
-				// cond |> assert(msg)
-				cond, msg = args[0], self.ArgList[0]
 			default:
-				return nil, fmt.Errorf("assert: expects (cond) or (cond, msg)")
+				return nil, fmt.Errorf("assert: expects 1 or 2 arguments (cond [, msg]), got %d", len(self.ArgList))
 			}
 			if !IsTruthy(cond) {
 				if msg != nil {
@@ -1619,17 +1513,16 @@ func builtinAssert() *BuiltinDef {
 func builtinPanic() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "panic",
-		IsEffect:   false,
 		ParamCount: -1,
-		OnTrigger: func(rt *Runtime, self *NodeInstance, args []Value) (Value, error) {
-			if len(self.ArgList) == 0 && len(args) == 0 {
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			switch len(self.ArgList) {
+			case 0:
 				return nil, fmt.Errorf("panic")
+			case 1:
+				return nil, fmt.Errorf("panic: %s", self.ArgList[0].Display())
+			default:
+				return nil, fmt.Errorf("panic: expects 0 or 1 argument, got %d", len(self.ArgList))
 			}
-			msg, err := unaryArg("panic", self, args)
-			if err != nil {
-				return nil, err
-			}
-			return nil, fmt.Errorf("panic: %s", msg.Display())
 		},
 	}
 }

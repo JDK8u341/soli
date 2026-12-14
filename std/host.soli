@@ -1,0 +1,43 @@
+// Pure Dialogue host command constructors (no side effects; interpreted by runtime trampoline).
+
+def host {
+    def done(value = nil)
+    def exit(code)
+    def args(then)
+    def env_get(key, then)
+    def clock_ms(then)
+    def clock_sec(then)
+    def clock_iso(then)
+    def read_stdin(n, then)
+    def write_stdout(data, then)
+    def write_stderr(data, then)
+    def flush(then)
+    def open_read(path, then)
+    def read_fd(fd, n, then)
+    def close_fd(fd, then)
+    def read_file(path, then)
+    def write_file(path, data, then)
+    def file_exists(path, then)
+
+    def done_val(v) { done(v) }
+
+    def is_cmd(v) {
+        (is(v, done): || is(v, exit): || is(v, args): || is(v, env_get): ||
+            is(v, clock_ms): || is(v, clock_sec): || is(v, clock_iso): ||
+            is(v, read_stdin): || is(v, write_stdout): || is(v, write_stderr): || is(v, flush): ||
+            is(v, open_read): || is(v, read_fd): || is(v, close_fd): ||
+            is(v, read_file): || is(v, write_file): || is(v, file_exists):)
+    }
+
+    def read_source(fd, n, then) {
+        is_nil(fd): ? read_stdin(n, then) : read_fd(fd, n, then)
+    }
+
+    def close_if_open(fd, then) {
+        is_nil(fd): ? then : close_fd(fd, then)
+    }
+
+    def fail(code, msg) {
+        write_stderr(msg, exit(code))
+    }
+}

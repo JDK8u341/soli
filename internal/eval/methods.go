@@ -14,80 +14,6 @@ func compareNums(a, b Value) (int, error) {
 	return Compare(a, b)
 }
 
-// evalValueMethod dispatches built-in immutable methods on all Soli value types.
-func evalValueMethod(target Value, name string, args []Value) (Value, error) {
-	if target == nil {
-		target = NilVal{}
-	}
-
-	var (
-		res Value
-		err error
-		ok  bool
-	)
-
-	switch v := target.(type) {
-	case IntVal:
-		res, ok, err = evalIntMethod(v, name, args)
-	case FloatVal:
-		res, ok, err = evalFloatMethod(v, name, args)
-	case BoolVal:
-		res, ok, err = evalBoolMethod(v, name, args)
-	case StrVal:
-		res, ok, err = evalStrMethod(v, name, args)
-	case *BytesVal:
-		res, ok, err = evalBytesMethod(v, name, args)
-	case *ByteBufVal:
-		res, ok, err = evalByteBufMethod(v, name, args)
-	case *MutListVal:
-		res, ok, err = evalMutListMethod(v, name, args)
-	case *STRefVal:
-		res, ok, err = evalSTRefMethod(v, name, args)
-	case *FileHandleVal:
-		res, ok, err = evalFileHandleMethod(v, name, args)
-	case *ListVal:
-		res, ok, err = evalListMethod(v, name, args)
-	case *TupleVal:
-		res, ok, err = evalTupleMethod(v, name, args)
-	case *RecordVal:
-		res, ok, err = evalRecordMethod(v, name, args)
-	case NilVal:
-		// Nil-specific methods (is_nil, to_str) are handled by the universal fallback below.
-	}
-	if ok {
-		return res, err
-	}
-
-	// Universal fallback methods available on any Value.
-	switch name {
-	case "type_name":
-		if err := requireArgs(target.TypeName(), name, args, 0); err != nil {
-			return nil, err
-		}
-		return StrVal{V: target.TypeName()}, nil
-	case "is_nil":
-		if err := requireArgs(target.TypeName(), name, args, 0); err != nil {
-			return nil, err
-		}
-		_, isNil := target.(NilVal)
-		return BoolVal{V: isNil}, nil
-	case "to_str":
-		if err := requireArgs(target.TypeName(), name, args, 0); err != nil {
-			return nil, err
-		}
-		return StrVal{V: target.Display()}, nil
-	}
-
-	return nil, fmt.Errorf("%s has no method %q", target.TypeName(), name)
-}
-
-func requireArgs(typeName, method string, args []Value, want int) error {
-	if len(args) != want {
-		return fmt.Errorf("%s:%s() takes %d argument(s), got %d", typeName, method, want, len(args))
-	}
-	return nil
-}
-
 func isNumVal(v Value) bool {
 	switch v.(type) {
 	case IntVal, FloatVal:
@@ -108,16 +34,6 @@ func numToFloat(v Value) (float64, bool) {
 	}
 }
 
-func floatToIntChecked(f float64, ctx string) (IntVal, error) {
-	if math.IsNaN(f) || math.IsInf(f, 0) {
-		return IntVal{}, fmt.Errorf("%s: cannot convert %v to Int", ctx, f)
-	}
-	if f < minInt64Float || f >= maxInt64PlusOneFloat {
-		return IntVal{}, fmt.Errorf("%s: float %g out of Int range", ctx, f)
-	}
-	return IntVal{V: int64(f)}, nil
-}
-
 func intPow(base, exp int64) int64 {
 	result := int64(1)
 	b := base
@@ -134,574 +50,34 @@ func intPow(base, exp int64) int64 {
 	return result
 }
 
-func evalIntMethod(v IntVal, name string, args []Value) (Value, bool, error) {
-	switch name {
-	case "abs":
-		if err := requireArgs("Int", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		if v.V == math.MinInt64 {
-			return nil, true, fmt.Errorf("Int:abs() overflow for MinInt64")
-		}
-		if v.V < 0 {
-			return IntVal{V: -v.V}, true, nil
-		}
-		return v, true, nil
-
-	case "neg":
-		if err := requireArgs("Int", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		return IntVal{V: -v.V}, true, nil
-
-	case "sign":
-		if err := requireArgs("Int", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		if v.V < 0 {
-			return IntVal{V: -1}, true, nil
-		}
-		if v.V > 0 {
-			return IntVal{V: 1}, true, nil
-		}
-		return IntVal{V: 0}, true, nil
-
-	case "is_even":
-		if err := requireArgs("Int", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		return BoolVal{V: v.V%2 == 0}, true, nil
-
-	case "is_odd":
-		if err := requireArgs("Int", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		return BoolVal{V: v.V%2 != 0}, true, nil
-
-	case "pow":
-		if err := requireArgs("Int", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		switch e := args[0].(type) {
-		case IntVal:
-			if e.V >= 0 {
-				return IntVal{V: intPow(v.V, e.V)}, true, nil
-			}
-			return FloatVal{V: math.Pow(float64(v.V), float64(e.V))}, true, nil
-		case FloatVal:
-			return FloatVal{V: math.Pow(float64(v.V), e.V)}, true, nil
-		default:
-			return nil, true, fmt.Errorf("Int:pow(e) expects Int or Float, got %s", args[0].TypeName())
-		}
-
-	case "clamp":
-		if err := requireArgs("Int", name, args, 2); err != nil {
-			return nil, true, err
-		}
-		lo, hi := args[0], args[1]
-		if !isNumVal(lo) || !isNumVal(hi) {
-			return nil, true, fmt.Errorf("Int:clamp(lo, hi) expects numeric bounds, got %s and %s", lo.TypeName(), hi.TypeName())
-		}
-		boundCmp, err := Compare(lo, hi)
-		if err != nil {
-			return nil, true, fmt.Errorf("Int:clamp(lo, hi): %w", err)
-		}
-		if boundCmp > 0 {
-			return nil, true, fmt.Errorf("Int:clamp(lo, hi): lo (%s) must be <= hi (%s)", lo.Display(), hi.Display())
-		}
-		loCmp, err := Compare(v, lo)
-		if err != nil {
-			return nil, true, err
-		}
-		if loCmp < 0 {
-			return lo, true, nil
-		}
-		hiCmp, err := Compare(v, hi)
-		if err != nil {
-			return nil, true, err
-		}
-		if hiCmp > 0 {
-			return hi, true, nil
-		}
-		return v, true, nil
-
-	case "min":
-		if err := requireArgs("Int", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		if !isNumVal(args[0]) {
-			return nil, true, fmt.Errorf("Int:min(o) expects Int or Float, got %s", args[0].TypeName())
-		}
-		cmp, err := Compare(v, args[0])
-		if err != nil {
-			return nil, true, err
-		}
-		if cmp <= 0 {
-			return v, true, nil
-		}
-		return args[0], true, nil
-
-	case "max":
-		if err := requireArgs("Int", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		if !isNumVal(args[0]) {
-			return nil, true, fmt.Errorf("Int:max(o) expects Int or Float, got %s", args[0].TypeName())
-		}
-		cmp, err := Compare(v, args[0])
-		if err != nil {
-			return nil, true, err
-		}
-		if cmp >= 0 {
-			return v, true, nil
-		}
-		return args[0], true, nil
-
-	case "to_float":
-		if err := requireArgs("Int", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		return FloatVal{V: float64(v.V)}, true, nil
-
-	case "to_int":
-		if err := requireArgs("Int", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		return v, true, nil
-	}
-	return nil, false, nil
-}
-
-func evalFloatMethod(v FloatVal, name string, args []Value) (Value, bool, error) {
-	switch name {
-	case "abs":
-		if err := requireArgs("Float", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		return FloatVal{V: math.Abs(v.V)}, true, nil
-
-	case "neg":
-		if err := requireArgs("Float", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		return FloatVal{V: -v.V}, true, nil
-
-	case "sign":
-		if err := requireArgs("Float", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		if math.IsNaN(v.V) {
-			return FloatVal{V: math.NaN()}, true, nil
-		}
-		if v.V < 0 {
-			return IntVal{V: -1}, true, nil
-		}
-		if v.V > 0 {
-			return IntVal{V: 1}, true, nil
-		}
-		return IntVal{V: 0}, true, nil
-
-	case "floor":
-		if err := requireArgs("Float", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		iv, err := floatToIntChecked(math.Floor(v.V), "Float:floor()")
-		return iv, true, err
-
-	case "ceil":
-		if err := requireArgs("Float", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		iv, err := floatToIntChecked(math.Ceil(v.V), "Float:ceil()")
-		return iv, true, err
-
-	case "round":
-		if err := requireArgs("Float", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		iv, err := floatToIntChecked(math.Round(v.V), "Float:round()")
-		return iv, true, err
-
-	case "sqrt":
-		if err := requireArgs("Float", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		return FloatVal{V: math.Sqrt(v.V)}, true, nil
-
-	case "pow":
-		if err := requireArgs("Float", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		ef, ok := numToFloat(args[0])
-		if !ok {
-			return nil, true, fmt.Errorf("Float:pow(e) expects Int or Float, got %s", args[0].TypeName())
-		}
-		return FloatVal{V: math.Pow(v.V, ef)}, true, nil
-
-	case "clamp":
-		if err := requireArgs("Float", name, args, 2); err != nil {
-			return nil, true, err
-		}
-		lo, hi := args[0], args[1]
-		loF, ok1 := numToFloat(lo)
-		hiF, ok2 := numToFloat(hi)
-		if !ok1 || !ok2 {
-			return nil, true, fmt.Errorf("Float:clamp(lo, hi) expects numeric bounds, got %s and %s", lo.TypeName(), hi.TypeName())
-		}
-		boundCmp, err := Compare(lo, hi)
-		if err != nil {
-			return nil, true, fmt.Errorf("Float:clamp(lo, hi): %w", err)
-		}
-		if boundCmp > 0 {
-			return nil, true, fmt.Errorf("Float:clamp(lo, hi): lo (%s) must be <= hi (%s)", lo.Display(), hi.Display())
-		}
-		if math.IsNaN(v.V) {
-			return FloatVal{V: math.NaN()}, true, nil
-		}
-		loCmp, err := Compare(v, lo)
-		if err != nil {
-			return nil, true, err
-		}
-		if loCmp < 0 {
-			return FloatVal{V: loF}, true, nil
-		}
-		hiCmp, err := Compare(v, hi)
-		if err != nil {
-			return nil, true, err
-		}
-		if hiCmp > 0 {
-			return FloatVal{V: hiF}, true, nil
-		}
-		return v, true, nil
-
-	case "min":
-		if err := requireArgs("Float", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		if !isNumVal(args[0]) {
-			return nil, true, fmt.Errorf("Float:min(o) expects Int or Float, got %s", args[0].TypeName())
-		}
-		cmp, err := Compare(v, args[0])
-		if err != nil {
-			return nil, true, err
-		}
-		if cmp <= 0 {
-			return v, true, nil
-		}
-		return args[0], true, nil
-
-	case "max":
-		if err := requireArgs("Float", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		if !isNumVal(args[0]) {
-			return nil, true, fmt.Errorf("Float:max(o) expects Int or Float, got %s", args[0].TypeName())
-		}
-		cmp, err := Compare(v, args[0])
-		if err != nil {
-			return nil, true, err
-		}
-		if cmp >= 0 {
-			return v, true, nil
-		}
-		return args[0], true, nil
-
-	case "is_nan":
-		if err := requireArgs("Float", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		return BoolVal{V: math.IsNaN(v.V)}, true, nil
-
-	case "is_inf":
-		if err := requireArgs("Float", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		return BoolVal{V: math.IsInf(v.V, 0)}, true, nil
-
-	case "to_int":
-		if err := requireArgs("Float", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		iv, err := floatToIntChecked(v.V, "Float:to_int()")
-		return iv, true, err
-
-	case "to_float":
-		if err := requireArgs("Float", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		return v, true, nil
-	}
-	return nil, false, nil
-}
-
-func evalBoolMethod(v BoolVal, name string, args []Value) (Value, bool, error) {
-	switch name {
-	case "not":
-		if err := requireArgs("Bool", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		return BoolVal{V: !v.V}, true, nil
-
-	case "to_int":
-		if err := requireArgs("Bool", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		if v.V {
-			return IntVal{V: 1}, true, nil
-		}
-		return IntVal{V: 0}, true, nil
-	}
-	return nil, false, nil
-}
-
-func clampSliceBounds(n int, start64, end64 int64) (int, int) {
+func clampSliceBounds(n int, start, end int64) (int, int) {
 	n64 := int64(n)
-	var s, e int64
-	if start64 < 0 {
-		if start64 < -n64 {
-			s = 0
-		} else {
-			s = n64 + start64
-		}
-	} else if start64 > n64 {
-		s = n64
-	} else {
-		s = start64
+	if start < 0 {
+		start += n64
 	}
-	if end64 < 0 {
-		if end64 < -n64 {
-			e = 0
-		} else {
-			e = n64 + end64
-		}
-	} else if end64 > n64 {
-		e = n64
-	} else {
-		e = end64
+	if end < 0 {
+		end += n64
 	}
-	if s >= e {
-		return 0, 0
+	if start < 0 {
+		start = 0
 	}
-	return int(s), int(e)
+	if start > n64 {
+		start = n64
+	}
+	if end < 0 {
+		end = 0
+	}
+	if end > n64 {
+		end = n64
+	}
+	if end < start {
+		return int(start), int(start)
+	}
+	return int(start), int(end)
 }
 
-func parseStrToInt(raw string) (int64, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return 0, fmt.Errorf("cannot parse empty string as Int")
-	}
-	body := trimmed
-	if body[0] == '+' || body[0] == '-' {
-		body = body[1:]
-	}
-	base := 10
-	if len(body) >= 2 && body[0] == '0' {
-		switch body[1] {
-		case 'x', 'X', 'b', 'B', 'o', 'O':
-			base = 0
-		}
-	}
-	return strconv.ParseInt(trimmed, base, 64)
-}
-
-func evalStrMethod(v StrVal, name string, args []Value) (Value, bool, error) {
-	switch name {
-	case "len":
-		if err := requireArgs("Str", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		return IntVal{V: int64(utf8.RuneCountInString(v.V))}, true, nil
-
-	case "byte_len":
-		if err := requireArgs("Str", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		return IntVal{V: int64(len(v.V))}, true, nil
-
-	case "is_empty":
-		if err := requireArgs("Str", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		return BoolVal{V: len(v.V) == 0}, true, nil
-
-	case "upper":
-		if err := requireArgs("Str", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		return StrVal{V: strings.ToUpper(v.V)}, true, nil
-
-	case "lower":
-		if err := requireArgs("Str", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		return StrVal{V: strings.ToLower(v.V)}, true, nil
-
-	case "trim":
-		if err := requireArgs("Str", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		return StrVal{V: strings.TrimSpace(v.V)}, true, nil
-
-	case "trim_prefix":
-		if err := requireArgs("Str", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		p, ok := args[0].(StrVal)
-		if !ok {
-			return nil, true, fmt.Errorf("Str:trim_prefix(p) expects Str, got %s", args[0].TypeName())
-		}
-		return StrVal{V: strings.TrimPrefix(v.V, p.V)}, true, nil
-
-	case "trim_suffix":
-		if err := requireArgs("Str", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		s, ok := args[0].(StrVal)
-		if !ok {
-			return nil, true, fmt.Errorf("Str:trim_suffix(s) expects Str, got %s", args[0].TypeName())
-		}
-		return StrVal{V: strings.TrimSuffix(v.V, s.V)}, true, nil
-
-	case "contains":
-		if err := requireArgs("Str", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		sub, ok := args[0].(StrVal)
-		if !ok {
-			return nil, true, fmt.Errorf("Str:contains(sub) expects Str, got %s", args[0].TypeName())
-		}
-		return BoolVal{V: strings.Contains(v.V, sub.V)}, true, nil
-
-	case "starts_with":
-		if err := requireArgs("Str", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		p, ok := args[0].(StrVal)
-		if !ok {
-			return nil, true, fmt.Errorf("Str:starts_with(p) expects Str, got %s", args[0].TypeName())
-		}
-		return BoolVal{V: strings.HasPrefix(v.V, p.V)}, true, nil
-
-	case "ends_with":
-		if err := requireArgs("Str", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		s, ok := args[0].(StrVal)
-		if !ok {
-			return nil, true, fmt.Errorf("Str:ends_with(s) expects Str, got %s", args[0].TypeName())
-		}
-		return BoolVal{V: strings.HasSuffix(v.V, s.V)}, true, nil
-
-	case "split":
-		if err := requireArgs("Str", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		sep, ok := args[0].(StrVal)
-		if !ok {
-			return nil, true, fmt.Errorf("Str:split(sep) expects Str, got %s", args[0].TypeName())
-		}
-		parts := strings.Split(v.V, sep.V)
-		elems := make([]Value, len(parts))
-		for i, p := range parts {
-			elems[i] = StrVal{V: p}
-		}
-		return &ListVal{Elems: elems}, true, nil
-
-	case "replace":
-		if err := requireArgs("Str", name, args, 2); err != nil {
-			return nil, true, err
-		}
-		oldS, ok1 := args[0].(StrVal)
-		newS, ok2 := args[1].(StrVal)
-		if !ok1 || !ok2 {
-			return nil, true, fmt.Errorf("Str:replace(old, new) expects Str arguments, got %s and %s", args[0].TypeName(), args[1].TypeName())
-		}
-		return StrVal{V: strings.ReplaceAll(v.V, oldS.V, newS.V)}, true, nil
-
-	case "slice":
-		if err := requireArgs("Str", name, args, 2); err != nil {
-			return nil, true, err
-		}
-		start, ok1 := args[0].(IntVal)
-		end, ok2 := args[1].(IntVal)
-		if !ok1 || !ok2 {
-			return nil, true, fmt.Errorf("Str:slice(start, end) expects Int arguments, got %s and %s", args[0].TypeName(), args[1].TypeName())
-		}
-		runes := []rune(v.V)
-		s, e := clampSliceBounds(len(runes), start.V, end.V)
-		return StrVal{V: string(runes[s:e])}, true, nil
-
-	case "chars":
-		if err := requireArgs("Str", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		runes := []rune(v.V)
-		elems := make([]Value, len(runes))
-		for i, r := range runes {
-			elems[i] = StrVal{V: string(r)}
-		}
-		return &ListVal{Elems: elems}, true, nil
-
-	case "index_of":
-		if err := requireArgs("Str", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		sub, ok := args[0].(StrVal)
-		if !ok {
-			return nil, true, fmt.Errorf("Str:index_of(sub) expects Str, got %s", args[0].TypeName())
-		}
-		byteIdx := strings.Index(v.V, sub.V)
-		if byteIdx < 0 {
-			return IntVal{V: -1}, true, nil
-		}
-		return IntVal{V: int64(utf8.RuneCountInString(v.V[:byteIdx]))}, true, nil
-
-	case "repeat":
-		if err := requireArgs("Str", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		cnt, ok := args[0].(IntVal)
-		if !ok {
-			return nil, true, fmt.Errorf("Str:repeat(n) expects Int, got %s", args[0].TypeName())
-		}
-		if cnt.V < 0 {
-			return nil, true, fmt.Errorf("Str:repeat(n) count must be non-negative, got %d", cnt.V)
-		}
-		if cnt.V == 0 || len(v.V) == 0 {
-			return StrVal{V: ""}, true, nil
-		}
-		if cnt.V > int64(math.MaxInt/len(v.V)) {
-			return nil, true, fmt.Errorf("Str:repeat(%d) result length overflow", cnt.V)
-		}
-		return StrVal{V: strings.Repeat(v.V, int(cnt.V))}, true, nil
-
-	case "to_int":
-		if err := requireArgs("Str", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		n, err := parseStrToInt(v.V)
-		if err != nil {
-			return nil, true, fmt.Errorf("Str:to_int(): cannot parse %q as Int: %w", v.V, err)
-		}
-		return IntVal{V: n}, true, nil
-
-	case "to_float":
-		if err := requireArgs("Str", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		trimmed := strings.TrimSpace(v.V)
-		f, err := strconv.ParseFloat(trimmed, 64)
-		if err != nil {
-			return nil, true, fmt.Errorf("Str:to_float(): cannot parse %q as Float: %w", v.V, err)
-		}
-		return FloatVal{V: f}, true, nil
-	}
-	return nil, false, nil
-}
-
-func normalizeIndex(n int, idx int64) (int, bool) {
+func normalizeIndex(n int, i int64) (int, bool) {
 	n64 := int64(n)
-	i := idx
 	if i < 0 {
 		if i < -n64 {
 			return 0, false
@@ -714,8 +90,8 @@ func normalizeIndex(n int, idx int64) (int, bool) {
 	return int(i), true
 }
 
-// distinctKey returns a canonical equality key aligned with Value.Equal (so 1 and 1.0 share a key,
-// while NaN returns ok=false and falls back to linear Value.Equal checks).
+// distinctKey returns a canonical equality key aligned with Value.Equal (so 1 and 1.0,
+// and A(1) and A(1.0), share a key, while NaN returns ok=false and falls back to linear Equal).
 func distinctKey(v Value) (string, bool) {
 	switch x := v.(type) {
 	case FloatVal:
@@ -728,16 +104,22 @@ func distinctKey(v Value) (string, bool) {
 		return x.CanonicalKey()
 	case *ListVal:
 		var sb strings.Builder
-		fmt.Fprintf(&sb, "L:%d:[", len(x.Elems))
-		for i, e := range x.Elems {
+		fmt.Fprintf(&sb, "L:%d:[", x.Len())
+		okAll := true
+		x.ForEach(func(i int, e Value) bool {
 			if i > 0 {
 				sb.WriteByte(',')
 			}
 			k, ok := distinctKey(e)
 			if !ok {
-				return "", false
+				okAll = false
+				return false
 			}
 			sb.WriteString(k)
+			return true
+		})
+		if !okAll {
+			return "", false
 		}
 		sb.WriteByte(']')
 		return sb.String(), true
@@ -756,496 +138,967 @@ func distinctKey(v Value) (string, bool) {
 		}
 		sb.WriteByte(')')
 		return sb.String(), true
-	case *RecordVal:
-		keys := x.SortedKeys()
+	case *NodeInstance:
 		var sb strings.Builder
-		fmt.Fprintf(&sb, "R:%d:{", len(keys))
-		for i, k := range keys {
-			if i > 0 {
-				sb.WriteByte(',')
-			}
-			vk, ok := distinctKey(x.Fields[k])
+		fmt.Fprintf(&sb, "N:%p:", x.Compiled)
+		if x.Builtin != nil {
+			fmt.Fprintf(&sb, "B:%p:", x.Builtin)
+		}
+		if x.Parent != nil && !x.Parent.IsGlobal {
+			pk, ok := distinctKey(x.Parent)
 			if !ok {
 				return "", false
 			}
-			fmt.Fprintf(&sb, "%d:%s=%s", len(k), k, vk)
+			sb.WriteString(pk)
+			sb.WriteByte(':')
 		}
-		sb.WriteByte('}')
+		sb.WriteString(x.Name)
+		sb.WriteByte('(')
+		for i, a := range x.ArgList {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			ak, ok := distinctKey(a)
+			if !ok {
+				return "", false
+			}
+			sb.WriteString(ak)
+		}
+		sb.WriteByte(')')
 		return sb.String(), true
 	default:
 		return v.CanonicalKey()
 	}
 }
 
-func evalListMethod(v *ListVal, name string, args []Value) (Value, bool, error) {
-	switch name {
-	case "len":
-		if err := requireArgs("List", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		return IntVal{V: int64(len(v.Elems))}, true, nil
-
-	case "is_empty":
-		if err := requireArgs("List", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		return BoolVal{V: len(v.Elems) == 0}, true, nil
-
-	case "head":
-		if err := requireArgs("List", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		if len(v.Elems) == 0 {
-			return nil, true, fmt.Errorf("List:head() called on empty list")
-		}
-		return v.Elems[0], true, nil
-
-	case "tail":
-		if err := requireArgs("List", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		if len(v.Elems) == 0 {
-			return nil, true, fmt.Errorf("List:tail() called on empty list")
-		}
-		tail := make([]Value, len(v.Elems)-1)
-		copy(tail, v.Elems[1:])
-		return &ListVal{Elems: tail}, true, nil
-
-	case "uncons":
-		if err := requireArgs("List", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		if len(v.Elems) == 0 {
-			return nil, true, fmt.Errorf("List:uncons() called on empty list")
-		}
-		tail := make([]Value, len(v.Elems)-1)
-		copy(tail, v.Elems[1:])
-		return &TupleVal{Elems: []Value{v.Elems[0], &ListVal{Elems: tail}}}, true, nil
-
-	case "last":
-		if err := requireArgs("List", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		if len(v.Elems) == 0 {
-			return nil, true, fmt.Errorf("List:last() called on empty list")
-		}
-		return v.Elems[len(v.Elems)-1], true, nil
-
-	case "init":
-		if err := requireArgs("List", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		if len(v.Elems) == 0 {
-			return nil, true, fmt.Errorf("List:init() called on empty list")
-		}
-		initElems := make([]Value, len(v.Elems)-1)
-		copy(initElems, v.Elems[:len(v.Elems)-1])
-		return &ListVal{Elems: initElems}, true, nil
-
-	case "get":
-		if err := requireArgs("List", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		idxVal, ok := args[0].(IntVal)
+// builtinListPrimitives returns the Go-implemented built-in nested defs merged onto `list`.
+func builtinListPrimitives() map[string]*BuiltinDef {
+	asList := func(name string, v Value) (*ListVal, error) {
+		lv, ok := v.(*ListVal)
 		if !ok {
-			return nil, true, fmt.Errorf("List:get(i) index must be Int, got %s", args[0].TypeName())
+			return nil, fmt.Errorf("list.%s: expected List, got %s", name, v.TypeName())
 		}
-		idx, inBounds := normalizeIndex(len(v.Elems), idxVal.V)
-		if !inBounds {
-			return nil, true, fmt.Errorf("List:get(%d) out of range for list of length %d", idxVal.V, len(v.Elems))
-		}
-		return v.Elems[idx], true, nil
+		return lv, nil
+	}
 
-	case "get_or":
-		if err := requireArgs("List", name, args, 2); err != nil {
-			return nil, true, err
-		}
-		idxVal, ok := args[0].(IntVal)
-		if !ok {
-			return nil, true, fmt.Errorf("List:get_or(i, def) index must be Int, got %s", args[0].TypeName())
-		}
-		idx, inBounds := normalizeIndex(len(v.Elems), idxVal.V)
-		if !inBounds {
-			return args[1], true, nil
-		}
-		return v.Elems[idx], true, nil
-
-	case "push":
-		if err := requireArgs("List", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		next := make([]Value, len(v.Elems)+1)
-		copy(next, v.Elems)
-		next[len(v.Elems)] = args[0]
-		return &ListVal{Elems: next}, true, nil
-
-	case "prepend":
-		if err := requireArgs("List", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		next := make([]Value, len(v.Elems)+1)
-		next[0] = args[0]
-		copy(next[1:], v.Elems)
-		return &ListVal{Elems: next}, true, nil
-
-	case "slice":
-		if err := requireArgs("List", name, args, 2); err != nil {
-			return nil, true, err
-		}
-		start, ok1 := args[0].(IntVal)
-		end, ok2 := args[1].(IntVal)
-		if !ok1 || !ok2 {
-			return nil, true, fmt.Errorf("List:slice(start, end) expects Int arguments, got %s and %s", args[0].TypeName(), args[1].TypeName())
-		}
-		s, e := clampSliceBounds(len(v.Elems), start.V, end.V)
-		out := make([]Value, e-s)
-		copy(out, v.Elems[s:e])
-		return &ListVal{Elems: out}, true, nil
-
-	case "reverse":
-		if err := requireArgs("List", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		n := len(v.Elems)
-		out := make([]Value, n)
-		for i := 0; i < n; i++ {
-			out[i] = v.Elems[n-1-i]
-		}
-		return &ListVal{Elems: out}, true, nil
-
-	case "contains":
-		if err := requireArgs("List", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		for _, el := range v.Elems {
-			if el.Equal(args[0]) {
-				return BoolVal{V: true}, true, nil
+	return map[string]*BuiltinDef{
+		"len": fastBuiltin("len", 1, func(rt *Runtime, args []Value) (Value, error) {
+			lv, err := asList("len", args[0])
+			if err != nil {
+				return nil, err
 			}
-		}
-		return BoolVal{V: false}, true, nil
-
-	case "index_of":
-		if err := requireArgs("List", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		for i, el := range v.Elems {
-			if el.Equal(args[0]) {
-				return IntVal{V: int64(i)}, true, nil
+			return boxInt(int64(lv.Len())), nil
+		}),
+		"is_empty": fastBuiltin("is_empty", 1, func(rt *Runtime, args []Value) (Value, error) {
+			lv, err := asList("is_empty", args[0])
+			if err != nil {
+				return nil, err
 			}
-		}
-		return IntVal{V: -1}, true, nil
+			return boxBool(lv.Len() == 0), nil
+		}),
+		"head": fastBuiltin("head", 1, func(rt *Runtime, args []Value) (Value, error) {
+			lv, err := asList("head", args[0])
+			if err != nil {
+				return nil, err
+			}
+			if lv.Len() == 0 {
+				return nil, fmt.Errorf("list.head: called on empty list")
+			}
+			return lv.Get(0), nil
+		}),
+		"tail": fastBuiltin("tail", 1, func(rt *Runtime, args []Value) (Value, error) {
+			lv, err := asList("tail", args[0])
+			if err != nil {
+				return nil, err
+			}
+			if lv.Len() == 0 {
+				return nil, fmt.Errorf("list.tail: called on empty list")
+			}
+			return lv.Slice(1, lv.Len()), nil
+		}),
+		"uncons": fastBuiltin("uncons", 1, func(rt *Runtime, args []Value) (Value, error) {
+			lv, err := asList("uncons", args[0])
+			if err != nil {
+				return nil, err
+			}
+			if lv.Len() == 0 {
+				return nil, fmt.Errorf("list.uncons: called on empty list")
+			}
+			return &TupleVal{Elems: []Value{lv.Get(0), lv.Slice(1, lv.Len())}}, nil
+		}),
+		"last": fastBuiltin("last", 1, func(rt *Runtime, args []Value) (Value, error) {
+			lv, err := asList("last", args[0])
+			if err != nil {
+				return nil, err
+			}
+			if lv.Len() == 0 {
+				return nil, fmt.Errorf("list.last: called on empty list")
+			}
+			return lv.Get(lv.Len() - 1), nil
+		}),
+		"init": fastBuiltin("init", 1, func(rt *Runtime, args []Value) (Value, error) {
+			lv, err := asList("init", args[0])
+			if err != nil {
+				return nil, err
+			}
+			if lv.Len() == 0 {
+				return nil, fmt.Errorf("list.init: called on empty list")
+			}
+			return lv.Pop(), nil
+		}),
+		"pop": fastBuiltin("pop", 1, func(rt *Runtime, args []Value) (Value, error) {
+			lv, err := asList("pop", args[0])
+			if err != nil {
+				return nil, err
+			}
+			if lv.Len() == 0 {
+				return nil, fmt.Errorf("list.pop: called on empty list")
+			}
+			return lv.Pop(), nil
+		}),
+		"get": fastBuiltin("get", 2, func(rt *Runtime, args []Value) (Value, error) {
+			lv, err := asList("get", args[0])
+			if err != nil {
+				return nil, err
+			}
+			idxVal, ok := args[1].(IntVal)
+			if !ok {
+				return nil, fmt.Errorf("list.get(xs, i): index must be Int, got %s", args[1].TypeName())
+			}
+			idx, inBounds := normalizeIndex(lv.Len(), idxVal.V)
+			if !inBounds {
+				return nil, fmt.Errorf("list.get(%d) out of range for list of length %d", idxVal.V, lv.Len())
+			}
+			return lv.Get(idx), nil
+		}),
+		"get_or": fastBuiltin("get_or", 3, func(rt *Runtime, args []Value) (Value, error) {
+			lv, err := asList("get_or", args[0])
+			if err != nil {
+				return nil, err
+			}
+			idxVal, ok := args[1].(IntVal)
+			if !ok {
+				return nil, fmt.Errorf("list.get_or(xs, i, def): index must be Int, got %s", args[1].TypeName())
+			}
+			idx, inBounds := normalizeIndex(lv.Len(), idxVal.V)
+			if !inBounds {
+				return args[2], nil
+			}
+			return lv.Get(idx), nil
+		}),
+		"set": fastBuiltin("set", 3, func(rt *Runtime, args []Value) (Value, error) {
+			lv, err := asList("set", args[0])
+			if err != nil {
+				return nil, err
+			}
+			idxVal, ok := args[1].(IntVal)
+			if !ok {
+				return nil, fmt.Errorf("list.set(xs, i, v): index must be Int, got %s", args[1].TypeName())
+			}
+			idx, inBounds := normalizeIndex(lv.Len(), idxVal.V)
+			if !inBounds {
+				return nil, fmt.Errorf("list.set(%d, v) out of range for list of length %d", idxVal.V, lv.Len())
+			}
+			return lv.Set(idx, unwrapOrMarkEscape(args[2])), nil
+		}),
+		"push": fastBuiltin("push", 2, func(rt *Runtime, args []Value) (Value, error) {
+			lv, err := asList("push", args[0])
+			if err != nil {
+				return nil, err
+			}
+			return lv.Push(unwrapOrMarkEscape(args[1])), nil
+		}),
+		"prepend": fastBuiltin("prepend", 2, func(rt *Runtime, args []Value) (Value, error) {
+			lv, err := asList("prepend", args[0])
+			if err != nil {
+				return nil, err
+			}
+			n := lv.Len()
+			next := make([]Value, n+1)
+			next[0] = unwrapOrMarkEscape(args[1])
+			lv.ForEach(func(i int, el Value) bool {
+				next[i+1] = el
+				return true
+			})
+			return NewListVal(next), nil
+		}),
+		"slice": fastBuiltin("slice", 3, func(rt *Runtime, args []Value) (Value, error) {
+			lv, err := asList("slice", args[0])
+			if err != nil {
+				return nil, err
+			}
+			start, ok1 := args[1].(IntVal)
+			end, ok2 := args[2].(IntVal)
+			if !ok1 || !ok2 {
+				return nil, fmt.Errorf("list.slice(xs, start, end): expects Int bounds")
+			}
+			s, e := clampSliceBounds(lv.Len(), start.V, end.V)
+			return lv.Slice(s, e), nil
+		}),
+		"concat": fastBuiltin("concat", -1, func(rt *Runtime, args []Value) (Value, error) {
+			if len(args) == 0 {
+				return emptyListVal, nil
+			}
+			if len(args) == 1 {
+				return asList("concat", args[0])
+			}
+			total := 0
+			for _, arg := range args {
+				lv, err := asList("concat", arg)
+				if err != nil {
+					return nil, err
+				}
+				total += lv.Len()
+			}
+			out := make([]Value, 0, total)
+			for _, arg := range args {
+				arg.(*ListVal).ForEach(func(_ int, el Value) bool { out = append(out, el); return true })
+			}
+			return NewListVal(out), nil
+		}),
+		"reverse": fastBuiltin("reverse", 1, func(rt *Runtime, args []Value) (Value, error) {
+			lv, err := asList("reverse", args[0])
+			if err != nil {
+				return nil, err
+			}
+			n := lv.Len()
+			out := make([]Value, n)
+			lv.ForEach(func(i int, el Value) bool {
+				out[n-1-i] = el
+				return true
+			})
+			return NewListVal(out), nil
+		}),
+		"contains": fastBuiltin("contains", 2, func(rt *Runtime, args []Value) (Value, error) {
+			lv, err := asList("contains", args[0])
+			if err != nil {
+				return nil, err
+			}
+			found := false
+			lv.ForEach(func(_ int, el Value) bool {
+				if el.Equal(args[1]) {
+					found = true
+					return false
+				}
+				return true
+			})
+			return boxBool(found), nil
+		}),
+		"index_of": fastBuiltin("index_of", 2, func(rt *Runtime, args []Value) (Value, error) {
+			lv, err := asList("index_of", args[0])
+			if err != nil {
+				return nil, err
+			}
+			foundIdx := int64(-1)
+			lv.ForEach(func(i int, el Value) bool {
+				if el.Equal(args[1]) {
+					foundIdx = int64(i)
+					return false
+				}
+				return true
+			})
+			return boxInt(foundIdx), nil
+		}),
+		"take": fastBuiltin("take", 2, func(rt *Runtime, args []Value) (Value, error) {
+			lv, err := asList("take", args[0])
+			if err != nil {
+				return nil, err
+			}
+			cnt, ok := args[1].(IntVal)
+			if !ok {
+				return nil, fmt.Errorf("list.take(xs, n): expects Int, got %s", args[1].TypeName())
+			}
+			n := lv.Len()
+			if cnt.V <= 0 || n == 0 {
+				return emptyListVal, nil
+			}
+			k := n
+			if cnt.V < int64(n) {
+				k = int(cnt.V)
+			}
+			return lv.Slice(0, k), nil
+		}),
+		"drop": fastBuiltin("drop", 2, func(rt *Runtime, args []Value) (Value, error) {
+			lv, err := asList("drop", args[0])
+			if err != nil {
+				return nil, err
+			}
+			cnt, ok := args[1].(IntVal)
+			if !ok {
+				return nil, fmt.Errorf("list.drop(xs, n): expects Int, got %s", args[1].TypeName())
+			}
+			n := lv.Len()
+			if cnt.V <= 0 {
+				return lv, nil
+			}
+			if cnt.V >= int64(n) {
+				return emptyListVal, nil
+			}
+			return lv.Slice(int(cnt.V), n), nil
+		}),
+		"join": fastBuiltin("join", 2, func(rt *Runtime, args []Value) (Value, error) {
+			lv, err := asList("join", args[0])
+			if err != nil {
+				return nil, err
+			}
+			sep, ok := args[1].(StrVal)
+			if !ok {
+				return nil, fmt.Errorf("list.join(xs, sep): expects Str, got %s", args[1].TypeName())
+			}
+			parts := make([]string, lv.Len())
+			lv.ForEach(func(i int, el Value) bool {
+				parts[i] = el.Display()
+				return true
+			})
+			return StrVal{V: strings.Join(parts, sep.V)}, nil
+		}),
+		"zip": fastBuiltin("zip", 2, func(rt *Runtime, args []Value) (Value, error) {
+			lv, err := asList("zip", args[0])
+			if err != nil {
+				return nil, err
+			}
+			other, err := asList("zip", args[1])
+			if err != nil {
+				return nil, err
+			}
+			zn := lv.Len()
+			if other.Len() < zn {
+				zn = other.Len()
+			}
+			out := make([]Value, zn)
+			for i := 0; i < zn; i++ {
+				out[i] = &TupleVal{Elems: []Value{lv.Get(i), other.Get(i)}}
+			}
+			return NewListVal(out), nil
+		}),
+		"enumerate": fastBuiltin("enumerate", 1, func(rt *Runtime, args []Value) (Value, error) {
+			lv, err := asList("enumerate", args[0])
+			if err != nil {
+				return nil, err
+			}
+			out := make([]Value, lv.Len())
+			lv.ForEach(func(i int, el Value) bool {
+				out[i] = &TupleVal{Elems: []Value{boxInt(int64(i)), el}}
+				return true
+			})
+			return NewListVal(out), nil
+		}),
+		"distinct": fastBuiltin("distinct", 1, func(rt *Runtime, args []Value) (Value, error) {
+			lv, err := asList("distinct", args[0])
+			if err != nil {
+				return nil, err
+			}
+			n := lv.Len()
+			seen := make(map[string]struct{}, n)
+			out := make([]Value, 0, n)
+			lv.ForEach(func(_ int, el Value) bool {
+				if k, ok := distinctKey(el); ok {
+					if _, dup := seen[k]; dup {
+						return true
+					}
+					seen[k] = struct{}{}
+					out = append(out, el)
+					return true
+				}
+				dup := false
+				for _, prev := range out {
+					if prev.Equal(el) {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					out = append(out, el)
+				}
+				return true
+			})
+			return NewListVal(out), nil
+		}),
+		"filled": fastBuiltin("filled", 2, func(rt *Runtime, args []Value) (Value, error) {
+			nv, ok := args[0].(IntVal)
+			if !ok {
+				return nil, fmt.Errorf("list.filled(n, val): count must be Int, got %s", args[0].TypeName())
+			}
+			if nv.V < 0 {
+				return nil, fmt.Errorf("list.filled(n, val): count cannot be negative (%d)", nv.V)
+			}
+			return NewFilledListVal(int(nv.V), unwrapOrMarkEscape(args[1])), nil
+		}),
+	}
+}
 
-	case "take":
-		if err := requireArgs("List", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		cnt, ok := args[0].(IntVal)
+// builtinStrPrimitives returns the Go-implemented built-in nested defs merged onto `str`.
+func builtinStrPrimitives() map[string]*BuiltinDef {
+	asStr := func(name string, v Value) (string, error) {
+		sv, ok := v.(StrVal)
 		if !ok {
-			return nil, true, fmt.Errorf("List:take(n) expects Int, got %s", args[0].TypeName())
+			return "", fmt.Errorf("str.%s: expected Str, got %s", name, v.TypeName())
 		}
-		if cnt.V <= 0 {
-			return &ListVal{Elems: []Value{}}, true, nil
-		}
-		n := int64(len(v.Elems))
-		if cnt.V < n {
-			n = cnt.V
-		}
-		out := make([]Value, int(n))
-		copy(out, v.Elems[:int(n)])
-		return &ListVal{Elems: out}, true, nil
+		return sv.V, nil
+	}
 
-	case "drop":
-		if err := requireArgs("List", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		cnt, ok := args[0].(IntVal)
-		if !ok {
-			return nil, true, fmt.Errorf("List:drop(n) expects Int, got %s", args[0].TypeName())
-		}
-		if cnt.V <= 0 {
-			out := make([]Value, len(v.Elems))
-			copy(out, v.Elems)
-			return &ListVal{Elems: out}, true, nil
-		}
-		if cnt.V >= int64(len(v.Elems)) {
-			return &ListVal{Elems: []Value{}}, true, nil
-		}
-		out := make([]Value, len(v.Elems)-int(cnt.V))
-		copy(out, v.Elems[int(cnt.V):])
-		return &ListVal{Elems: out}, true, nil
-
-	case "flatten":
-		if err := requireArgs("List", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		out := make([]Value, 0, len(v.Elems))
-		for _, el := range v.Elems {
-			if sub, isList := el.(*ListVal); isList {
-				out = append(out, sub.Elems...)
+	return map[string]*BuiltinDef{
+		"len": fastBuiltin("len", 1, func(rt *Runtime, args []Value) (Value, error) {
+			s, err := asStr("len", args[0])
+			if err != nil {
+				return nil, err
+			}
+			return boxInt(int64(utf8.RuneCountInString(s))), nil
+		}),
+		"byte_len": fastBuiltin("byte_len", 1, func(rt *Runtime, args []Value) (Value, error) {
+			s, err := asStr("byte_len", args[0])
+			if err != nil {
+				return nil, err
+			}
+			return boxInt(int64(len(s))), nil
+		}),
+		"is_empty": fastBuiltin("is_empty", 1, func(rt *Runtime, args []Value) (Value, error) {
+			s, err := asStr("is_empty", args[0])
+			if err != nil {
+				return nil, err
+			}
+			return boxBool(len(s) == 0), nil
+		}),
+		"upper": fastBuiltin("upper", 1, func(rt *Runtime, args []Value) (Value, error) {
+			s, err := asStr("upper", args[0])
+			if err != nil {
+				return nil, err
+			}
+			return StrVal{V: strings.ToUpper(s)}, nil
+		}),
+		"lower": fastBuiltin("lower", 1, func(rt *Runtime, args []Value) (Value, error) {
+			s, err := asStr("lower", args[0])
+			if err != nil {
+				return nil, err
+			}
+			return StrVal{V: strings.ToLower(s)}, nil
+		}),
+		"trim": fastBuiltin("trim", 1, func(rt *Runtime, args []Value) (Value, error) {
+			s, err := asStr("trim", args[0])
+			if err != nil {
+				return nil, err
+			}
+			return StrVal{V: strings.TrimSpace(s)}, nil
+		}),
+		"trim_prefix": fastBuiltin("trim_prefix", 2, func(rt *Runtime, args []Value) (Value, error) {
+			s, err := asStr("trim_prefix", args[0])
+			if err != nil {
+				return nil, err
+			}
+			pre, err := asStr("trim_prefix", args[1])
+			if err != nil {
+				return nil, err
+			}
+			return StrVal{V: strings.TrimPrefix(s, pre)}, nil
+		}),
+		"trim_suffix": fastBuiltin("trim_suffix", 2, func(rt *Runtime, args []Value) (Value, error) {
+			s, err := asStr("trim_suffix", args[0])
+			if err != nil {
+				return nil, err
+			}
+			suf, err := asStr("trim_suffix", args[1])
+			if err != nil {
+				return nil, err
+			}
+			return StrVal{V: strings.TrimSuffix(s, suf)}, nil
+		}),
+		"contains": fastBuiltin("contains", 2, func(rt *Runtime, args []Value) (Value, error) {
+			s, err := asStr("contains", args[0])
+			if err != nil {
+				return nil, err
+			}
+			sub, err := asStr("contains", args[1])
+			if err != nil {
+				return nil, err
+			}
+			return boxBool(strings.Contains(s, sub)), nil
+		}),
+		"starts_with": fastBuiltin("starts_with", 2, func(rt *Runtime, args []Value) (Value, error) {
+			s, err := asStr("starts_with", args[0])
+			if err != nil {
+				return nil, err
+			}
+			pre, err := asStr("starts_with", args[1])
+			if err != nil {
+				return nil, err
+			}
+			return boxBool(strings.HasPrefix(s, pre)), nil
+		}),
+		"ends_with": fastBuiltin("ends_with", 2, func(rt *Runtime, args []Value) (Value, error) {
+			s, err := asStr("ends_with", args[0])
+			if err != nil {
+				return nil, err
+			}
+			suf, err := asStr("ends_with", args[1])
+			if err != nil {
+				return nil, err
+			}
+			return boxBool(strings.HasSuffix(s, suf)), nil
+		}),
+		"split": fastBuiltin("split", 2, func(rt *Runtime, args []Value) (Value, error) {
+			s, err := asStr("split", args[0])
+			if err != nil {
+				return nil, err
+			}
+			sep, err := asStr("split", args[1])
+			if err != nil {
+				return nil, err
+			}
+			var parts []string
+			if sep == "" {
+				parts = strings.Fields(s)
 			} else {
-				out = append(out, el)
+				parts = strings.Split(s, sep)
 			}
-		}
-		return &ListVal{Elems: out}, true, nil
-
-	case "join":
-		if err := requireArgs("List", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		sep, ok := args[0].(StrVal)
-		if !ok {
-			return nil, true, fmt.Errorf("List:join(sep) expects Str, got %s", args[0].TypeName())
-		}
-		parts := make([]string, len(v.Elems))
-		for i, el := range v.Elems {
-			parts[i] = el.Display()
-		}
-		return StrVal{V: strings.Join(parts, sep.V)}, true, nil
-
-	case "zip":
-		if err := requireArgs("List", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		other, ok := args[0].(*ListVal)
-		if !ok {
-			return nil, true, fmt.Errorf("List:zip(other) expects List, got %s", args[0].TypeName())
-		}
-		n := len(v.Elems)
-		if len(other.Elems) < n {
-			n = len(other.Elems)
-		}
-		out := make([]Value, n)
-		for i := 0; i < n; i++ {
-			out[i] = &TupleVal{Elems: []Value{v.Elems[i], other.Elems[i]}}
-		}
-		return &ListVal{Elems: out}, true, nil
-
-	case "enumerate":
-		if err := requireArgs("List", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		out := make([]Value, len(v.Elems))
-		for i, el := range v.Elems {
-			out[i] = &TupleVal{Elems: []Value{IntVal{V: int64(i)}, el}}
-		}
-		return &ListVal{Elems: out}, true, nil
-
-	case "distinct":
-		if err := requireArgs("List", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		seen := make(map[string]struct{}, len(v.Elems))
-		out := make([]Value, 0, len(v.Elems))
-		for _, el := range v.Elems {
-			if k, ok := distinctKey(el); ok {
-				if _, dup := seen[k]; dup {
-					continue
-				}
-				seen[k] = struct{}{}
-				out = append(out, el)
-				continue
+			elems := make([]Value, len(parts))
+			for i, p := range parts {
+				elems[i] = StrVal{V: p}
 			}
-			dup := false
-			for _, prev := range out {
-				if prev.Equal(el) {
-					dup = true
-					break
-				}
+			return NewListVal(elems), nil
+		}),
+		"replace": fastBuiltin("replace", 3, func(rt *Runtime, args []Value) (Value, error) {
+			s, err := asStr("replace", args[0])
+			if err != nil {
+				return nil, err
 			}
-			if !dup {
-				out = append(out, el)
+			oldS, err := asStr("replace", args[1])
+			if err != nil {
+				return nil, err
 			}
-		}
-		return &ListVal{Elems: out}, true, nil
+			newS, err := asStr("replace", args[2])
+			if err != nil {
+				return nil, err
+			}
+			return StrVal{V: strings.ReplaceAll(s, oldS, newS)}, nil
+		}),
+		"slice": fastBuiltin("slice", 3, func(rt *Runtime, args []Value) (Value, error) {
+			s, err := asStr("slice", args[0])
+			if err != nil {
+				return nil, err
+			}
+			start, ok1 := args[1].(IntVal)
+			end, ok2 := args[2].(IntVal)
+			if !ok1 || !ok2 {
+				return nil, fmt.Errorf("str.slice(s, start, end): expects Int bounds")
+			}
+			runes := []rune(s)
+			lo, hi := clampSliceBounds(len(runes), start.V, end.V)
+			return StrVal{V: string(runes[lo:hi])}, nil
+		}),
+		"chars": fastBuiltin("chars", 1, func(rt *Runtime, args []Value) (Value, error) {
+			s, err := asStr("chars", args[0])
+			if err != nil {
+				return nil, err
+			}
+			runes := []rune(s)
+			elems := make([]Value, len(runes))
+			for i, r := range runes {
+				elems[i] = StrVal{V: string(r)}
+			}
+			return NewListVal(elems), nil
+		}),
+		"index_of": fastBuiltin("index_of", 2, func(rt *Runtime, args []Value) (Value, error) {
+			s, err := asStr("index_of", args[0])
+			if err != nil {
+				return nil, err
+			}
+			sub, err := asStr("index_of", args[1])
+			if err != nil {
+				return nil, err
+			}
+			byteIdx := strings.Index(s, sub)
+			if byteIdx < 0 {
+				return boxInt(-1), nil
+			}
+			return boxInt(int64(utf8.RuneCountInString(s[:byteIdx]))), nil
+		}),
+		"repeat": fastBuiltin("repeat", 2, func(rt *Runtime, args []Value) (Value, error) {
+			s, err := asStr("repeat", args[0])
+			if err != nil {
+				return nil, err
+			}
+			cnt, ok := args[1].(IntVal)
+			if !ok {
+				return nil, fmt.Errorf("str.repeat(s, n): count must be Int, got %s", args[1].TypeName())
+			}
+			if cnt.V < 0 {
+				return nil, fmt.Errorf("str.repeat(s, n): count cannot be negative (%d)", cnt.V)
+			}
+			if cnt.V == 0 || s == "" {
+				return StrVal{V: ""}, nil
+			}
+			const maxRepeatBytes = 16 * 1024 * 1024
+			if int64(len(s)) > maxRepeatBytes/cnt.V {
+				return nil, fmt.Errorf("str.repeat: result exceeds max size")
+			}
+			return StrVal{V: strings.Repeat(s, int(cnt.V))}, nil
+		}),
 	}
-	return nil, false, nil
 }
 
-func evalTupleMethod(v *TupleVal, name string, args []Value) (Value, bool, error) {
-	switch name {
-	case "len":
-		if err := requireArgs("Tuple", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		return IntVal{V: int64(len(v.Elems))}, true, nil
-
-	case "get":
-		if err := requireArgs("Tuple", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		idxVal, ok := args[0].(IntVal)
+// builtinTupleModule exposes immutable Tuple operations as pure built-in defs (`tuple.*`).
+func builtinTupleModule() *BuiltinDef {
+	asTuple := func(name string, v Value) (*TupleVal, error) {
+		tv, ok := v.(*TupleVal)
 		if !ok {
-			return nil, true, fmt.Errorf("Tuple:get(i) index must be Int, got %s", args[0].TypeName())
+			return nil, fmt.Errorf("tuple.%s: expected Tuple, got %s", name, v.TypeName())
 		}
-		idx, inBounds := normalizeIndex(len(v.Elems), idxVal.V)
-		if !inBounds {
-			return nil, true, fmt.Errorf("Tuple:get(%d) out of range for tuple of length %d", idxVal.V, len(v.Elems))
-		}
-		return v.Elems[idx], true, nil
-
-	case "first":
-		if err := requireArgs("Tuple", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		if len(v.Elems) < 1 {
-			return nil, true, fmt.Errorf("Tuple:first() called on empty tuple")
-		}
-		return v.Elems[0], true, nil
-
-	case "second":
-		if err := requireArgs("Tuple", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		if len(v.Elems) < 2 {
-			return nil, true, fmt.Errorf("Tuple:second() called on tuple of length %d", len(v.Elems))
-		}
-		return v.Elems[1], true, nil
-
-	case "to_list":
-		if err := requireArgs("Tuple", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		out := make([]Value, len(v.Elems))
-		copy(out, v.Elems)
-		return &ListVal{Elems: out}, true, nil
+		return tv, nil
 	}
-	return nil, false, nil
+
+	return &BuiltinDef{
+		Name:       "tuple",
+		ParamCount: 0,
+		Nested: map[string]*BuiltinDef{
+			"len": fastBuiltin("len", 1, func(rt *Runtime, args []Value) (Value, error) {
+				tv, err := asTuple("len", args[0])
+				if err != nil {
+					return nil, err
+				}
+				return boxInt(int64(len(tv.Elems))), nil
+			}),
+			"get": fastBuiltin("get", 2, func(rt *Runtime, args []Value) (Value, error) {
+				tv, err := asTuple("get", args[0])
+				if err != nil {
+					return nil, err
+				}
+				idxVal, ok := args[1].(IntVal)
+				if !ok {
+					return nil, fmt.Errorf("tuple.get(t, i): index must be Int, got %s", args[1].TypeName())
+				}
+				idx, inBounds := normalizeIndex(len(tv.Elems), idxVal.V)
+				if !inBounds {
+					return nil, fmt.Errorf("tuple.get(%d) out of range for tuple of length %d", idxVal.V, len(tv.Elems))
+				}
+				return tv.Elems[idx], nil
+			}),
+			"first": fastBuiltin("first", 1, func(rt *Runtime, args []Value) (Value, error) {
+				tv, err := asTuple("first", args[0])
+				if err != nil {
+					return nil, err
+				}
+				if len(tv.Elems) < 1 {
+					return nil, fmt.Errorf("tuple.first: called on empty tuple")
+				}
+				return tv.Elems[0], nil
+			}),
+			"second": fastBuiltin("second", 1, func(rt *Runtime, args []Value) (Value, error) {
+				tv, err := asTuple("second", args[0])
+				if err != nil {
+					return nil, err
+				}
+				if len(tv.Elems) < 2 {
+					return nil, fmt.Errorf("tuple.second: called on tuple of length %d", len(tv.Elems))
+				}
+				return tv.Elems[1], nil
+			}),
+			"to_list": fastBuiltin("to_list", 1, func(rt *Runtime, args []Value) (Value, error) {
+				tv, err := asTuple("to_list", args[0])
+				if err != nil {
+					return nil, err
+				}
+				return NewListVal(tv.Elems), nil
+			}),
+		},
+	}
 }
 
-func evalRecordMethod(v *RecordVal, name string, args []Value) (Value, bool, error) {
-	switch name {
-	case "keys":
-		if err := requireArgs("Record", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		keys := v.SortedKeys()
-		elems := make([]Value, len(keys))
-		for i, k := range keys {
-			elems[i] = StrVal{V: k}
-		}
-		return &ListVal{Elems: elems}, true, nil
-
-	case "values":
-		if err := requireArgs("Record", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		keys := v.SortedKeys()
-		elems := make([]Value, len(keys))
-		for i, k := range keys {
-			elems[i] = v.Fields[k]
-		}
-		return &ListVal{Elems: elems}, true, nil
-
-	case "entries":
-		if err := requireArgs("Record", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		keys := v.SortedKeys()
-		elems := make([]Value, len(keys))
-		for i, k := range keys {
-			elems[i] = &TupleVal{Elems: []Value{StrVal{V: k}, v.Fields[k]}}
-		}
-		return &ListVal{Elems: elems}, true, nil
-
-	case "len":
-		if err := requireArgs("Record", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		return IntVal{V: int64(len(v.Fields))}, true, nil
-
-	case "is_empty":
-		if err := requireArgs("Record", name, args, 0); err != nil {
-			return nil, true, err
-		}
-		return BoolVal{V: len(v.Fields) == 0}, true, nil
-
-	case "has":
-		if err := requireArgs("Record", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		k, ok := args[0].(StrVal)
+// builtinFloatModule exposes Float operations as pure built-in defs (`float.*`).
+func builtinFloatModule() *BuiltinDef {
+	asFloat := func(name string, v Value) (float64, error) {
+		f, ok := numToFloat(v)
 		if !ok {
-			return nil, true, fmt.Errorf("Record:has(k) expects Str, got %s", args[0].TypeName())
+			return 0, fmt.Errorf("float.%s: expected Float or Int, got %s", name, v.TypeName())
 		}
-		_, exists := v.Fields[k.V]
-		return BoolVal{V: exists}, true, nil
-
-	case "get":
-		if err := requireArgs("Record", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		k, ok := args[0].(StrVal)
-		if !ok {
-			return nil, true, fmt.Errorf("Record:get(k) expects Str, got %s", args[0].TypeName())
-		}
-		val, exists := v.Fields[k.V]
-		if !exists {
-			return nil, true, fmt.Errorf("Record:get(%q): key not found", k.V)
-		}
-		return val, true, nil
-
-	case "get_or":
-		if err := requireArgs("Record", name, args, 2); err != nil {
-			return nil, true, err
-		}
-		k, ok := args[0].(StrVal)
-		if !ok {
-			return nil, true, fmt.Errorf("Record:get_or(k, def) expects Str key, got %s", args[0].TypeName())
-		}
-		val, exists := v.Fields[k.V]
-		if !exists {
-			return args[1], true, nil
-		}
-		return val, true, nil
-
-	case "set":
-		if err := requireArgs("Record", name, args, 2); err != nil {
-			return nil, true, err
-		}
-		k, ok := args[0].(StrVal)
-		if !ok {
-			return nil, true, fmt.Errorf("Record:set(k, v) expects Str key, got %s", args[0].TypeName())
-		}
-		next := make(map[string]Value, len(v.Fields)+1)
-		for ek, ev := range v.Fields {
-			next[ek] = ev
-		}
-		next[k.V] = args[1]
-		return &RecordVal{Fields: next}, true, nil
-
-	case "delete":
-		if err := requireArgs("Record", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		k, ok := args[0].(StrVal)
-		if !ok {
-			return nil, true, fmt.Errorf("Record:delete(k) expects Str key, got %s", args[0].TypeName())
-		}
-		next := make(map[string]Value, len(v.Fields))
-		for ek, ev := range v.Fields {
-			if ek == k.V {
-				continue
-			}
-			next[ek] = ev
-		}
-		return &RecordVal{Fields: next}, true, nil
-
-	case "merge":
-		if err := requireArgs("Record", name, args, 1); err != nil {
-			return nil, true, err
-		}
-		other, ok := args[0].(*RecordVal)
-		if !ok {
-			return nil, true, fmt.Errorf("Record:merge(other) expects Record, got %s", args[0].TypeName())
-		}
-		next := make(map[string]Value, len(v.Fields)+len(other.Fields))
-		for ek, ev := range v.Fields {
-			next[ek] = ev
-		}
-		for ek, ev := range other.Fields {
-			next[ek] = ev
-		}
-		return &RecordVal{Fields: next}, true, nil
+		return f, nil
 	}
-	return nil, false, nil
+
+	return &BuiltinDef{
+		Name:       "float",
+		ParamCount: 0,
+		Nested: map[string]*BuiltinDef{
+			"is_nan": fastBuiltin("is_nan", 1, func(rt *Runtime, args []Value) (Value, error) {
+				f, err := asFloat("is_nan", args[0])
+				if err != nil {
+					return nil, err
+				}
+				return boxBool(math.IsNaN(f)), nil
+			}),
+			"is_inf": fastBuiltin("is_inf", 1, func(rt *Runtime, args []Value) (Value, error) {
+				f, err := asFloat("is_inf", args[0])
+				if err != nil {
+					return nil, err
+				}
+				return boxBool(math.IsInf(f, 0)), nil
+			}),
+			"is_finite": fastBuiltin("is_finite", 1, func(rt *Runtime, args []Value) (Value, error) {
+				f, err := asFloat("is_finite", args[0])
+				if err != nil {
+					return nil, err
+				}
+				return boxBool(!math.IsNaN(f) && !math.IsInf(f, 0)), nil
+			}),
+			"abs": fastBuiltin("abs", 1, func(rt *Runtime, args []Value) (Value, error) {
+				f, err := asFloat("abs", args[0])
+				if err != nil {
+					return nil, err
+				}
+				return FloatVal{V: math.Abs(f)}, nil
+			}),
+			"neg": fastBuiltin("neg", 1, func(rt *Runtime, args []Value) (Value, error) {
+				f, err := asFloat("neg", args[0])
+				if err != nil {
+					return nil, err
+				}
+				return FloatVal{V: -f}, nil
+			}),
+			"sign": fastBuiltin("sign", 1, func(rt *Runtime, args []Value) (Value, error) {
+				f, err := asFloat("sign", args[0])
+				if err != nil {
+					return nil, err
+				}
+				if math.IsNaN(f) {
+					return FloatVal{V: math.NaN()}, nil
+				}
+				if f < 0 {
+					return boxInt(-1), nil
+				}
+				if f > 0 {
+					return boxInt(1), nil
+				}
+				return boxInt(0), nil
+			}),
+			"floor": fastBuiltin("floor", 1, func(rt *Runtime, args []Value) (Value, error) {
+				f, err := asFloat("floor", args[0])
+				if err != nil {
+					return nil, err
+				}
+				n, err := floatToInt64("float.floor", math.Floor(f))
+				if err != nil {
+					return nil, err
+				}
+				return boxInt(n), nil
+			}),
+			"ceil": fastBuiltin("ceil", 1, func(rt *Runtime, args []Value) (Value, error) {
+				f, err := asFloat("ceil", args[0])
+				if err != nil {
+					return nil, err
+				}
+				n, err := floatToInt64("float.ceil", math.Ceil(f))
+				if err != nil {
+					return nil, err
+				}
+				return boxInt(n), nil
+			}),
+			"round": fastBuiltin("round", 1, func(rt *Runtime, args []Value) (Value, error) {
+				f, err := asFloat("round", args[0])
+				if err != nil {
+					return nil, err
+				}
+				n, err := floatToInt64("float.round", math.Round(f))
+				if err != nil {
+					return nil, err
+				}
+				return boxInt(n), nil
+			}),
+			"sqrt": fastBuiltin("sqrt", 1, func(rt *Runtime, args []Value) (Value, error) {
+				f, err := asFloat("sqrt", args[0])
+				if err != nil {
+					return nil, err
+				}
+				if f < 0 {
+					return nil, fmt.Errorf("float.sqrt: cannot take sqrt of negative number %g", f)
+				}
+				return FloatVal{V: math.Sqrt(f)}, nil
+			}),
+			"pow": fastBuiltin("pow", 2, func(rt *Runtime, args []Value) (Value, error) {
+				a, err := asFloat("pow", args[0])
+				if err != nil {
+					return nil, err
+				}
+				b, err := asFloat("pow", args[1])
+				if err != nil {
+					return nil, err
+				}
+				return FloatVal{V: math.Pow(a, b)}, nil
+			}),
+			"clamp": fastBuiltin("clamp", 3, func(rt *Runtime, args []Value) (Value, error) {
+				x, err := asFloat("clamp", args[0])
+				if err != nil {
+					return nil, err
+				}
+				lo, err := asFloat("clamp", args[1])
+				if err != nil {
+					return nil, err
+				}
+				hi, err := asFloat("clamp", args[2])
+				if err != nil {
+					return nil, err
+				}
+				if lo > hi {
+					return nil, fmt.Errorf("float.clamp: lo (%g) > hi (%g)", lo, hi)
+				}
+				if x < lo {
+					return FloatVal{V: lo}, nil
+				}
+				if x > hi {
+					return FloatVal{V: hi}, nil
+				}
+				return FloatVal{V: x}, nil
+			}),
+			"min": fastBuiltin("min", 2, func(rt *Runtime, args []Value) (Value, error) {
+				a, err := asFloat("min", args[0])
+				if err != nil {
+					return nil, err
+				}
+				b, err := asFloat("min", args[1])
+				if err != nil {
+					return nil, err
+				}
+				return FloatVal{V: math.Min(a, b)}, nil
+			}),
+			"max": fastBuiltin("max", 2, func(rt *Runtime, args []Value) (Value, error) {
+				a, err := asFloat("max", args[0])
+				if err != nil {
+					return nil, err
+				}
+				b, err := asFloat("max", args[1])
+				if err != nil {
+					return nil, err
+				}
+				return FloatVal{V: math.Max(a, b)}, nil
+			}),
+		},
+	}
+}
+
+// builtinIntModule exposes Int operations as pure built-in defs (`int.*`).
+func builtinIntModule() *BuiltinDef {
+	asInt := func(name string, v Value) (int64, error) {
+		iv, ok := v.(IntVal)
+		if !ok {
+			return 0, fmt.Errorf("int.%s: expected Int, got %s", name, v.TypeName())
+		}
+		return iv.V, nil
+	}
+
+	return &BuiltinDef{
+		Name:       "int",
+		ParamCount: 0,
+		Nested: map[string]*BuiltinDef{
+			"is_even": fastBuiltin("is_even", 1, func(rt *Runtime, args []Value) (Value, error) {
+				n, err := asInt("is_even", args[0])
+				if err != nil {
+					return nil, err
+				}
+				return boxBool(n%2 == 0), nil
+			}),
+			"is_odd": fastBuiltin("is_odd", 1, func(rt *Runtime, args []Value) (Value, error) {
+				n, err := asInt("is_odd", args[0])
+				if err != nil {
+					return nil, err
+				}
+				return boxBool(n%2 != 0), nil
+			}),
+			"abs": fastBuiltin("abs", 1, func(rt *Runtime, args []Value) (Value, error) {
+				n, err := asInt("abs", args[0])
+				if err != nil {
+					return nil, err
+				}
+				if n == math.MinInt64 {
+					return nil, fmt.Errorf("int.abs: overflow for MinInt64")
+				}
+				if n < 0 {
+					return boxInt(-n), nil
+				}
+				return boxInt(n), nil
+			}),
+			"neg": fastBuiltin("neg", 1, func(rt *Runtime, args []Value) (Value, error) {
+				n, err := asInt("neg", args[0])
+				if err != nil {
+					return nil, err
+				}
+				return boxInt(-n), nil
+			}),
+			"sign": fastBuiltin("sign", 1, func(rt *Runtime, args []Value) (Value, error) {
+				n, err := asInt("sign", args[0])
+				if err != nil {
+					return nil, err
+				}
+				if n < 0 {
+					return boxInt(-1), nil
+				}
+				if n > 0 {
+					return boxInt(1), nil
+				}
+				return boxInt(0), nil
+			}),
+			"pow": fastBuiltin("pow", 2, func(rt *Runtime, args []Value) (Value, error) {
+				a, err := asInt("pow", args[0])
+				if err != nil {
+					return nil, err
+				}
+				b, err := asInt("pow", args[1])
+				if err != nil {
+					return nil, err
+				}
+				if b < 0 {
+					return FloatVal{V: math.Pow(float64(a), float64(b))}, nil
+				}
+				return boxInt(intPow(a, b)), nil
+			}),
+			"clamp": fastBuiltin("clamp", 3, func(rt *Runtime, args []Value) (Value, error) {
+				x, err := asInt("clamp", args[0])
+				if err != nil {
+					return nil, err
+				}
+				lo, err := asInt("clamp", args[1])
+				if err != nil {
+					return nil, err
+				}
+				hi, err := asInt("clamp", args[2])
+				if err != nil {
+					return nil, err
+				}
+				if lo > hi {
+					return nil, fmt.Errorf("int.clamp: lo (%d) > hi (%d)", lo, hi)
+				}
+				if x < lo {
+					return boxInt(lo), nil
+				}
+				if x > hi {
+					return boxInt(hi), nil
+				}
+				return boxInt(x), nil
+			}),
+			"min": fastBuiltin("min", 2, func(rt *Runtime, args []Value) (Value, error) {
+				a, err := asInt("min", args[0])
+				if err != nil {
+					return nil, err
+				}
+				b, err := asInt("min", args[1])
+				if err != nil {
+					return nil, err
+				}
+				if a < b {
+					return boxInt(a), nil
+				}
+				return boxInt(b), nil
+			}),
+			"max": fastBuiltin("max", 2, func(rt *Runtime, args []Value) (Value, error) {
+				a, err := asInt("max", args[0])
+				if err != nil {
+					return nil, err
+				}
+				b, err := asInt("max", args[1])
+				if err != nil {
+					return nil, err
+				}
+				if a > b {
+					return boxInt(a), nil
+				}
+				return boxInt(b), nil
+			}),
+		},
+	}
 }

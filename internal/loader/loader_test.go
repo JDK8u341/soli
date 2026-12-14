@@ -27,23 +27,23 @@ func TestLoaderDiamondAndIgnoreImportedEntry(t *testing.T) {
 
 	write("lib/base.soli", `
 def base {
-    fn val() { 40 }
+    def val() { 40 }
 }
 entry standalone base():
 `)
 	write("lib/a.soli", `
 import "./base.soli"
-def mod_a(using base;) { fn val() { base:val() + 1 } }
+def mod_a { def val() { base.val(): + 1 } }
 `)
 	write("lib/b.soli", `
 import "./base.soli"
-def mod_b(using base;) { fn val() { base:val() + 2 } }
+def mod_b { def val() { base.val(): + 2 } }
 `)
 	mainPath := write("cmd/main.soli", `
 import "../lib/a.soli"
 import "../lib/b.soli"
-def main(using mod_a; using mod_b;) {
-    fn : { mod_a:val() + mod_b:val() }
+def main {
+    mod_a.val(): + mod_b.val():
 }
 entry prod main():
 `)
@@ -76,8 +76,8 @@ entry prod main():
 
 func TestLoaderDetectsImportCycle(t *testing.T) {
 	dir := t.TempDir()
-	_ = os.WriteFile(filepath.Join(dir, "a.soli"), []byte("import \"./b.soli\"\ndef a { fn : { 1 } }\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(dir, "b.soli"), []byte("import \"./a.soli\"\ndef b { fn : { 2 } }\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "a.soli"), []byte("import \"./b.soli\"\ndef a { 1 }\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "b.soli"), []byte("import \"./a.soli\"\ndef b { 2 }\n"), 0o644)
 
 	_, err := loader.LoadFile(filepath.Join(dir, "a.soli"))
 	if err == nil || !strings.Contains(err.Error(), "import cycle") {

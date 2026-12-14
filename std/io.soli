@@ -1,0 +1,130 @@
+// High-level Pure Dialogue Streaming & File I/O Combinators built on `host` (`std/host.soli`).
+// Every callback is a `def` blueprint invoked as `cb(args...):` (0-arg `__getvalue__`).
+
+def io {
+    // Pure fold_chunks step commands (def data constructors).
+    def next(state)
+    def write(data, state)
+    def stop(value)
+    def err(code, msg)
+
+    def chunk_size() { 32768 }
+
+    def is_stdin_path(path) {
+        is_nil(path): || path == "" || path == "-"
+    }
+
+    def run_next(cmd_or_node) {
+        host.is_cmd(cmd_or_node): ? cmd_or_node : cmd_or_node:
+    }
+
+    def close_if_open(fd, cmd_or_node) {
+        is_nil(fd): ? run_next(cmd_or_node): : host.close_fd(fd, cmd_or_node)
+    }
+
+    def fail(code, msg) {
+        host.write_stderr(msg, host.exit(code))
+    }
+
+    def fail_close(fd, code, msg) {
+        close_if_open(fd, fail(code, msg):):
+    }
+
+    def finish(fd) {
+        close_if_open(fd, host.flush(host.done())):
+    }
+
+    def write_and_done(fd, data) {
+        host.write_stdout(data, finish(fd):)
+    }
+
+    def with_args(on_args) {
+        host.args(on_args)
+    }
+
+    // Acquire optional FD (`nil` for stdin) and trigger `on_ready(fd):` or `on_err(err_msg):`.
+    def with_input(path, on_err, on_ready) {
+        def on_opened(res) {
+            is(res, result.err): ? on_err(res.error): : on_ready(res.value):
+        }
+        using io.is_stdin_path(path): -> use_stdin
+        using on_ready(nil): -> use_stdin ? cmd
+        using host.open_read(path, on_opened) -> !use_stdin ? cmd
+        cmd
+    }
+
+    // Stream raw Bytes chunks from `fd` (or stdin if `fd` is nil).
+    // `on_chunk(state, chunk):` returns `io.next(st)`, `io.write(data, st)`, `io.stop(cmd)`, or `io.err(code, msg)`.
+    // On EOF, closes `fd` cleanly if open, then triggers `on_eof(state):`.
+    def fold_chunks(fd, size, state, on_chunk, on_eof) {
+        def at_eof { on_eof(state): }
+
+        def after_chunk(chunk) {
+            using on_chunk(state, chunk): -> step
+            if bytes.len(chunk): == 0 {
+                io.close_if_open(fd, at_eof):
+            } else if is(step, io.next): {
+                io.fold_chunks(fd, size, step.state, on_chunk, on_eof):
+            } else if is(step, io.write): {
+                bytes.is_empty(step.data):
+                    ? io.fold_chunks(fd, size, step.state, on_chunk, on_eof):
+                    : host.write_stdout(step.data, io.fold_chunks(fd, size, step.state, on_chunk, on_eof))
+            } else if is(step, io.err): {
+                io.fail_close(fd, step.code, step.msg):
+            } else {
+                io.close_if_open(fd, step.value):
+            }
+        }
+
+        host.read_source(fd, size, after_chunk):
+    }
+
+    // Open `path` (or stdin), stream chunks via `on_chunk(state, chunk):`, and auto-close on EOF or error.
+    def stream_file(path, size, init_state, on_chunk, on_eof, on_open_err) {
+        def on_ready(fd) {
+            io.fold_chunks(fd, size, init_state, on_chunk, on_eof):
+        }
+        io.with_input(path, on_open_err, on_ready):
+    }
+
+    // Stream newline-delimited lines from `path` (or stdin) with bounded chunk carry.
+    // `on_line(state, line_bytes):` returns updated `state`; at EOF triggers `on_eof(final_state):`.
+    def stream_lines(path, size, init_state, on_line, on_eof, on_open_err) {
+        def chunk_step(pair, chunk) {
+            def scan(chunk, n, pos, carry, st) {
+                using bytes.index_of(chunk, 0x0A, pos): -> nl
+                using bytes.slice(chunk, pos, nl >= 0 ? nl : n): -> seg
+                using bytes.is_empty(carry): ? seg : bytes.concat(carry, seg): -> raw
+                if pos >= n {
+                    (carry, st)
+                } else if nl >= 0 {
+                    scan(chunk, n, nl + 1, bytes.empty:, on_line(st, raw):):
+                } else {
+                    (raw, st)
+                }
+            }
+
+            io.next(scan(chunk, bytes.len(chunk):, 0, tuple.first(pair):, tuple.second(pair):):)
+        }
+
+        def eof_step(pair) {
+            on_eof(bytes.len(tuple.first(pair):): > 0 ? on_line(tuple.second(pair):, tuple.first(pair):): : tuple.second(pair):):
+        }
+
+        io.stream_file(path, size, (bytes.empty:, init_state), chunk_step, eof_step, on_open_err):
+    }
+
+    // Stream output in bounded batches via `format_slice(start, end): -> Bytes`, then run `after_cmd`.
+    def write_batches(total, batch_size, format_slice, after_cmd) {
+        def loop(i) {
+            using i + batch_size < total ? i + batch_size : total -> end
+            if i >= total {
+                io.run_next(after_cmd):
+            } else {
+                host.write_stdout(format_slice(i, end):, loop(end))
+            }
+        }
+
+        loop(0):
+    }
+}

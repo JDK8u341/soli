@@ -1,58 +1,58 @@
 // Pure Unicode-aware string utilities.
+// Primitive operations (`str.len`, `str.trim`, `str.split`, `str.slice`, etc.)
+// are attached as pure built-in nested defs on this module.
 
 def str {
-    def not_empty {
-        fn :(part) { !part:is_empty() }
+    def not_empty(part) { !str.is_empty(part): }
+
+    def join(sep, xs) { list.join(xs, sep): }
+
+    def lines(s) {
+        if str.is_empty(s): {
+            []
+        } else {
+            s |> str.replace("\r\n", "\n") |> str.trim_suffix("\n") |> str.split("\n")
+        }
     }
 
-    fn join(sep, xs) {
-        xs:join(sep)
+    def words(s) {
+        s |> str.replace("\r", " ") |> str.replace("\n", " ") |> str.replace("\t", " ") |> str.split(" ") |> filter(not_empty)
     }
 
-    fn lines(s) {
-        if s:is_empty() { return [] }
-        s:replace("\r\n", "\n"):trim_suffix("\n"):split("\n")
-    }
-
-    fn words(s) {
-        s:replace("\r", " "):replace("\n", " "):replace("\t", " "):split(" ") |> filter(not_empty)
-    }
-
-    fn is_blank(s) {
-        s:trim():is_empty()
+    def is_blank(s) {
+        s |> str.trim |> str.is_empty
     }
 
     def pad_left(s, width, ch)(
-        using width - s:len() -> need;
+        using width - str.len(s): -> need;
     ) {
-        fn : {
-            if need: <= 0 || ch:is_empty() { return s }
-            ch:repeat(need:):slice(0, need:) + s
+        if need <= 0 || str.is_empty(ch): {
+            s
+        } else {
+            str.slice(str.repeat(ch, need):, 0, need): + s
         }
     }
 
     def pad_right(s, width, ch)(
-        using width - s:len() -> need;
+        using width - str.len(s): -> need;
     ) {
-        fn : {
-            if need: <= 0 || ch:is_empty() { return s }
-            s + ch:repeat(need:):slice(0, need:)
+        if need <= 0 || str.is_empty(ch): {
+            s
+        } else {
+            s + str.slice(str.repeat(ch, need):, 0, need):
         }
     }
 
     def reverse(s)(
-        using s:chars():reverse():join("") -> rev;
+        using s |> str.chars |> list.reverse |> list.join("") -> rev;
     ) {
-        fn : { rev: }
+        rev
     }
 
     def capitalize(s)(
-        using s:slice(0, 1):upper()       -> first;
-        using s:slice(1, s:len()):lower() -> rest;
+        using s |> str.slice(0, 1) |> str.upper -> first;
+        using s |> str.slice(1, str.len(s):) |> str.lower -> rest;
     ) {
-        fn : {
-            if s:is_empty() { return "" }
-            first: + rest:
-        }
+        if str.is_empty(s): { "" } else { first + rest }
     }
 }

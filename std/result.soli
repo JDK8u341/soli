@@ -1,49 +1,14 @@
-// Pure Result helpers represented as immutable tagged records:
-//   ok(v)  -> #{ tag = "ok", value = v }
-//   err(e) -> #{ tag = "err", error = e }
+// Pure Result ADT built directly on `def` data constructors:
+//   result.ok(v) / result.err(e)
 
 def result {
-    fn ok(v) {
-        #{ tag = "ok", value = v }
-    }
+    def ok(value)
+    def err(error)
 
-    fn err(e) {
-        #{ tag = "err", error = e }
-    }
-
-    fn is_ok(r) {
-        r.tag == "ok"
-    }
-
-    fn is_err(r) {
-        r.tag == "err"
-    }
-
-    fn unwrap_or(r, fallback) {
-        if r.tag == "ok" { r.value } else { fallback }
-    }
-
-    fn map(r, f) {
-        if r.tag == "ok" {
-            #{ tag = "ok", value = f:(r.value) }
-        } else {
-            r
-        }
-    }
-
-    fn map_err(r, f) {
-        if r.tag == "err" {
-            #{ tag = "err", error = f:(r.error) }
-        } else {
-            r
-        }
-    }
-
-    fn and_then(r, f) {
-        if r.tag == "ok" {
-            f:(r.value)
-        } else {
-            r
-        }
-    }
+    def is_ok(r) { is(r, ok): }
+    def is_err(r) { is(r, err): }
+    def unwrap_or(r, fallback) { is(r, ok): ? r.value : fallback }
+    def map(r, f) { is(r, ok): ? ok(f(r.value):) : r }
+    def map_err(r, f) { is(r, err): ? err(f(r.error):) : r }
+    def and_then(r, f) { is(r, ok): ? f(r.value): : r }
 }

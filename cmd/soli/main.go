@@ -11,7 +11,7 @@ import (
 	"github.com/JDK8u341/soli/internal/loader"
 )
 
-const version = "0.1.0"
+const version = "0.4.0-pure"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -45,7 +45,7 @@ Usage:
 
 Examples:
   soli run examples/fib.soli --stats
-  soli run examples/di_mock.soli --entry test
+  soli run examples/outputs.soli --entry prod
   soli run script.soli -- arg1 arg2
   soli check examples/qsort.soli
 `, version)
@@ -124,13 +124,13 @@ func cmdRun(args []string) int {
 	}
 
 	if showStats {
-		fmt.Fprintf(os.Stderr, "\n[soli stats] elapsed=%s memo_hits=%d memo_misses=%d local_new=%d thunks_forced=%d effect_calls=%d\n",
+		fmt.Fprintf(os.Stderr, "\n[soli stats] elapsed=%s memo_hits=%d memo_misses=%d local_new=%d thunks_forced=%d dialogue_steps=%d\n",
 			elapsed.Round(time.Microsecond),
 			rt.Stats.MemoHits,
 			rt.Stats.MemoMisses,
 			rt.Stats.LocalNewNodes,
 			rt.Stats.ThunksForced,
-			rt.Stats.EffectCalls,
+			rt.Stats.DialogueSteps,
 		)
 	}
 	return 0

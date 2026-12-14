@@ -54,16 +54,14 @@ func TestIntegerLiterals(t *testing.T) {
 			}
 
 			// Verify end-to-end parser compatibility
-			prog, err := parser.Parse("def main { fn : { " + tc.src + " } }")
+			prog, err := parser.Parse("def main { " + tc.src + " }")
 			if err != nil {
 				t.Fatalf("parser.Parse(%q) failed: %v", tc.src, err)
 			}
 			def := prog.Decls[0].(*ast.DefDecl)
-			fn := def.Members[0].(*ast.FnDecl)
-			exprStmt := fn.Body.Stmts[0].(*ast.ExprStmt)
-			intLit, ok := exprStmt.Expr.(*ast.IntLit)
+			intLit, ok := def.Result.(*ast.IntLit)
 			if !ok {
-				t.Fatalf("expected *ast.IntLit, got %T", exprStmt.Expr)
+				t.Fatalf("expected *ast.IntLit, got %T", def.Result)
 			}
 			if intLit.Value != tc.wantVal {
 				t.Fatalf("parsed IntLit = %d, want %d", intLit.Value, tc.wantVal)
@@ -103,16 +101,14 @@ func TestFloatAndScientificLiterals(t *testing.T) {
 				t.Fatalf("Tokenize(%q).Literal = %q, want %q", tc.src, toks[0].Literal, tc.wantLit)
 			}
 
-			prog, err := parser.Parse("def main { fn : { " + tc.src + " } }")
+			prog, err := parser.Parse("def main { " + tc.src + " }")
 			if err != nil {
 				t.Fatalf("parser.Parse(%q) failed: %v", tc.src, err)
 			}
 			def := prog.Decls[0].(*ast.DefDecl)
-			fn := def.Members[0].(*ast.FnDecl)
-			exprStmt := fn.Body.Stmts[0].(*ast.ExprStmt)
-			fltLit, ok := exprStmt.Expr.(*ast.FloatLit)
+			fltLit, ok := def.Result.(*ast.FloatLit)
 			if !ok {
-				t.Fatalf("expected *ast.FloatLit, got %T", exprStmt.Expr)
+				t.Fatalf("expected *ast.FloatLit, got %T", def.Result)
 			}
 			if math.Abs(fltLit.Value-tc.wantVal) > 1e-12*math.Max(1, math.Abs(tc.wantVal)) {
 				t.Fatalf("parsed FloatLit = %g, want %g", fltLit.Value, tc.wantVal)
@@ -288,21 +284,30 @@ func TestStringInterpolationPreserved(t *testing.T) {
 	}
 }
 
-func TestNestedRecordAndBracesInInterpolation(t *testing.T) {
-	src := `"val={#{ x = 1e2 }.x}"`
+func TestNestedNamedCallAndBracesInInterpolation(t *testing.T) {
+	src := `"val={if true { pt(x = 1e2).x } else { 0 }}"`
 	toks, err := lexer.Tokenize(src)
 	if err != nil {
 		t.Fatalf("Tokenize error: %v", err)
 	}
 	wantTypes := []token.Type{
 		token.STR_HEAD,
-		token.HASH_LBRACE,
+		token.IF,
+		token.TRUE,
+		token.LBRACE,
+		token.IDENT,
+		token.LPAREN,
 		token.IDENT,
 		token.ASSIGN,
 		token.FLOAT,
-		token.RBRACE,
+		token.RPAREN,
 		token.DOT,
 		token.IDENT,
+		token.RBRACE,
+		token.ELSE,
+		token.LBRACE,
+		token.INT,
+		token.RBRACE,
 		token.STR_TAIL,
 		token.EOF,
 	}
@@ -322,7 +327,7 @@ func TestCommentsNewlinesAndOperators(t *testing.T) {
 def f(x)(using x |> g -> y;) {
     /* block
        comment */
-    fn : { y: == 0x10 && !false || true }
+    y: == 0x10 && !false || true
 }
 `
 	toks, err := lexer.Tokenize(src)
@@ -338,5 +343,25 @@ def f(x)(using x |> g -> y;) {
 	// Ensure block comment error is reported
 	if _, err := lexer.Tokenize("/* unclosed"); err == nil || !strings.Contains(err.Error(), "unterminated block comment") {
 		t.Fatalf("expected unterminated block comment error, got %v", err)
+	}
+}
+
+func TestTernaryAndSpaceBeforeTokens(t *testing.T) {
+	toks, err := lexer.Tokenize("cond ? a:m : b")
+	if err != nil {
+		t.Fatalf("Tokenize error: %v", err)
+	}
+	// cond, ?, a, :, m, :, b, EOF
+	if len(toks) != 8 {
+		t.Fatalf("got %d tokens: %v", len(toks), toks)
+	}
+	if toks[1].Type != token.QUESTION || !toks[1].SpaceBefore {
+		t.Fatalf("tok[1] = %+v, want QUESTION with SpaceBefore=true", toks[1])
+	}
+	if toks[3].Type != token.COLON || toks[3].SpaceBefore {
+		t.Fatalf("tok[3] = %+v, want COLON with SpaceBefore=false", toks[3])
+	}
+	if toks[5].Type != token.COLON || !toks[5].SpaceBefore {
+		t.Fatalf("tok[5] = %+v, want COLON with SpaceBefore=true", toks[5])
 	}
 }

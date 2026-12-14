@@ -7,95 +7,76 @@ type Program struct {
 	Decls []Decl
 }
 
-// Decl is a top-level declaration (DefDecl or EntryDecl).
+// Decl is a top-level declaration (ImportDecl, DefDecl, or EntryDecl).
 type Decl interface {
 	declNode()
 	Position() token.Pos
 }
 
-// Member is a declaration inside a def body (DefDecl, FnDecl, or StateDecl).
-type Member interface {
-	memberNode()
-	Position() token.Pos
-}
-
-// Stmt is a statement inside a block.
-type Stmt interface {
-	stmtNode()
-	Position() token.Pos
-}
-
-// Expr is an expression node.
+// Expr is a pure expression node.
 type Expr interface {
 	exprNode()
 	Position() token.Pos
 }
 
-// EffectOpDecl represents a single operation signature inside `effect Name { fn op(a, b) }`.
-type EffectOpDecl struct {
-	Pos    token.Pos
-	Name   string
-	Params []string
-}
-
-// EffectDecl represents a top-level algebraic effect type declaration:
-// `effect Name { fn op(args...) ... }` or nominal `effect Name`.
-type EffectDecl struct {
-	Pos  token.Pos
-	Name string
-	Ops  []*EffectOpDecl
-}
-
-func (*EffectDecl) declNode()           {}
-func (e *EffectDecl) Position() token.Pos { return e.Pos }
-
-// DefDecl represents `(memo | effect[E1, E2])? def Name(params)(using ...) { members }`.
+// DefDecl represents `memo? def Name(params [= defaults]?)(using ...)? ({ members... result? })?`.
 type DefDecl struct {
-	Pos     token.Pos
-	Effects []string
-	IsMemo  bool
-	Name    string
-	Params  []string
-	Usings  []*UsingItem
-	Members []Member
+	Pos           token.Pos
+	IsMemo        bool
+	Name          string
+	Params        []string
+	ParamDefaults []Expr // nil when no defaults; otherwise len == len(Params), nil entry means required
+	Usings        []*UsingItem
+	Members       []*DefDecl
+	Result        Expr // optional trailing expression (anonymous lazy `using` output for `:`)
 }
 
-func (d *DefDecl) HasEffects() bool { return len(d.Effects) > 0 }
-
-func (*DefDecl) declNode()           {}
-func (*DefDecl) memberNode()         {}
+func (*DefDecl) declNode()             {}
 func (d *DefDecl) Position() token.Pos { return d.Pos }
 
-// UsingItem represents `using new? expr (-> pattern)?;?`.
-type UsingItem struct {
+// UsingPattern represents a concrete binding target (`name` or `(n1, n2, ...)`).
+type UsingPattern struct {
 	Pos     token.Pos
-	IsNew   bool
-	Expr    Expr
 	Names   []string
 	IsTuple bool
 }
 
-// FnDecl represents `fn name(params) { ... }` or `fn :(params) { ... }`.
-type FnDecl struct {
-	Pos       token.Pos
-	Name      string
-	IsDefault bool
-	Params    []string
-	Body      *Block
+// UsingTarget represents the RHS of `using ... -> ...`:
+// either an unconditional Pattern leaf, or `Cond ? ThenTarget (: ElseTarget)?`.
+type UsingTarget struct {
+	Pos        token.Pos
+	Cond       Expr          // nil if Pattern leaf
+	Pattern    *UsingPattern // non-nil when Cond == nil
+	ThenTarget *UsingTarget  // non-nil when Cond != nil
+	ElseTarget *UsingTarget  // optional when Cond != nil (`cond?b` has nil ElseTarget)
 }
 
-func (*FnDecl) memberNode()         {}
-func (f *FnDecl) Position() token.Pos { return f.Pos }
-
-// StateDecl represents `state name = expr` inside an `effect def`.
-type StateDecl struct {
-	Pos  token.Pos
-	Name string
-	Init Expr
+// CollectNames appends all target variable names bound anywhere in t.
+func (t *UsingTarget) CollectNames(out []string) []string {
+	if t == nil {
+		return out
+	}
+	if t.Pattern != nil {
+		return append(out, t.Pattern.Names...)
+	}
+	out = t.ThenTarget.CollectNames(out)
+	return t.ElseTarget.CollectNames(out)
 }
 
-func (*StateDecl) memberNode()         {}
-func (s *StateDecl) Position() token.Pos { return s.Pos }
+// UsingItem represents `using expr -> target;?`.
+type UsingItem struct {
+	Pos    token.Pos
+	Expr   Expr
+	Target *UsingTarget
+}
+
+// TargetNames returns every slot name targeted by this using rule.
+func (u *UsingItem) TargetNames() []string {
+	if u == nil || u.Target == nil {
+		return nil
+	}
+	return u.Target.CollectNames(nil)
+}
 
 // ImportDecl represents `import "rel/path.soli"`.
 type ImportDecl struct {
@@ -103,73 +84,18 @@ type ImportDecl struct {
 	Path string
 }
 
-func (*ImportDecl) declNode()           {}
+func (*ImportDecl) declNode()             {}
 func (i *ImportDecl) Position() token.Pos { return i.Pos }
 
-// EntryDecl represents `entry name? Target(k = v, ...):`.
+// EntryDecl represents `entry name? expr`.
 type EntryDecl struct {
-	Pos    token.Pos
-	Name   string
-	Target string
-	Wiring []*WiringItem
-}
-
-func (*EntryDecl) declNode()           {}
-func (e *EntryDecl) Position() token.Pos { return e.Pos }
-
-// WiringItem represents `key = expr` in an entry declaration.
-type WiringItem struct {
-	Pos   token.Pos
-	Key   string
-	Value Expr
-}
-
-// Block represents `{ stmt* }`.
-type Block struct {
-	Pos   token.Pos
-	Stmts []Stmt
-}
-
-func (*Block) exprNode()           {}
-func (b *Block) Position() token.Pos { return b.Pos }
-
-// ReturnStmt represents `return expr?`.
-type ReturnStmt struct {
-	Pos   token.Pos
-	Value Expr
-}
-
-func (*ReturnStmt) stmtNode()           {}
-func (r *ReturnStmt) Position() token.Pos { return r.Pos }
-
-// AssignStmt represents `ident = expr` (state or local var mutation).
-type AssignStmt struct {
-	Pos    token.Pos
-	Target string
-	Value  Expr
-}
-
-func (*AssignStmt) stmtNode()           {}
-func (a *AssignStmt) Position() token.Pos { return a.Pos }
-
-// LetStmt represents `let name = expr` (immutable local binding).
-type LetStmt struct {
-	Pos   token.Pos
-	Name  string
-	Value Expr
-}
-
-func (*LetStmt) stmtNode()           {}
-func (l *LetStmt) Position() token.Pos { return l.Pos }
-
-// ExprStmt wraps an expression as a statement.
-type ExprStmt struct {
 	Pos  token.Pos
+	Name string
 	Expr Expr
 }
 
-func (*ExprStmt) stmtNode()           {}
-func (e *ExprStmt) Position() token.Pos { return e.Pos }
+func (*EntryDecl) declNode()             {}
+func (e *EntryDecl) Position() token.Pos { return e.Pos }
 
 // --- Expressions ---
 
@@ -178,7 +104,7 @@ type IntLit struct {
 	Value int64
 }
 
-func (*IntLit) exprNode()           {}
+func (*IntLit) exprNode()             {}
 func (i *IntLit) Position() token.Pos { return i.Pos }
 
 type FloatLit struct {
@@ -186,7 +112,7 @@ type FloatLit struct {
 	Value float64
 }
 
-func (*FloatLit) exprNode()           {}
+func (*FloatLit) exprNode()             {}
 func (f *FloatLit) Position() token.Pos { return f.Pos }
 
 type BoolLit struct {
@@ -194,7 +120,7 @@ type BoolLit struct {
 	Value bool
 }
 
-func (*BoolLit) exprNode()           {}
+func (*BoolLit) exprNode()             {}
 func (b *BoolLit) Position() token.Pos { return b.Pos }
 
 type StrLit struct {
@@ -202,14 +128,14 @@ type StrLit struct {
 	Value string
 }
 
-func (*StrLit) exprNode()           {}
+func (*StrLit) exprNode()             {}
 func (s *StrLit) Position() token.Pos { return s.Pos }
 
 type NilLit struct {
 	Pos token.Pos
 }
 
-func (*NilLit) exprNode()           {}
+func (*NilLit) exprNode()             {}
 func (n *NilLit) Position() token.Pos { return n.Pos }
 
 // InterpPart is either literal text (Expr == nil) or an embedded expression.
@@ -224,7 +150,7 @@ type InterpStr struct {
 	Parts []InterpPart
 }
 
-func (*InterpStr) exprNode()           {}
+func (*InterpStr) exprNode()             {}
 func (s *InterpStr) Position() token.Pos { return s.Pos }
 
 type Ident struct {
@@ -232,7 +158,7 @@ type Ident struct {
 	Name string
 }
 
-func (*Ident) exprNode()           {}
+func (*Ident) exprNode()             {}
 func (i *Ident) Position() token.Pos { return i.Pos }
 
 type ListLit struct {
@@ -240,7 +166,7 @@ type ListLit struct {
 	Elems []Expr
 }
 
-func (*ListLit) exprNode()           {}
+func (*ListLit) exprNode()             {}
 func (l *ListLit) Position() token.Pos { return l.Pos }
 
 type TupleLit struct {
@@ -248,31 +174,15 @@ type TupleLit struct {
 	Elems []Expr
 }
 
-func (*TupleLit) exprNode()           {}
+func (*TupleLit) exprNode()             {}
 func (t *TupleLit) Position() token.Pos { return t.Pos }
 
-type RecordField struct {
+// NamedArg represents `name = expr` in a call or copy-update argument list.
+type NamedArg struct {
 	Pos   token.Pos
-	Key   string
+	Name  string
 	Value Expr
 }
-
-type RecordLit struct {
-	Pos    token.Pos
-	Fields []RecordField
-}
-
-func (*RecordLit) exprNode()           {}
-func (r *RecordLit) Position() token.Pos { return r.Pos }
-
-type RecordUpdate struct {
-	Pos    token.Pos
-	Base   Expr
-	Fields []RecordField
-}
-
-func (*RecordUpdate) exprNode()           {}
-func (r *RecordUpdate) Position() token.Pos { return r.Pos }
 
 type UnaryExpr struct {
 	Pos   token.Pos
@@ -280,7 +190,7 @@ type UnaryExpr struct {
 	Right Expr
 }
 
-func (*UnaryExpr) exprNode()           {}
+func (*UnaryExpr) exprNode()             {}
 func (u *UnaryExpr) Position() token.Pos { return u.Pos }
 
 type BinaryExpr struct {
@@ -290,118 +200,56 @@ type BinaryExpr struct {
 	Right Expr
 }
 
-func (*BinaryExpr) exprNode()           {}
+func (*BinaryExpr) exprNode()             {}
 func (b *BinaryExpr) Position() token.Pos { return b.Pos }
 
-// PipeExpr represents `Left |> Right`, desugaring semantically to `(Right):(Left)`.
+// PipeExpr represents `Left |> Right`, passing Left as the first argument to Right and triggering `:`.
 type PipeExpr struct {
 	Pos   token.Pos
 	Left  Expr
 	Right Expr
 }
 
-func (*PipeExpr) exprNode()           {}
+func (*PipeExpr) exprNode()             {}
 func (p *PipeExpr) Position() token.Pos { return p.Pos }
 
-// NewExpr represents `new Expr` (local non-global instantiation).
-type NewExpr struct {
-	Pos  token.Pos
-	Expr Expr
-}
-
-func (*NewExpr) exprNode()           {}
-func (n *NewExpr) Position() token.Pos { return n.Pos }
-
-// IfExpr represents `if Cond { Then } (else Else)?`.
+// IfExpr represents `if Cond { Then } else (IfExpr | { Else })`.
 type IfExpr struct {
 	Pos  token.Pos
 	Cond Expr
-	Then *Block
-	Else Expr // *Block, *IfExpr, or nil
+	Then Expr
+	Else Expr // non-nil pure Expr (possibly nested *IfExpr)
 }
 
-func (*IfExpr) exprNode()           {}
+func (*IfExpr) exprNode()             {}
 func (i *IfExpr) Position() token.Pos { return i.Pos }
 
-// CallExpr represents `Callee(Args...)` (parameterized def instantiation).
+// CallExpr represents `Callee(Args..., NamedArgs...)` (def instantiation or Node copy-update).
 type CallExpr struct {
-	Pos    token.Pos
-	Callee Expr
-	Args   []Expr
+	Pos       token.Pos
+	Callee    Expr
+	Args      []Expr
+	NamedArgs []NamedArg
 }
 
-func (*CallExpr) exprNode()           {}
+func (*CallExpr) exprNode()             {}
 func (c *CallExpr) Position() token.Pos { return c.Pos }
 
-// FieldExpr represents `Object.Field` (record field lookup).
+// FieldExpr represents `Object.Field` (parameter field, lazy using slot, or nested def lookup).
 type FieldExpr struct {
 	Pos    token.Pos
 	Object Expr
 	Field  string
 }
 
-func (*FieldExpr) exprNode()           {}
+func (*FieldExpr) exprNode()             {}
 func (f *FieldExpr) Position() token.Pos { return f.Pos }
 
-// TriggerExpr represents `Target:` or `Target:(Args...)`.
+// TriggerExpr represents `Target:` (0-arg `__getvalue__` trigger).
 type TriggerExpr struct {
 	Pos    token.Pos
 	Target Expr
-	Args   []Expr
 }
 
-func (*TriggerExpr) exprNode()           {}
+func (*TriggerExpr) exprNode()             {}
 func (t *TriggerExpr) Position() token.Pos { return t.Pos }
-
-// MemberExpr represents `Target:Name` or `Target:Name(Args...)`.
-type MemberExpr struct {
-	Pos     token.Pos
-	Target  Expr
-	Name    string
-	Args    []Expr
-	HasCall bool
-}
-
-func (*MemberExpr) exprNode()           {}
-func (m *MemberExpr) Position() token.Pos { return m.Pos }
-
-// PerformExpr represents `perform Effect:op(args...)`.
-type PerformExpr struct {
-	Pos    token.Pos
-	Effect string
-	Op     string
-	Args   []Expr
-}
-
-func (*PerformExpr) exprNode()           {}
-func (p *PerformExpr) Position() token.Pos { return p.Pos }
-
-// HandleArm represents `Effect:op(params...) -> expr` inside `handle ... with { ... }`.
-type HandleArm struct {
-	Pos    token.Pos
-	Effect string
-	Op     string
-	Params []string
-	Body   Expr
-}
-
-// HandleExpr represents `handle { body } with { arms... (return(v) -> expr)? }`.
-type HandleExpr struct {
-	Pos        token.Pos
-	Body       *Block
-	Arms       []*HandleArm
-	ReturnVar  string
-	ReturnBody Expr
-}
-
-func (*HandleExpr) exprNode()           {}
-func (h *HandleExpr) Position() token.Pos { return h.Pos }
-
-// RunSTExpr represents `run_st { body }` which discharges the ST effect back to pure.
-type RunSTExpr struct {
-	Pos  token.Pos
-	Body *Block
-}
-
-func (*RunSTExpr) exprNode()           {}
-func (r *RunSTExpr) Position() token.Pos { return r.Pos }

@@ -1,0 +1,62 @@
+// Pure immutable string-keyed dictionary (`dict`) built on `def` + persistent List.
+// For static structs/ADTs use `def` directly; use `dict` only for dynamic runtime keys.
+
+def dict {
+    def table(pairs)
+
+    def empty() { table([]) }
+    def from_entries(pairs) { table(pairs) }
+    def len(d) { list.len(d.pairs): }
+    def is_empty(d) { list.is_empty(d.pairs): }
+    def entries(d) { d.pairs }
+
+    def find_idx(ps, n, i, k) {
+        using tuple.first(list.get(ps, i):): -> cur_k
+        if i >= n { -1 }
+        else if cur_k == k { i }
+        else { find_idx(ps, n, i + 1, k): }
+    }
+
+    def has(d, k) {
+        find_idx(d.pairs, list.len(d.pairs):, 0, k): >= 0
+    }
+
+    def get(d, k) {
+        using find_idx(d.pairs, list.len(d.pairs):, 0, k): -> idx
+        idx < 0 ? panic("dict.get: key not found: {k}"): : tuple.second(list.get(d.pairs, idx):):
+    }
+
+    def get_or(d, k, fallback) {
+        using find_idx(d.pairs, list.len(d.pairs):, 0, k): -> idx
+        idx < 0 ? fallback : tuple.second(list.get(d.pairs, idx):):
+    }
+
+    def set(d, k, v) {
+        using d.pairs -> ps
+        using find_idx(ps, list.len(ps):, 0, k): -> idx
+        idx >= 0 ? table(list.set(ps, idx, (k, v)):) : table(list.push(ps, (k, v)):)
+    }
+
+    def delete_loop(ps, n, i, k, acc) {
+        using list.get(ps, i): -> pair
+        if i >= n { table(acc) }
+        else { delete_loop(ps, n, i + 1, k, tuple.first(pair): == k ? acc : list.push(acc, pair):): }
+    }
+    def delete(d, k) { delete_loop(d.pairs, list.len(d.pairs):, 0, k, []): }
+
+    def merge_loop(acc, ps, n, i) {
+        using list.get(ps, i): -> pair
+        i >= n ? acc : merge_loop(dict.set(acc, tuple.first(pair):, tuple.second(pair):):, ps, n, i + 1):
+    }
+    def merge(d1, d2) { merge_loop(d1, d2.pairs, list.len(d2.pairs):, 0): }
+
+    def keys_loop(ps, n, i, acc) {
+        i >= n ? acc : keys_loop(ps, n, i + 1, list.push(acc, tuple.first(list.get(ps, i):):):):
+    }
+    def keys(d) { keys_loop(d.pairs, list.len(d.pairs):, 0, []): }
+
+    def values_loop(ps, n, i, acc) {
+        i >= n ? acc : values_loop(ps, n, i + 1, list.push(acc, tuple.second(list.get(ps, i):):):):
+    }
+    def values(d) { values_loop(d.pairs, list.len(d.pairs):, 0, []): }
+}

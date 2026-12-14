@@ -38,12 +38,10 @@ func TestExamples(t *testing.T) {
 		entry  string
 		expect string
 	}{
-		{"hello_cnt.soli", "prod", "hello world\n1\n"},
 		{"fib.soli", "prod", "fib(40) = 102334155\n"},
 		{"qsort.soli", "prod", "sorted = [1, 1, 2, 3, 4, 5, 6, 9]\n"},
 		{"nats.soli", "prod", "nats = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]\n"},
-		{"di_mock.soli", "prod", "[1] booting soli\n[2] graph ready\n"},
-		{"di_mock.soli", "test", ""},
+		{"outputs.soli", "prod", "42\n"},
 	}
 
 	for _, tc := range cases {
@@ -64,18 +62,14 @@ func TestExamples(t *testing.T) {
 	}
 }
 
-func TestUsingVsUsingNewMemoization(t *testing.T) {
+func TestMemoDefVsOrdinaryDef(t *testing.T) {
 	srcMemo := `
-memo def fib(n)(
-    using fib(n - 1) -> left;
-    using fib(n - 2) -> right;
-) {
-    fn : {
-        if n <= 1 { return n }
-        left: + right:
-    }
+memo def fib(n) {
+    using fib(n - 1) -> left
+    using fib(n - 2) -> right
+    if n <= 1 { n } else { left: + right: }
 }
-def main(using fib(20) -> ans;) { fn : { ans: } }
+def main { using fib(20) -> ans; ans: }
 entry main():
 `
 	_, rtMemo, valMemo := runSource(t, srcMemo, "")
@@ -86,33 +80,29 @@ entry main():
 		t.Fatalf("expected memo hits for `memo def fib(...)`, got 0")
 	}
 
-	srcNew := `
-def fib(n)(
-    using new fib(n - 1) -> left;
-    using new fib(n - 2) -> right;
-) {
-    fn : {
-        if n <= 1 { return n }
-        left: + right:
-    }
+	srcPlain := `
+def fib(n) {
+    using fib(n - 1) -> left
+    using fib(n - 2) -> right
+    if n <= 1 { n } else { left: + right: }
 }
-def main(using new fib(10) -> ans;) { fn : { ans: } }
+def main { using fib(10) -> ans; ans: }
 entry main():
 `
-	_, rtNew, valNew := runSource(t, srcNew, "")
-	if valNew.Display() != "55" {
-		t.Fatalf("fib(10) with new = %s, want 55", valNew.Display())
+	_, rtPlain, valPlain := runSource(t, srcPlain, "")
+	if valPlain.Display() != "55" {
+		t.Fatalf("fib(10) without memo = %s, want 55", valPlain.Display())
 	}
-	if rtNew.Stats.MemoHits != 0 || rtNew.Stats.LocalNewNodes == 0 {
-		t.Fatalf("expected 0 global memo hits and >0 local new nodes, got hits=%d new=%d", rtNew.Stats.MemoHits, rtNew.Stats.LocalNewNodes)
+	if rtPlain.Stats.MemoHits != 0 {
+		t.Fatalf("expected 0 global memo hits for non-memo parameterized def, got hits=%d", rtPlain.Stats.MemoHits)
 	}
 }
 
 func TestCycleDetection(t *testing.T) {
 	src := `
-def a(using b -> b;) { fn : { b: + 1 } }
-def b(using a -> a;) { fn : { a: + 1 } }
-def main(using a -> x;) { fn : { x: } }
+def a(using b -> b;) { b: + 1 }
+def b(using a -> a;) { a: + 1 }
+def main(using a -> x;) { x: }
 entry main():
 `
 	prog, err := parser.Parse(src)
@@ -133,136 +123,26 @@ entry main():
 	}
 }
 
-func TestExplicitEffectBoundaryRejected(t *testing.T) {
-	cases := []struct {
-		name string
-		src  string
-		want string
-	}{
-		{
-			name: "pure def using io",
-			src: `
-def bad(using io;) {
-    fn : { io:println("sneaky"): }
-}
-entry bad():
-`,
-			want: "explicit effect boundary violation",
-		},
-		{
-			name: "pure def with state",
-			src: `
-def bad {
-    state x = 1
-    fn : { x }
-}
-entry bad():
-`,
-			want: "cannot declare mutable state",
-		},
-		{
-			name: "pure def using user effect def",
-			src: `
-effect[State] def cnt {
-    state n = 0
-    fn : { n }
-}
-def bad(using cnt;) {
-    fn : { cnt: }
-}
-entry bad():
-`,
-			want: "explicit effect boundary violation",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			prog, err := parser.Parse(tc.src)
-			if err != nil {
-				t.Fatalf("parse error: %v", err)
-			}
-			err = checker.Check(prog)
-			if err == nil {
-				t.Fatalf("expected static check error containing %q, got nil", tc.want)
-			}
-			if !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("got error %q, want substring %q", err.Error(), tc.want)
-			}
-		})
-	}
-}
-
-func TestSharedSingletonAndMockCapture(t *testing.T) {
-	src := `
-effect[State] def cnt {
-    state n = 0
-    fn add() { n = n + 1 }
-    fn :     { n }
-}
-
-effect[State] def svc_a(using cnt;) {
-    fn bump() { cnt:add() }
-}
-
-effect[State] def svc_b(using cnt;) {
-    fn bump() { cnt:add() }
-}
-
-effect[State] def mock_io {
-    state captured = []
-    effect[State] def println(v)(using v |> to_str -> s;) {
-        fn : { captured = captured:push(s:) }
-    }
-    fn captured() { captured }
-}
-
-effect[IO, State] def main(
-    using io;
-    using svc_a;
-    using svc_b;
-    using cnt;
-    using mock_io;
-) {
-    fn : {
-        svc_a:bump()
-        svc_b:bump()
-        io:println("total={cnt:}"):
-        mock_io:captured()
-    }
-}
-
-entry test main(io = mock_io, cnt = new cnt):
-`
-	out, _, val := runSource(t, src, "test")
-	if out != "" {
-		t.Fatalf("expected mock_io to swallow stdout, got %q", out)
-	}
-	if val.Display() != `["total=2"]` {
-		t.Fatalf("expected captured logs [\"total=2\"], got %s", val.Display())
-	}
-}
-
-func TestRecordsPipesAndHigherOrder(t *testing.T) {
+func TestDefDataConstructorsPipesAndHigherOrder(t *testing.T) {
 	pureSrc := `
-def add(k) { fn :(x) { x + k } }
-def is_even { fn :(x) { x % 2 == 0 } }
-def sum_op { fn :(acc, x) { acc + x } }
+def add(k) {
+    def apply(x) { x + k }
+    apply
+}
+def is_even(x) { x % 2 == 0 }
+def sum_op(acc, x) { acc + x }
+def Report(name, total, ver = 0)
 
-def pipeline(
-    using range:(1, 7) |> filter(is_even) |> map(add(10)) |> fold(0, sum_op) -> total;
-    using #{ name = "Soli", total = total: } -> r;
-    using r:#{ ver = 1 } -> r2;
-) {
-    fn : {
-        "{r2:.name} v{r2:.ver}: {r2:.total}"
-    }
+def pipeline {
+    using range(1, 7): |> filter(is_even) |> map(add(10):) |> fold(0, sum_op) -> total
+    using Report(name = "Soli", total = total) -> r
+    using r(ver = 1) -> r2
+    "{r2.name} v{r2.ver}: {r2.total}"
 }
 
 entry pipeline():
 `
 	_, _, val := runSource(t, pureSrc, "")
-	// Evens in 1..6 are [2, 4, 6]; +10 => [12, 14, 16]; sum = 42.
 	if val.Display() != "Soli v1: 42" {
 		t.Fatalf("got %q, want %q", val.Display(), "Soli v1: 42")
 	}
@@ -270,30 +150,24 @@ entry pipeline():
 
 func TestNestedDefLaziness(t *testing.T) {
 	src := `
-effect[State] def box {
-    state fired = 0
-    effect[State] def action(msg) {
-        fn : {
-            fired = fired + 1
-            msg
-        }
-    }
-    fn fired() { fired }
+def box {
+    def boom { panic("unforced nested def must not run"): }
+    def ok(v) { v * 2 }
 }
 
-effect[State] def main(using box;) {
-    fn : {
-        // Creating nested def node does NOT execute it until ':' is applied
-        box:action("unused")
-        box:action("used"):
-        box:fired()
-    }
+def main {
+    using box.boom -> unused_thunk
+    using box.ok(21) -> used
+    if false { unused_thunk: } else { used: }
 }
 
 entry main():
 `
-	_, _, val := runSource(t, src, "")
-	if val.Display() != "1" {
-		t.Fatalf("expected action to fire exactly once, got %s", val.Display())
+	_, rt, val := runSource(t, src, "")
+	if val.Display() != "42" {
+		t.Fatalf("expected 42, got %s", val.Display())
+	}
+	if rt.Stats.ThunksForced != 1 {
+		t.Fatalf("expected ThunksForced == 1, got %d", rt.Stats.ThunksForced)
 	}
 }

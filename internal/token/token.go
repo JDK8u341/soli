@@ -30,19 +30,19 @@ const (
 	STR_TAIL // }text"
 
 	// Operators and punctuation
-	COLON       // :
-	ARROW       // ->
-	PIPE        // |>
-	HASH_LBRACE // #{
-	LPAREN      // (
-	RPAREN      // )
-	LBRACE      // {
-	RBRACE      // }
-	LBRACK      // [
-	RBRACK      // ]
-	COMMA       // ,
-	SEMI        // ;
-	DOT         // .
+	COLON    // :
+	QUESTION // ?
+	ARROW    // ->
+	PIPE     // |>
+	LPAREN   // (
+	RPAREN   // )
+	LBRACE   // {
+	RBRACE   // }
+	LBRACK   // [
+	RBRACK   // ]
+	COMMA    // ,
+	SEMI     // ;
+	DOT      // .
 
 	PLUS    // +
 	MINUS   // -
@@ -50,13 +50,13 @@ const (
 	SLASH   // /
 	PERCENT // %
 
-	ASSIGN // =
-	EQ     // ==
-	NEQ    // !=
-	LT     // <
-	LTE    // <=
-	GT     // >
-	GTE    // >=
+	ASSIGN  // = (default parameters & named args / copy-update only)
+	EQ      // ==
+	NEQ     // !=
+	LT      // <
+	LTE     // <=
+	GT      // >
+	GTE     // >=
 	AND     // &&
 	OR      // ||
 	BANG    // !
@@ -68,24 +68,14 @@ const (
 	USHR    // >>>
 	TILDE   // ~
 
-	// Keywords
+	// Keywords (7)
+	IMPORT
 	DEF
 	MEMO
-	EFFECT
 	USING
-	NEW
-	FN
-	STATE
 	IF
 	ELSE
-	RETURN
 	ENTRY
-	LET
-	PERFORM
-	HANDLE
-	WITH
-	RUN_ST
-	IMPORT
 
 	// Reserved literals (3)
 	TRUE
@@ -94,71 +84,61 @@ const (
 )
 
 var typeNames = map[Type]string{
-	ILLEGAL:     "ILLEGAL",
-	EOF:         "EOF",
-	NEWLINE:     "NEWLINE",
-	IDENT:       "IDENT",
-	INT:         "INT",
-	FLOAT:       "FLOAT",
-	STRING:      "STRING",
-	STR_HEAD:    "STR_HEAD",
-	STR_MID:     "STR_MID",
-	STR_TAIL:    "STR_TAIL",
-	COLON:       ":",
-	ARROW:       "->",
-	PIPE:        "|>",
-	HASH_LBRACE: "#{",
-	LPAREN:      "(",
-	RPAREN:      ")",
-	LBRACE:      "{",
-	RBRACE:      "}",
-	LBRACK:      "[",
-	RBRACK:      "]",
-	COMMA:       ",",
-	SEMI:        ";",
-	DOT:         ".",
-	PLUS:        "+",
-	MINUS:       "-",
-	STAR:        "*",
-	SLASH:       "/",
-	PERCENT:     "%",
-	ASSIGN:      "=",
-	EQ:          "==",
-	NEQ:         "!=",
-	LT:          "<",
-	LTE:         "<=",
-	GT:          ">",
-	GTE:         ">=",
-	AND:         "&&",
-	OR:          "||",
-	BANG:        "!",
-	BIT_AND:     "&",
-	BIT_OR:      "|",
-	BIT_XOR:     "^",
-	SHL:         "<<",
-	SHR:         ">>",
-	USHR:        ">>>",
-	TILDE:       "~",
-	DEF:         "def",
-	MEMO:        "memo",
-	EFFECT:      "effect",
-	USING:       "using",
-	NEW:         "new",
-	FN:          "fn",
-	STATE:       "state",
-	IF:          "if",
-	ELSE:        "else",
-	RETURN:      "return",
-	ENTRY:       "entry",
-	LET:         "let",
-	PERFORM:     "perform",
-	HANDLE:      "handle",
-	WITH:        "with",
-	RUN_ST:      "run_st",
-	IMPORT:      "import",
-	TRUE:        "true",
-	FALSE:       "false",
-	NIL:         "nil",
+	ILLEGAL:  "ILLEGAL",
+	EOF:      "EOF",
+	NEWLINE:  "NEWLINE",
+	IDENT:    "IDENT",
+	INT:      "INT",
+	FLOAT:    "FLOAT",
+	STRING:   "STRING",
+	STR_HEAD: "STR_HEAD",
+	STR_MID:  "STR_MID",
+	STR_TAIL: "STR_TAIL",
+	COLON:    ":",
+	QUESTION: "?",
+	ARROW:    "->",
+	PIPE:     "|>",
+	LPAREN:   "(",
+	RPAREN:   ")",
+	LBRACE:   "{",
+	RBRACE:   "}",
+	LBRACK:   "[",
+	RBRACK:   "]",
+	COMMA:    ",",
+	SEMI:     ";",
+	DOT:      ".",
+	PLUS:     "+",
+	MINUS:    "-",
+	STAR:     "*",
+	SLASH:    "/",
+	PERCENT:  "%",
+	ASSIGN:   "=",
+	EQ:       "==",
+	NEQ:      "!=",
+	LT:       "<",
+	LTE:      "<=",
+	GT:       ">",
+	GTE:      ">=",
+	AND:      "&&",
+	OR:       "||",
+	BANG:     "!",
+	BIT_AND:  "&",
+	BIT_OR:   "|",
+	BIT_XOR:  "^",
+	SHL:      "<<",
+	SHR:      ">>",
+	USHR:     ">>>",
+	TILDE:    "~",
+	IMPORT:   "import",
+	DEF:      "def",
+	MEMO:     "memo",
+	USING:    "using",
+	IF:       "if",
+	ELSE:     "else",
+	ENTRY:    "entry",
+	TRUE:  "true",
+	FALSE: "false",
+	NIL:   "nil",
 }
 
 func (t Type) String() string {
@@ -169,26 +149,16 @@ func (t Type) String() string {
 }
 
 var keywords = map[string]Type{
-	"def":     DEF,
-	"memo":    MEMO,
-	"effect":  EFFECT,
-	"using":   USING,
-	"new":     NEW,
-	"fn":      FN,
-	"state":   STATE,
-	"if":      IF,
-	"else":    ELSE,
-	"return":  RETURN,
-	"entry":   ENTRY,
-	"let":     LET,
-	"perform": PERFORM,
-	"handle":  HANDLE,
-	"with":    WITH,
-	"run_st":  RUN_ST,
-	"import":  IMPORT,
-	"true":    TRUE,
-	"false":   FALSE,
-	"nil":     NIL,
+	"import": IMPORT,
+	"def":    DEF,
+	"memo":   MEMO,
+	"using":  USING,
+	"if":     IF,
+	"else":   ELSE,
+	"entry":  ENTRY,
+	"true":   TRUE,
+	"false":  FALSE,
+	"nil":    NIL,
 }
 
 // LookupIdent returns the keyword token type or IDENT.
@@ -201,9 +171,10 @@ func LookupIdent(ident string) Type {
 
 // Token represents a single lexical token.
 type Token struct {
-	Type    Type
-	Literal string
-	Pos     Pos
+	Type        Type
+	Literal     string
+	Pos         Pos
+	SpaceBefore bool
 }
 
 func (t Token) String() string {

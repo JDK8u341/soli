@@ -13,71 +13,58 @@ import (
 	"github.com/JDK8u341/soli/internal/parser"
 )
 
-func TestBytesAndBitwiseAndTCOAndRunST(t *testing.T) {
+func TestBytesBitwisePureTCOAndRope(t *testing.T) {
 	src := `
-def helper {
-    fn hash_sample(bs) {
-        let h0 = 0xcbf29ce484222325
-        let h1 = (h0 ^ bs:get(0)) * 0x100000001b3
-        let h2 = h1 ^ (h1 >>> 33)
-        let mask = (~0) & 0xff
-        (h2 & mask) | (1 << 4)
-    }
+def CheckRes(len_ok, nul_ok, neg_ok, idx_ok, slice_ok, pair, hash_mix, lead)
 
-    // Pure function using run_st + TCO recursion (zero IO/effect leakage!).
-    fn build_odd_digits(limit) {
-        run_st {
-            let bb = st:bytes(16):
-            self:step(1, limit, 0, bb)
-        }
-    }
-
-    fn step(i, limit, sum, bb) {
-        if i > limit {
-            return (sum, bb:to_bytes():to_str())
-        }
-        if i % 2 == 0 {
-            return self:step(i + 1, limit, sum, bb)
-        }
-        bb:push_byte(0x30 + i)
-        self:step(i + 1, limit, sum + i, bb)
-    }
-}
-
-effect[IO] def main(
-    using io;
-    using helper;
+def helper(
+    using bytes.from_list([0x41, 0x00, 0xFF, 0x0A, 0x42]): -> raw;
+    using (0xcbf29ce484222325 ^ bytes.get(raw, 0):) * 0x100000001b3 -> h1;
+    using h1 ^ (h1 >>> 33) -> h2;
+    using (~0) & 0xff -> mask;
 ) {
-    fn : {
-        let raw = bytes_from_list:([0x41, 0x00, 0xFF, 0x0A, 0x42])
-        assert:(raw:len() == 5, "bytes len")
-        assert:(raw:get(1) == 0, "nul byte")
-        assert:(raw:get(-1) == 0x42, "neg index")
-        assert:(raw:index_of(0x0A, 0) == 3, "index_of lf")
-        assert:(raw:slice(0, 2):to_list() == [0x41, 0x00], "slice")
-
-        let pair = helper:build_odd_digits(7)
-        assert:(pair:first() == 16, "1+3+5+7")
-        assert:(pair:second() == "1357", "run_st bytebuf push")
-        let _ = helper:hash_sample(raw)
-        io:write_bytes(raw:slice(0, 1)):
-        io:flush():
-        pair:first()
+    def step(i, limit, sum, bb) {
+        if i > limit {
+                (sum, bytes.to_str(bb):)
+            } else if i % 2 == 0 {
+                step(i + 1, limit, sum, bb):
+            } else {
+                step(i + 1, limit, sum + i, bytes.push_byte(bb, 0x30 + i):):
+            }
     }
+
+    CheckRes(
+            len_ok   = bytes.len(raw): == 5,
+            nul_ok   = bytes.get(raw, 1): == 0,
+            neg_ok   = bytes.get(raw, -1): == 0x42,
+            idx_ok   = bytes.index_of(raw, 0x0A, 0): == 3,
+            slice_ok = bytes.to_list(bytes.slice(raw, 0, 2):): == [0x41, 0x00],
+            pair     = self.step(1, 7, 0, bytes.empty:):,
+            hash_mix = (h2 & mask) | (1 << 4),
+            lead     = bytes.slice(raw, 0, 1):
+        )
 }
 
-entry prod main(io = io):
+def main(using helper -> res;) {
+    if (res:).len_ok && (res:).nul_ok && (res:).neg_ok && (res:).idx_ok && (res:).slice_ok {
+            host.write_stdout((res:).lead, host.done_val((res:).pair):)
+        } else {
+            panic("assertion failed"):
+        }
+}
+
+entry prod main():
 `
 	out, _, val := runSource(t, src, "prod")
 	if out != "A" {
 		t.Fatalf("stdout = %q, want %q", out, "A")
 	}
-	if val.Display() != "16" {
-		t.Fatalf("val = %s, want 16", val.Display())
+	if val.Display() != `(16, "1357")` {
+		t.Fatalf("val = %s, want (16, \"1357\")", val.Display())
 	}
 }
 
-func TestSysExitAndStreamingFSHandles(t *testing.T) {
+func TestDialogueExitAndStreamingFDs(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "sample.bin")
 	if err := os.WriteFile(fp, []byte("AB\x00CD\n"), 0o644); err != nil {
@@ -86,27 +73,26 @@ func TestSysExitAndStreamingFSHandles(t *testing.T) {
 	escapedPath := strings.ReplaceAll(fp, `\`, `\\`)
 
 	src := `
-effect[IO, FS, Sys] def main(
-    using io;
-    using fs;
-    using sys;
-) {
-    fn : {
-        let missing = fs:open_read("` + escapedPath + `.nope"):
-        assert:(missing.tag == "err", "missing returns err record")
-
-        let ok = fs:open_read("` + escapedPath + `"):
-        assert:(ok.tag == "ok", "existing returns ok record")
-        let fh = ok.value
-        let data = fh:read_bytes(1024)
-        fh:close()
-        assert:(fh:is_closed(), "deterministic close")
-        io:write_bytes(data):
-        sys:exit(2):
+def on_ok_open(res) {
+    def on_read(data) {
+        host.close_fd(res.value, host.write_stdout(data, host.exit(2)))
+    }
+    if !is(res, result.ok): {
+        host.fail(1, "expected ok open"):
+    } else {
+        host.read_fd(res.value, 1024, on_read)
     }
 }
 
-entry prod main(io = io, fs = fs, sys = sys):
+def on_miss_open(res) {
+    if !is(res, result.err): {
+        host.fail(1, "expected err on missing file"):
+    } else {
+        host.open_read("` + escapedPath + `", on_ok_open)
+    }
+}
+
+entry host.open_read("` + escapedPath + `.nope", on_miss_open)
 `
 	prog, err := parser.Parse(src)
 	if err != nil {
@@ -118,7 +104,7 @@ entry prod main(io = io, fs = fs, sys = sys):
 	rt := eval.New(prog)
 	var outBuf bytes.Buffer
 	rt.Stdout = &outBuf
-	_, err = rt.RunEntry("prod")
+	_, err = rt.RunEntry("")
 	var exitErr *eval.ExitError
 	if !errors.As(err, &exitErr) || exitErr.Code != 2 {
 		t.Fatalf("expected ExitError(2), got %v", err)
@@ -128,66 +114,18 @@ entry prod main(io = io, fs = fs, sys = sys):
 	}
 }
 
-func TestTypedEffectBoundaryChecks(t *testing.T) {
-	cases := []struct {
-		name string
-		src  string
-		want string
-	}{
-		{
-			name: "assign to immutable let rejected even with State effect",
-			src:  `effect[State] def e { fn : { let x = 1; x = 2 } } entry e():`,
-			want: "not a declared `state`",
-		},
-		{
-			name: "IO effect cannot call FS",
-			src:  `effect[IO] def e(using fs;) { fn : { fs:exists("x"): } } entry e():`,
-			want: "missing effect(s) [FS]",
-		},
-		{
-			name: "State effect cannot call IO",
-			src:  `effect[State] def e(using io;) { state n = 0; fn : { io:println(n): } } entry e():`,
-			want: "missing effect(s) [IO]",
-		},
-		{
-			name: "pure def using sys rejected",
-			src:  `def p(using sys;) { fn : { sys:exit(1): } } entry p():`,
-			want: "explicit effect boundary violation",
-		},
-		{
-			name: "pure def using st outside run_st rejected",
-			src:  `def p(using st;) { fn : { st:bytes(): } } entry p():`,
-			want: "missing effect(s) [ST]",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			prog, err := parser.Parse(tc.src)
-			if err != nil {
-				t.Fatalf("parse: %v", err)
-			}
-			err = checker.Check(prog)
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("got err %v, want substring %q", err, tc.want)
-			}
-		})
-	}
-}
-
 // Regression test for Bug #1 caught by wypn #01 mininl:
-// Pure helper `fn` methods with varying arguments MUST NOT leak unbounded entries into rt.Memo/callMemo.
-func TestPureFnMethodCallsDoNotLeakMemo(t *testing.T) {
+// Nested helper defs with varying arguments MUST NOT leak unbounded entries into rt.Memo.
+func TestNestedDefCallsDoNotLeakMemo(t *testing.T) {
 	src := `
 def fmt {
-    fn tag(n) { "line-{n}" }
-    fn loop(i, last) {
-        if i >= 5000 { return last }
-        self:loop(i + 1, self:tag(i))
+    def tag(n) { "line-{n}" }
+    def loop(i, last) {
+        if i >= 5000 { last } else { loop(i + 1, tag(i):): }
     }
 }
-def main(using fmt;) {
-    fn : { fmt:loop(0, "") }
+def main {
+    fmt.loop(0, ""):
 }
 entry prod main():
 `
@@ -202,37 +140,34 @@ entry prod main():
 
 func TestParseIntAndParseFloat(t *testing.T) {
 	src := `
-def check {
-    fn : {
-        let i1 = parse_int:("  -42\r\n")
-        assert:(i1:get("tag") == "ok" && i1:get("value") == -42, "parse_int str")
-        let i2 = parse_int:(bytes_from_str:("9223372036854775807"))
-        assert:(i2:get("tag") == "ok" && i2:get("value") == 0x7fffffffffffffff, "parse_int max i64 bytes")
-        let i3 = parse_int:("9223372036854775808")
-        assert:(i3:get("tag") == "err", "parse_int overflow")
-        let i4 = parse_int:("1_000")
-        assert:(i4:get("tag") == "err", "parse_int underscore rejected")
-        let i5 = parse_int:("")
-        assert:(i5:get("tag") == "err", "parse_int empty")
-        let i6 = parse_int:(123)
-        assert:(i6:get("tag") == "err", "parse_int wrong type")
-
-        let f1 = parse_float:("  -1.5e2 ")
-        assert:(f1:get("tag") == "ok" && f1:get("value") == -150.0, "parse_float sci")
-        let f2 = parse_float:(bytes_from_str:("NaN"))
-        assert:(f2:get("tag") == "ok" && f2:get("value"):is_nan(), "parse_float nan")
-        let f3 = parse_float:("-Inf")
-        assert:(f3:get("tag") == "ok" && f3:get("value"):is_inf(), "parse_float -inf")
-        let f4 = parse_float:("-0.0")
-        assert:(f4:get("tag") == "ok" && f4:get("value") == 0.0, "parse_float -0.0")
-        let f5 = parse_float:("0x1.fp3")
-        assert:(f5:get("tag") == "err", "parse_float hex float rejected")
-        let f6 = parse_float:("1_0.5")
-        assert:(f6:get("tag") == "err", "parse_float underscore rejected")
-        let f7 = parse_float:("nope")
-        assert:(f7:get("tag") == "err", "parse_float garbage")
-        true
-    }
+def check(
+    using parse_int("  -42\r\n"):                       -> i1;
+    using parse_int(bytes.from_str("9223372036854775807"):): -> i2;
+    using parse_int("9223372036854775808"):             -> i3;
+    using parse_int("1_000"):                           -> i4;
+    using parse_int(""):                                -> i5;
+    using parse_int(123):                               -> i6;
+    using parse_float("  -1.5e2 "):                     -> f1;
+    using parse_float(bytes.from_str("NaN"):):          -> f2;
+    using parse_float("-Inf"):                          -> f3;
+    using parse_float("-0.0"):                          -> f4;
+    using parse_float("0x1.fp3"):                       -> f5;
+    using parse_float("1_0.5"):                         -> f6;
+    using parse_float("nope"):                          -> f7;
+) {
+    is(i1, result.ok): && i1.value == -42 &&
+        is(i2, result.ok): && i2.value == 0x7fffffffffffffff &&
+        is(i3, result.err): &&
+        is(i4, result.err): &&
+        is(i5, result.err): &&
+        is(i6, result.err): &&
+        is(f1, result.ok): && f1.value == -150.0 &&
+        is(f2, result.ok): && float.is_nan(f2.value): &&
+        is(f3, result.ok): && float.is_inf(f3.value): &&
+        is(f4, result.ok): && f4.value == 0.0 &&
+        is(f5, result.err): &&
+        is(f6, result.err): &&
+        is(f7, result.err):
 }
 entry prod check():
 `
@@ -244,20 +179,18 @@ entry prod check():
 
 func TestBytesIndexOfAny(t *testing.T) {
 	src := `
-def check {
-    fn : {
-        let hay = bytes_from_list:([0x41, 0xFF, 0x00, 0x2C, 0x22, 0x0A, 0x80])
-        let stops = bytes_from_list:([0x2C, 0x22, 0x0D, 0x0A])
-        assert:(hay:index_of_any(stops, 0) == 3, "first csv stop")
-        assert:(hay:index_of_any(stops, 4) == 4, "quote at 4")
-        assert:(hay:index_of_any(stops, 5) == 5, "lf at 5")
-        assert:(hay:index_of_any(stops, 6) == -1, "no stop after 5")
-        assert:(hay:index_of_any(bytes_from_list:([0xFF, 0x80]), 0) == 1, "high byte 0xFF")
-        assert:(hay:index_of_any(bytes_from_list:([0xFF, 0x80]), 2) == 6, "high byte 0x80")
-        assert:(hay:index_of_any(bytes_empty:(), 0) == -1, "empty needle")
-        assert:(hay:index_of_any(stops, 100) == -1, "from past len")
-        true
-    }
+def check(
+    using bytes.from_list([0x41, 0xFF, 0x00, 0x2C, 0x22, 0x0A, 0x80]): -> hay;
+    using bytes.from_list([0x2C, 0x22, 0x0D, 0x0A]): -> stops;
+) {
+    bytes.index_of_any(hay, stops, 0): == 3 &&
+        bytes.index_of_any(hay, stops, 4): == 4 &&
+        bytes.index_of_any(hay, stops, 5): == 5 &&
+        bytes.index_of_any(hay, stops, 6): == -1 &&
+        bytes.index_of_any(hay, bytes.from_list([0xFF, 0x80]):, 0): == 1 &&
+        bytes.index_of_any(hay, bytes.from_list([0xFF, 0x80]):, 2): == 6 &&
+        bytes.index_of_any(hay, bytes.empty:, 0): == -1 &&
+        bytes.index_of_any(hay, stops, 100): == -1
 }
 entry prod check():
 `

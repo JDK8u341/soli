@@ -4,12 +4,43 @@ import (
 	"bytes"
 	"fmt"
 	"math"
-	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/JDK8u341/soli/internal/ast"
 )
+
+const (
+	smallIntMin = -64
+	smallIntMax = 4096
+)
+
+var (
+	smallIntVals [smallIntMax - smallIntMin + 1]Value
+	trueVal      Value = BoolVal{V: true}
+	falseVal     Value = BoolVal{V: false}
+	nilVal       Value = NilVal{}
+)
+
+func init() {
+	for i := smallIntMin; i <= smallIntMax; i++ {
+		smallIntVals[i-smallIntMin] = IntVal{V: int64(i)}
+	}
+}
+
+func boxInt(v int64) Value {
+	if v >= smallIntMin && v <= smallIntMax {
+		return smallIntVals[v-smallIntMin]
+	}
+	return IntVal{V: v}
+}
+
+func boxBool(b bool) Value {
+	if b {
+		return trueVal
+	}
+	return falseVal
+}
 
 // Value represents any runtime value in Soli.
 type Value interface {
@@ -51,8 +82,8 @@ func (b BoolVal) Equal(o Value) bool {
 // IntVal represents a 64-bit signed integer.
 type IntVal struct{ V int64 }
 
-func (IntVal) TypeName() string             { return "Int" }
-func (i IntVal) Display() string            { return strconv.FormatInt(i.V, 10) }
+func (IntVal) TypeName() string               { return "Int" }
+func (i IntVal) Display() string              { return strconv.FormatInt(i.V, 10) }
 func (i IntVal) CanonicalKey() (string, bool) { return "I:" + strconv.FormatInt(i.V, 10), true }
 func (i IntVal) Equal(o Value) bool {
 	switch ov := o.(type) {
@@ -100,58 +131,6 @@ func (s StrVal) CanonicalKey() (string, bool) {
 func (s StrVal) Equal(o Value) bool {
 	ov, ok := o.(StrVal)
 	return ok && s.V == ov.V
-}
-
-// ListVal represents an immutable list `[a, b, c]`.
-type ListVal struct{ Elems []Value }
-
-func (*ListVal) TypeName() string { return "List" }
-func (l *ListVal) Display() string {
-	parts := make([]string, len(l.Elems))
-	for i, e := range l.Elems {
-		parts[i] = formatElem(e)
-	}
-	return "[" + strings.Join(parts, ", ") + "]"
-}
-func (l *ListVal) CanonicalKey() (string, bool) {
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "L:%d:[", len(l.Elems))
-	for i, e := range l.Elems {
-		if i > 0 {
-			sb.WriteByte(',')
-		}
-		k, ok := e.CanonicalKey()
-		if !ok {
-			return "", false
-		}
-		sb.WriteString(k)
-	}
-	sb.WriteByte(']')
-	return sb.String(), true
-}
-func (l *ListVal) Equal(o Value) bool {
-	ov, ok := o.(*ListVal)
-	if !ok {
-		return false
-	}
-	if l == nil || ov == nil {
-		return l == ov
-	}
-	if len(l.Elems) != len(ov.Elems) {
-		return false
-	}
-	for i := range l.Elems {
-		if l.Elems[i] == nil || ov.Elems[i] == nil {
-			if l.Elems[i] != ov.Elems[i] {
-				return false
-			}
-			continue
-		}
-		if !l.Elems[i].Equal(ov.Elems[i]) {
-			return false
-		}
-	}
-	return true
 }
 
 // TupleVal represents an immutable tuple `(a, b)`.
@@ -206,72 +185,6 @@ func (t *TupleVal) Equal(o Value) bool {
 	return true
 }
 
-// RecordVal represents an immutable record `#{ k = v }`.
-type RecordVal struct{ Fields map[string]Value }
-
-func (*RecordVal) TypeName() string { return "Record" }
-func (r *RecordVal) Display() string {
-	keys := r.SortedKeys()
-	parts := make([]string, len(keys))
-	for i, k := range keys {
-		parts[i] = fmt.Sprintf("%s = %s", k, formatElem(r.Fields[k]))
-	}
-	return "#{" + strings.Join(parts, ", ") + "}"
-}
-func (r *RecordVal) SortedKeys() []string {
-	keys := make([]string, 0, len(r.Fields))
-	for k := range r.Fields {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
-}
-func (r *RecordVal) CanonicalKey() (string, bool) {
-	keys := r.SortedKeys()
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "R:%d:{", len(keys))
-	for i, k := range keys {
-		if i > 0 {
-			sb.WriteByte(',')
-		}
-		vk, ok := r.Fields[k].CanonicalKey()
-		if !ok {
-			return "", false
-		}
-		fmt.Fprintf(&sb, "%d:%s=%s", len(k), k, vk)
-	}
-	sb.WriteByte('}')
-	return sb.String(), true
-}
-func (r *RecordVal) Equal(o Value) bool {
-	ov, ok := o.(*RecordVal)
-	if !ok {
-		return false
-	}
-	if r == nil || ov == nil {
-		return r == ov
-	}
-	if len(r.Fields) != len(ov.Fields) {
-		return false
-	}
-	for k, v := range r.Fields {
-		ovv, exists := ov.Fields[k]
-		if !exists {
-			return false
-		}
-		if v == nil || ovv == nil {
-			if v != ovv {
-				return false
-			}
-			continue
-		}
-		if !v.Equal(ovv) {
-			return false
-		}
-	}
-	return true
-}
-
 func formatElem(v Value) string {
 	if s, ok := v.(StrVal); ok {
 		return strconv.Quote(s.V)
@@ -279,7 +192,7 @@ func formatElem(v Value) string {
 	return v.Display()
 }
 
-// --- Graph / Node / Thunk runtime values ---
+// --- Precompiled blueprint & lightweight pure lazy graph runtime values ---
 
 type thunkState uint8
 
@@ -289,104 +202,312 @@ const (
 	stateDone
 )
 
-// StateCell stores a mutable state variable inside an `effect def`.
-type StateCell struct {
-	Val Value
+type condCheck struct {
+	condID   int
+	condExpr ast.Expr
+	wantTrue bool
 }
 
-// callMemoEntry caches the result of triggering a pure node's fn with args.
-type callMemoEntry struct {
-	state thunkState
-	val   Value
+type slotCandidate struct {
+	ruleIdx    int
+	rule       *ast.UsingItem
+	condChecks []condCheck
+	tupleIdx   int // -1 for single binding, >=0 for tuple destructuring
+	tupleArity int // expected tuple length when tupleIdx >= 0
 }
 
-// NodeInstance represents an instantiated `def` (user-defined or built-in).
+type compiledDef struct {
+	Decl   *ast.DefDecl
+	Output ast.Expr
+
+	NestedDefs      map[string]*compiledDef
+	BuiltinNested   map[string]*BuiltinDef
+	Params          []string
+	ParamMap        map[string]int
+	ParamDefaults   []ast.Expr
+	ParamDefaultIRs []fastExpr
+	HasDefaults     bool
+	IsDataDef       bool
+	UsesSelf        bool
+	SlotNames       []string
+	SlotMap         map[string]int
+	SlotRules       [][]slotCandidate
+	SlotCount       int
+	RuleCount       int
+	CondCount       int
+	OutputIR        fastExpr
+
+	RuleExprIRs   []fastExpr
+	FastSlotIR    []fastExpr
+	CondExprIRs   map[int]fastExpr
+	SingletonRef  *DefRefVal
+	SingletonNode *NodeInstance
+}
+
+func compileDef(d *ast.DefDecl) *compiledDef {
+	cd := &compiledDef{
+		Decl: d,
+
+		NestedDefs:    make(map[string]*compiledDef),
+		Params:        d.Params,
+		ParamDefaults: d.ParamDefaults,
+		HasDefaults:   len(d.ParamDefaults) > 0,
+		RuleCount:     len(d.Usings),
+	}
+	if len(d.Params) > 8 {
+		cd.ParamMap = make(map[string]int, len(d.Params))
+		for i, p := range d.Params {
+			cd.ParamMap[p] = i
+		}
+	}
+	for ri, u := range d.Usings {
+		cd.compileUsingTarget(ri, u, u.Target, nil)
+	}
+	cd.SlotCount = len(cd.SlotNames)
+	if len(cd.SlotNames) > 8 {
+		cd.SlotMap = make(map[string]int, len(cd.SlotNames))
+		for i, nm := range cd.SlotNames {
+			cd.SlotMap[nm] = i
+		}
+	}
+	for _, child := range d.Members {
+		cd.NestedDefs[child.Name] = compileDef(child)
+	}
+	cd.Output = d.Result
+	cd.IsDataDef = cd.Output == nil && len(cd.NestedDefs) == 0
+	return cd
+}
+
+func (c *compiledDef) ensureSlot(name string) int {
+	for i, existing := range c.SlotNames {
+		if existing == name {
+			return i
+		}
+	}
+	idx := len(c.SlotNames)
+	c.SlotNames = append(c.SlotNames, name)
+	c.SlotRules = append(c.SlotRules, nil)
+	return idx
+}
+
+func (c *compiledDef) compileUsingTarget(ruleIdx int, u *ast.UsingItem, t *ast.UsingTarget, checks []condCheck) {
+	if t == nil {
+		return
+	}
+	if t.Cond != nil {
+		condID := c.CondCount
+		c.CondCount++
+		thenChecks := make([]condCheck, len(checks)+1)
+		copy(thenChecks, checks)
+		thenChecks[len(checks)] = condCheck{condID: condID, condExpr: t.Cond, wantTrue: true}
+		c.compileUsingTarget(ruleIdx, u, t.ThenTarget, thenChecks)
+		if t.ElseTarget != nil {
+			elseChecks := make([]condCheck, len(checks)+1)
+			copy(elseChecks, checks)
+			elseChecks[len(checks)] = condCheck{condID: condID, condExpr: t.Cond, wantTrue: false}
+			c.compileUsingTarget(ruleIdx, u, t.ElseTarget, elseChecks)
+		}
+		return
+	}
+	if t.Pattern == nil {
+		return
+	}
+	arity := -1
+	if t.Pattern.IsTuple {
+		arity = len(t.Pattern.Names)
+	}
+	for i, nm := range t.Pattern.Names {
+		slotIdx := c.ensureSlot(nm)
+		tupleIdx := -1
+		if t.Pattern.IsTuple {
+			tupleIdx = i
+		}
+		c.SlotRules[slotIdx] = append(c.SlotRules[slotIdx], slotCandidate{
+			ruleIdx:    ruleIdx,
+			rule:       u,
+			condChecks: checks,
+			tupleIdx:   tupleIdx,
+			tupleArity: arity,
+		})
+	}
+}
+
+func (c *compiledDef) paramIndex(name string) (int, bool) {
+	if c == nil || len(c.Params) == 0 {
+		return 0, false
+	}
+	if c.ParamMap != nil {
+		idx, ok := c.ParamMap[name]
+		return idx, ok
+	}
+	for i, p := range c.Params {
+		if p == name {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func (c *compiledDef) lookupSlot(name string) (int, bool) {
+	if c == nil || len(c.SlotNames) == 0 {
+		return 0, false
+	}
+	if c.SlotMap != nil {
+		idx, ok := c.SlotMap[name]
+		return idx, ok
+	}
+	for i, nm := range c.SlotNames {
+		if nm == name {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+// LazyThunk holds the 3-state deferred computation for a `using` slot or rule on NodeInstance.
+type LazyThunk struct {
+	State thunkState
+	Val   Value
+}
+
+// NodeInstance represents a pure instantiated `def` (data value, lazy graph node, or module).
 type NodeInstance struct {
-	ID       uint64
-	Name     string
-	Def      *ast.DefDecl
-	Builtin  *BuiltinDef
-	IsEffect bool
-	IsGlobal bool
-	CanonKey string
+	ID        uint64
+	Name      string
+	Compiled  *compiledDef
+	Builtin   *BuiltinDef
+	IsGlobal  bool
+	Escaped   bool
+	transient bool // private execution node, eligible for tail-call reuse until it escapes
+	CanonKey  string
 
-	Parent     *NodeInstance
-	Wiring     *WiringCtx
-	Params     map[string]Value
-	ArgList    []Value
-	Slots      map[string]*LazySlot
-	States     map[string]*StateCell
-	Methods    map[string]*ast.FnDecl
-	DefaultFn  *ast.FnDecl
-	NestedDefs map[string]*ast.DefDecl
+	Parent  *NodeInstance
+	ArgList []Value
+	Slots   []LazyThunk
+	Rules   []LazyThunk
+	Conds   []LazyThunk
 
-	// Memoization for pure nodes (fn : and pure methods)
 	defaultState thunkState
 	defaultVal   Value
-	callMemo     map[string]*callMemoEntry
 }
 
 func (*NodeInstance) TypeName() string { return "Node" }
+
+// Field returns the value of parameter `name` on this NodeInstance, if present.
+func (n *NodeInstance) Field(name string) (Value, bool) {
+	if n == nil || n.Compiled == nil {
+		return nil, false
+	}
+	if pi, ok := n.Compiled.paramIndex(name); ok && pi < len(n.ArgList) {
+		return n.ArgList[pi], true
+	}
+	return nil, false
+}
 func (n *NodeInstance) Display() string {
 	if len(n.ArgList) == 0 {
+		if n.Compiled != nil && n.Compiled.IsDataDef {
+			return n.Name
+		}
 		return fmt.Sprintf("<def %s>", n.Name)
 	}
 	parts := make([]string, len(n.ArgList))
 	for i, a := range n.ArgList {
 		parts[i] = formatElem(a)
 	}
+	if n.Compiled != nil && n.Compiled.IsDataDef {
+		return fmt.Sprintf("%s(%s)", n.Name, strings.Join(parts, ", "))
+	}
 	return fmt.Sprintf("<def %s(%s)>", n.Name, strings.Join(parts, ", "))
 }
 func (n *NodeInstance) CanonicalKey() (string, bool) {
-	if !n.IsEffect && n.CanonKey != "" {
+	if n.CanonKey != "" {
 		return "D:" + n.CanonKey, true
 	}
-	return fmt.Sprintf("U:%d", n.ID), true
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "N:%p:", n.Compiled)
+	if n.Builtin != nil {
+		fmt.Fprintf(&sb, "B:%p:", n.Builtin)
+	}
+	if n.Parent != nil && !n.Parent.IsGlobal {
+		pk, ok := n.Parent.CanonicalKey()
+		if !ok {
+			return "", false
+		}
+		sb.WriteString(pk)
+		sb.WriteByte(':')
+	}
+	sb.WriteString(n.Name)
+	sb.WriteByte('(')
+	for i, a := range n.ArgList {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		ak, ok := a.CanonicalKey()
+		if !ok {
+			return "", false
+		}
+		sb.WriteString(ak)
+	}
+	sb.WriteByte(')')
+	return sb.String(), true
 }
 func (n *NodeInstance) Equal(o Value) bool {
 	ov, ok := o.(*NodeInstance)
 	if !ok {
 		return false
 	}
-	if !n.IsEffect && !ov.IsEffect && n.CanonKey != "" && ov.CanonKey != "" {
-		return n.CanonKey == ov.CanonKey
+	if n == ov {
+		return true
 	}
-	return n.ID == ov.ID
+	if n == nil || ov == nil {
+		return false
+	}
+	if n.Compiled != ov.Compiled || n.Builtin != ov.Builtin || len(n.ArgList) != len(ov.ArgList) {
+		return false
+	}
+	if n.Parent != ov.Parent {
+		if n.Parent == nil || ov.Parent == nil || !n.Parent.Equal(ov.Parent) {
+			return false
+		}
+	}
+	for i := range n.ArgList {
+		if n.ArgList[i] == nil || ov.ArgList[i] == nil {
+			if n.ArgList[i] != ov.ArgList[i] {
+				return false
+			}
+			continue
+		}
+		if !n.ArgList[i].Equal(ov.ArgList[i]) {
+			return false
+		}
+	}
+	return true
 }
 
-// LazyThunk holds the shared 3-state deferred computation for a `using` item.
-type LazyThunk struct {
-	Label string
-	State thunkState
-	Val   Value
-	Owner *NodeInstance
-	Item  *ast.UsingItem
-}
-
-// LazySlot represents a named `using` binding (either full thunk or tuple element).
+// LazySlot is a lightweight value descriptor pointing to a NodeInstance's using target slot.
 type LazySlot struct {
-	ID       uint64
-	Name     string
-	Shared   *LazyThunk
-	TupleIdx int // -1 for non-tuple binding, >=0 for destructured element
+	Owner   *NodeInstance
+	SlotIdx int
 }
 
-func (*LazySlot) TypeName() string  { return "LazySlot" }
-func (s *LazySlot) Display() string { return fmt.Sprintf("<lazy %s>", s.Shared.Label) }
-func (s *LazySlot) CanonicalKey() (string, bool) {
-	return fmt.Sprintf("Z:%d", s.ID), true
+func (LazySlot) TypeName() string { return "LazySlot" }
+func (s LazySlot) Display() string {
+	return fmt.Sprintf("<lazy %s>", frameLabel(evalFrame{node: s.Owner, slotIdx: s.SlotIdx}))
 }
-func (s *LazySlot) Equal(o Value) bool {
-	ov, ok := o.(*LazySlot)
-	return ok && s.ID == ov.ID
+func (s LazySlot) CanonicalKey() (string, bool) {
+	return fmt.Sprintf("Z:%d:%d", s.Owner.ID, s.SlotIdx), true
+}
+func (s LazySlot) Equal(o Value) bool {
+	ov, ok := o.(LazySlot)
+	return ok && s.Owner == ov.Owner && s.SlotIdx == ov.SlotIdx
 }
 
-// DefRefVal refers to an uninstantiated def blueprint (e.g., `fib`, `io`).
+// DefRefVal refers to an uninstantiated def blueprint (e.g., `fib`, `host`).
 type DefRefVal struct {
-	Name    string
-	Def     *ast.DefDecl
-	Builtin *BuiltinDef
-	Parent  *NodeInstance
+	Name     string
+	Compiled *compiledDef
+	Builtin  *BuiltinDef
+	Parent   *NodeInstance
 }
 
 func (*DefRefVal) TypeName() string  { return "Def" }
@@ -403,7 +524,7 @@ func (d *DefRefVal) CanonicalKey() (string, bool) {
 }
 func (d *DefRefVal) Equal(o Value) bool {
 	ov, ok := o.(*DefRefVal)
-	if !ok || d.Name != ov.Name || d.Def != ov.Def || d.Builtin != ov.Builtin {
+	if !ok || d.Name != ov.Name || d.Compiled != ov.Compiled || d.Builtin != ov.Builtin {
 		return false
 	}
 	if d.Parent == nil && ov.Parent == nil {
@@ -482,8 +603,6 @@ func intCompareFloat(i int64, f float64) (int, error) {
 }
 
 // Compare orders two Soli values (-1, 0, or 1).
-// Supports Int, Float (including exact cross-comparison), Str, Bool (false < true),
-// and lexicographical ordering of List and Tuple values.
 func Compare(a, b Value) (int, error) {
 	if a == nil {
 		a = NilVal{}
@@ -528,7 +647,7 @@ func Compare(a, b Value) (int, error) {
 		}
 	case *BytesVal:
 		if bv, ok := b.(*BytesVal); ok {
-			return bytes.Compare(av.Data, bv.Data), nil
+			return bytes.Compare(av.Bytes(), bv.Bytes()), nil
 		}
 	case BoolVal:
 		if bv, ok := b.(BoolVal); ok {
@@ -542,7 +661,7 @@ func Compare(a, b Value) (int, error) {
 		}
 	case *ListVal:
 		if bv, ok := b.(*ListVal); ok {
-			return compareSlice(av.Elems, bv.Elems)
+			return compareList(av, bv)
 		}
 	case *TupleVal:
 		if bv, ok := b.(*TupleVal); ok {

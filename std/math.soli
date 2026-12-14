@@ -1,88 +1,85 @@
-// Pure math constants, memoized parameterized singletons, and numeric helpers.
+// Pure math constants, memoized parameterized defs, and numeric helpers.
 
 def math {
-    fn pi()  { 3.141592653589793 }
-    fn e()   { 2.718281828459045 }
-    fn tau() { 6.283185307179586 }
+    def pi() { 3.141592653589793 }
+    def e() { 2.718281828459045 }
+    def tau() { 6.283185307179586 }
 
-    // Euclidean GCD as a memoized parameterized singleton.
+    // Euclidean GCD as a pure parameterized def.
     def gcd(a, b)(
-        using abs:(a)             -> aa;
-        using abs:(b)             -> bb;
-        using gcd(bb:, aa: % bb:) -> rec;
+        using abs(a):           -> aa;
+        using abs(b):           -> bb;
+        using gcd(bb, aa % bb)  -> rec;
     ) {
-        fn : {
-            if bb: == 0 { return aa: }
-            rec:
-        }
+        if bb == 0 { aa } else { rec: }
     }
 
     // Least common multiple built lazily on top of gcd.
     def lcm(a, b)(
-        using abs:(a)      -> aa;
-        using abs:(b)      -> bb;
-        using gcd(aa:, bb:) -> g;
+        using abs(a):      -> aa;
+        using abs(b):      -> bb;
+        using gcd(aa, bb)  -> g;
     ) {
-        fn : {
-            if aa: == 0 || bb: == 0 { return 0 }
-            (aa: / g:) * bb:
-        }
+        if aa == 0 || bb == 0 { 0 } else { (aa / g:) * bb }
     }
 
-    // Factorial as an explicitly memoized parameterized singleton.
+    // Factorial as an explicitly memoized parameterized def.
     memo def fact(n)(
         using fact(n - 1) -> prev;
     ) {
-        fn : {
-            if n <= 1 { return 1 }
-            n * prev:
-        }
+        if n <= 1 { 1 } else { n * prev: }
     }
 
-    // Fibonacci as an automatic O(n) memoized singleton graph.
+    // Fibonacci as an automatic O(n) memoized graph.
     memo def fib(n)(
         using fib(n - 1) -> a;
         using fib(n - 2) -> b;
     ) {
-        fn : {
-            if n <= 0 { return 0 }
-            if n == 1 { return 1 }
+        if n <= 0 {
+            0
+        } else if n == 1 {
+            1
+        } else {
             a: + b:
         }
     }
 
-    // Primality test using 6k +/- 1 trial division with local `using new` steps.
+    // Primality test using 6k +/- 1 trial division.
     def is_prime(n)(
-        using new has_divisor(5) -> composite;
+        using has_divisor(5) -> composite;
     ) {
         def has_divisor(d)(
-            using new has_divisor(d + 6) -> next;
+            using has_divisor(d + 6) -> next;
         ) {
-            fn : {
-                if d * d > n { return false }
-                if n % d == 0 || n % (d + 2) == 0 { return true }
+            if d * d > n {
+                false
+            } else if n % d == 0 || n % (d + 2) == 0 {
+                true
+            } else {
                 next:
             }
         }
 
-        fn : {
-            if n < 2 { return false }
-            if n == 2 || n == 3 { return true }
-            if n % 2 == 0 || n % 3 == 0 { return false }
+        if n < 2 {
+            false
+        } else if n == 2 || n == 3 {
+            true
+        } else if n % 2 == 0 || n % 3 == 0 {
+            false
+        } else {
             !composite:
         }
     }
 
-    fn sign(x) {
+    def sign(x) {
         if x > 0 { 1 } else if x < 0 { -1 } else { 0 }
     }
 
-    fn lerp(a, b, t) {
+    def lerp(a, b, t) {
         a + (b - a) * t
     }
 
-    fn sum_to(n) {
-        if n <= 0 { return 0 }
-        n * (n + 1) / 2
+    def sum_to(n) {
+        if n <= 0 { 0 } else { n * (n + 1) / 2 }
     }
 }
