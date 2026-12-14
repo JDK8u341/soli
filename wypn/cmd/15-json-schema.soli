@@ -1,0 +1,572 @@
+// Challenge #15: JSON Schema Draft 2020-12 Core Validator (`json-schema`)
+// Idiomatic 7-keyword Pure Soli: explicit-stack iterative validator + `jsonx` + `jsonptr` + `std/io`.
+import "../lib/coreio.soli"
+import "../lib/jsonx.soli"
+import "../lib/jsonptr.soli"
+
+def SchemaErr(msg)
+def ValErr(inst_loc, kw_loc, kw, msg)
+def ValTask(schema, inst, sptr, iptr, refs)
+
+def jschema {
+    def is_valid_schema_node(v) {
+        jsonx.is_bool(v): || jsonx.is_obj(v):
+    }
+
+    def list_has_str(xs, i, n, want) {
+        if i >= n { false }
+        else if list.get(xs, i): == want { true }
+        else { list_has_str(xs, i + 1, n, want): }
+    }
+
+    def matches_single_type(inst, t) {
+        if t == "null" { jsonx.is_null(inst): }
+        else if t == "boolean" { jsonx.is_bool(inst): }
+        else if t == "string" { jsonx.is_str(inst): }
+        else if t == "array" { jsonx.is_arr(inst): }
+        else if t == "object" { jsonx.is_obj(inst): }
+        else if t == "number" { jsonx.is_num(inst): }
+        else if t == "integer" { jsonx.is_num(inst): && jsonx.num_is_int(inst): }
+        else { false }
+    }
+
+    def matches_type_arr(inst, arr, i, n) {
+        if i >= n { false }
+        else if matches_single_type(inst, list.get(arr, i):): { true }
+        else { matches_type_arr(inst, arr, i + 1, n): }
+    }
+
+    def matches_type(inst, type_val) {
+        jsonx.is_str(type_val):
+            ? matches_single_type(inst, type_val):
+            : (jsonx.is_arr(type_val): ? matches_type_arr(inst, type_val, 0, list.len(type_val):): : true)
+    }
+
+    def enum_contains(arr, i, n, inst) {
+        if i >= n { false }
+        else if jsonx.deep_equal(list.get(arr, i):, inst): { true }
+        else { enum_contains(arr, i + 1, n, inst): }
+    }
+
+    // Exact decimal multipleOf (avoids binary FP error like 0.3 / 0.1), with float fallback for huge ints.
+    def pow10_i64(k, acc) {
+        k <= 0 ? acc : pow10_i64(k - 1, acc * 10):
+    }
+
+    def check_multiple_of(inst_raw, mult_raw) {
+        using jsonx.norm_num(inst_raw): -> ni
+        using jsonx.norm_num(mult_raw): -> nm
+        using tuple.get(ni, 0): -> s1
+        using tuple.get(ni, 1): -> d1
+        using tuple.get(ni, 2): -> e1
+        using tuple.get(nm, 0): -> s2
+        using tuple.get(nm, 1): -> d2
+        using tuple.get(nm, 2): -> e2
+        using e1 < e2 ? e1 : e2 -> emin
+        using e1 - emin -> sh1
+        using e2 - emin -> sh2
+        using parse_int(d1): -> pi1
+        using parse_int(d2): -> pi2
+        using jsonx.num_to_float(inst_raw): -> fi
+        using jsonx.num_to_float(mult_raw): -> fm
+        using fi.value / fm.value -> q
+        using float.abs(q - to_float(float.round(q):):): -> rem
+        if s2 <= 0 {
+            false
+        } else if s1 == 0 {
+            true
+        } else if bytes.len(d1): + sh1 <= 18 && bytes.len(d2): + sh2 <= 18 && is(pi1, result.ok): && is(pi2, result.ok): {
+            (pi1.value * pow10_i64(sh1, 1):) % (pi2.value * pow10_i64(sh2, 1):) == 0
+        } else if is(fi, result.ok): && is(fm, result.ok): && fm.value > 0.0 {
+            rem <= 0.000000001
+        } else {
+            false
+        }
+    }
+
+    def check_unique_linear(arr, i, j, n) {
+        if i >= n { true }
+        else if j >= n { check_unique_linear(arr, i + 1, i + 2, n): }
+        else if jsonx.deep_equal(list.get(arr, i):, list.get(arr, j):): { false }
+        else { check_unique_linear(arr, i, j + 1, n): }
+    }
+
+    def check_unique_hash(arr, i, n, seen) {
+        using jsonx.to_canonical(list.get(arr, i):): -> cr
+        if i >= n {
+            true
+        } else if !is(cr, result.ok): {
+            check_unique_linear(arr, 0, 1, n):
+        } else if !is_nil(mapx.get(seen, cr.value):): {
+            false
+        } else {
+            check_unique_hash(arr, i + 1, n, mapx.put(seen, cr.value, true):):
+        }
+    }
+
+    def check_unique(arr) {
+        using list.len(arr): -> n
+        n <= 1 ? true : (n <= 16 ? check_unique_linear(arr, 0, 1, n): : check_unique_hash(arr, 0, n, mapx.make(n * 2):):)
+    }
+
+    // Check required & dependentRequired
+    def check_required_loop(req_arr, i, n, inst, sptr, iptr, errs) {
+        using list.get(req_arr, i): -> rk
+        if i >= n {
+            errs
+        } else if !jsonx.obj_has(inst, rk): {
+            check_required_loop(req_arr, i + 1, n, inst, sptr, iptr, list.push(errs, ValErr(iptr, "{sptr}/required", "required", "missing required property '{rk}'")):):
+        } else {
+            check_required_loop(req_arr, i + 1, n, inst, sptr, iptr, errs):
+        }
+    }
+
+    def check_dep_list(deps, i, n, owner_k, inst, sptr, iptr, errs) {
+        using list.get(deps, i): -> dk
+        using jsonptr.escape_token(owner_k): -> ek
+        if i >= n {
+            errs
+        } else if !jsonx.obj_has(inst, dk): {
+            check_dep_list(deps, i + 1, n, owner_k, inst, sptr, iptr, list.push(errs, ValErr(iptr, "{sptr}/dependentRequired/{ek}", "dependentRequired", "property '{owner_k}' requires '{dk}'")):):
+        } else {
+            check_dep_list(deps, i + 1, n, owner_k, inst, sptr, iptr, errs):
+        }
+    }
+
+    def check_dep_req(pairs, i, n, inst, sptr, iptr, errs) {
+        using list.get(pairs, i): -> p
+        using tuple.first(p): -> k
+        using tuple.second(p): -> dep_arr
+        if i >= n {
+            errs
+        } else if jsonx.obj_has(inst, k): && jsonx.is_arr(dep_arr): {
+            check_dep_req(pairs, i + 1, n, inst, sptr, iptr, check_dep_list(dep_arr, 0, list.len(dep_arr):, k, inst, sptr, iptr, errs):):
+        } else {
+            check_dep_req(pairs, i + 1, n, inst, sptr, iptr, errs):
+        }
+    }
+
+    // Push child validation tasks onto worklist stack
+    def push_all_of(arr, i, n, inst, sptr, iptr, refs, work) {
+        i >= n
+            ? work
+            : push_all_of(arr, i + 1, n, inst, sptr, iptr, refs, list.push(work, ValTask(list.get(arr, i):, inst, "{sptr}/allOf/{i}", iptr, refs)):):
+    }
+
+    def push_prefix_items(ps, i, lim, inst, sptr, iptr, work) {
+        i >= lim
+            ? work
+            : push_prefix_items(ps, i + 1, lim, inst, sptr, iptr, list.push(work, ValTask(list.get(ps, i):, list.get(inst, i):, "{sptr}/prefixItems/{i}", "{iptr}/{i}", [])):):
+    }
+
+    def push_items(item_s, i, n, inst, sptr, iptr, work) {
+        i >= n
+            ? work
+            : push_items(item_s, i + 1, n, inst, sptr, iptr, list.push(work, ValTask(item_s, list.get(inst, i):, "{sptr}/items", "{iptr}/{i}", [])):):
+    }
+
+    def push_properties(ppairs, i, n, inst, sptr, iptr, work) {
+        using list.get(ppairs, i): -> p
+        using tuple.first(p): -> pk
+        using jsonx.obj_lookup(inst, pk): -> lu
+        using jsonptr.escape_token(pk): -> epk
+        if i >= n {
+            work
+        } else if tuple.first(lu): {
+            push_properties(ppairs, i + 1, n, inst, sptr, iptr, list.push(work, ValTask(tuple.second(p):, tuple.second(lu):, "{sptr}/properties/{epk}", "{iptr}/{epk}", [])):):
+        } else {
+            push_properties(ppairs, i + 1, n, inst, sptr, iptr, work):
+        }
+    }
+
+    def push_additional_props(ipairs, i, n, props_obj, add_s, sptr, iptr, work, errs) {
+        using list.get(ipairs, i): -> p
+        using tuple.first(p): -> ik
+        using tuple.second(p): -> iv
+        using jsonptr.escape_token(ik): -> eik
+        using !is_nil(props_obj): && jsonx.obj_has(props_obj, ik): -> covered
+        if i >= n {
+            (work, errs)
+        } else if covered {
+            push_additional_props(ipairs, i + 1, n, props_obj, add_s, sptr, iptr, work, errs):
+        } else if jsonx.is_bool(add_s): {
+            add_s
+                ? push_additional_props(ipairs, i + 1, n, props_obj, add_s, sptr, iptr, work, errs):
+                : push_additional_props(ipairs, i + 1, n, props_obj, add_s, sptr, iptr, work, list.push(errs, ValErr("{iptr}/{eik}", "{sptr}/additionalProperties", "additionalProperties", "additional property '{ik}' not allowed")):):
+        } else {
+            push_additional_props(ipairs, i + 1, n, props_obj, add_s, sptr, iptr, list.push(work, ValTask(add_s, iv, "{sptr}/additionalProperties", "{iptr}/{eik}", [])):, errs):
+        }
+    }
+
+    // Speculative branch counter (for anyOf / oneOf / not / if / contains)
+    def count_passing_branches(root_schema, branches, i, n, inst, sptr_pfx, iptr, refs, passed) {
+        using run_worklist(root_schema, [ValTask(list.get(branches, i):, inst, "{sptr_pfx}/{i}", iptr, refs)], []): -> br
+        if i >= n {
+            result.ok(passed)
+        } else if !is(br, result.ok): {
+            br
+        } else {
+            count_passing_branches(root_schema, branches, i + 1, n, inst, sptr_pfx, iptr, refs, list.is_empty(br.value): ? passed + 1 : passed):
+        }
+    }
+
+    def count_contains(root_schema, cschema, arr, i, n, sptr, iptr, passed) {
+        using run_worklist(root_schema, [ValTask(cschema, list.get(arr, i):, "{sptr}/contains", "{iptr}/{i}", [])], []): -> br
+        if i >= n {
+            result.ok(passed)
+        } else if !is(br, result.ok): {
+            br
+        } else {
+            count_contains(root_schema, cschema, arr, i + 1, n, sptr, iptr, list.is_empty(br.value): ? passed + 1 : passed):
+        }
+    }
+
+    // Evaluate all local scalar/string/array/object/combinator keywords of an object schema.
+    def eval_num_keywords(schema, inst, sptr, iptr, errs) {
+        using jsonx.num_to_float(inst): -> fi
+        using fi.value -> iv
+        using jsonx.obj_get(schema, "minimum"): -> min_v
+        using jsonx.num_to_float(min_v): -> fmin
+        using !is_nil(min_v): && jsonx.is_num(min_v): && is(fmin, result.ok): && iv < fmin.value
+            ? list.push(errs, ValErr(iptr, "{sptr}/minimum", "minimum", "value less than minimum")):
+            : errs -> e1
+        using jsonx.obj_get(schema, "maximum"): -> max_v
+        using jsonx.num_to_float(max_v): -> fmax
+        using !is_nil(max_v): && jsonx.is_num(max_v): && is(fmax, result.ok): && iv > fmax.value
+            ? list.push(e1, ValErr(iptr, "{sptr}/maximum", "maximum", "value greater than maximum")):
+            : e1 -> e2
+        using jsonx.obj_get(schema, "exclusiveMinimum"): -> emin_v
+        using jsonx.num_to_float(emin_v): -> femin
+        using !is_nil(emin_v): && jsonx.is_num(emin_v): && is(femin, result.ok): && iv <= femin.value
+            ? list.push(e2, ValErr(iptr, "{sptr}/exclusiveMinimum", "exclusiveMinimum", "value <= exclusiveMinimum")):
+            : e2 -> e3
+        using jsonx.obj_get(schema, "exclusiveMaximum"): -> emax_v
+        using jsonx.num_to_float(emax_v): -> femax
+        using !is_nil(emax_v): && jsonx.is_num(emax_v): && is(femax, result.ok): && iv >= femax.value
+            ? list.push(e3, ValErr(iptr, "{sptr}/exclusiveMaximum", "exclusiveMaximum", "value >= exclusiveMaximum")):
+            : e3 -> e4
+        using jsonx.obj_get(schema, "multipleOf"): -> mult_v
+        using !is_nil(mult_v): && jsonx.is_num(mult_v): && !check_multiple_of(inst, mult_v):
+            ? list.push(e4, ValErr(iptr, "{sptr}/multipleOf", "multipleOf", "value not a multipleOf constraint")):
+            : e4 -> e5
+        jsonx.is_num(inst): && is(fi, result.ok): ? e5 : errs
+    }
+
+    def eval_str_keywords(schema, inst, sptr, iptr, errs) {
+        using str.len(inst): -> ulen
+        using jsonx.obj_get(schema, "minLength"): -> min_v
+        using jsonx.num_to_int(min_v): -> pmin
+        using !is_nil(min_v): && jsonx.is_num(min_v): && is(pmin, result.ok): && ulen < pmin.value
+            ? list.push(errs, ValErr(iptr, "{sptr}/minLength", "minLength", "string shorter than minLength")):
+            : errs -> e1
+        using jsonx.obj_get(schema, "maxLength"): -> max_v
+        using jsonx.num_to_int(max_v): -> pmax
+        using !is_nil(max_v): && jsonx.is_num(max_v): && is(pmax, result.ok): && ulen > pmax.value
+            ? list.push(e1, ValErr(iptr, "{sptr}/maxLength", "maxLength", "string longer than maxLength")):
+            : e1 -> e2
+        jsonx.is_str(inst): ? e2 : errs
+    }
+
+    def eval_arr_keywords(root_schema, schema, inst, sptr, iptr, work, errs) {
+        using list.len(inst): -> n
+        using jsonx.obj_get(schema, "minItems"): -> min_v
+        using jsonx.num_to_int(min_v): -> pmin
+        using !is_nil(min_v): && jsonx.is_num(min_v): && is(pmin, result.ok): && n < pmin.value
+            ? list.push(errs, ValErr(iptr, "{sptr}/minItems", "minItems", "array has fewer than minItems")):
+            : errs -> e1
+        using jsonx.obj_get(schema, "maxItems"): -> max_v
+        using jsonx.num_to_int(max_v): -> pmax
+        using !is_nil(max_v): && jsonx.is_num(max_v): && is(pmax, result.ok): && n > pmax.value
+            ? list.push(e1, ValErr(iptr, "{sptr}/maxItems", "maxItems", "array has more than maxItems")):
+            : e1 -> e2
+        using jsonx.obj_get(schema, "uniqueItems"): -> uniq_v
+        using jsonx.is_bool(uniq_v): && uniq_v && !check_unique(inst):
+            ? list.push(e2, ValErr(iptr, "{sptr}/uniqueItems", "uniqueItems", "array items are not unique")):
+            : e2 -> e3
+        using jsonx.obj_get(schema, "prefixItems"): -> pref_v
+        using jsonx.is_arr(pref_v): -> has_pref
+        using has_pref ? list.len(pref_v): : 0 -> npref
+        using npref < n ? npref : n -> plim
+        using has_pref ? push_prefix_items(pref_v, 0, plim, inst, sptr, iptr, work): : work -> w1
+        using jsonx.obj_lookup(schema, "items"): -> items_lu
+        using tuple.first(items_lu): ? push_items(tuple.second(items_lu):, npref, n, inst, sptr, iptr, w1): : w1 -> w2
+        using jsonx.obj_lookup(schema, "contains"): -> cont_lu
+        using count_contains(root_schema, tuple.second(cont_lu):, inst, 0, n, sptr, iptr, 0): -> cr
+        using jsonx.obj_lookup(schema, "minContains"): -> minc_lu
+        using jsonx.num_to_int(tuple.second(minc_lu):): -> pminc
+        using tuple.first(minc_lu): && jsonx.is_num(tuple.second(minc_lu):): && is(pminc, result.ok): ? pminc.value : 1 -> minc
+        using jsonx.obj_lookup(schema, "maxContains"): -> maxc_lu
+        using jsonx.num_to_int(tuple.second(maxc_lu):): -> pmaxc
+        using tuple.first(minc_lu): ? "{sptr}/minContains" : "{sptr}/contains" -> minc_loc
+        using tuple.first(minc_lu): ? "minContains" : "contains" -> minc_kw
+        using cr.value < minc
+            ? list.push(e3, ValErr(iptr, minc_loc, minc_kw, "array contains fewer matching items than required")):
+            : e3 -> e4
+        using tuple.first(maxc_lu): && jsonx.is_num(tuple.second(maxc_lu):): && is(pmaxc, result.ok): && cr.value > pmaxc.value
+            ? list.push(e4, ValErr(iptr, "{sptr}/maxContains", "maxContains", "array contains more matching items than maxContains")):
+            : e4 -> e5
+        if !jsonx.is_arr(inst): {
+            result.ok((work, errs))
+        } else if !tuple.first(cont_lu): {
+            result.ok((w2, e3))
+        } else if !is(cr, result.ok): {
+            cr
+        } else {
+            result.ok((w2, e5))
+        }
+    }
+
+    def eval_obj_keywords(schema, inst, sptr, iptr, work, errs) {
+        using jsonx.obj_len(inst): -> n
+        using jsonx.obj_get(schema, "minProperties"): -> min_v
+        using jsonx.num_to_int(min_v): -> pmin
+        using !is_nil(min_v): && jsonx.is_num(min_v): && is(pmin, result.ok): && n < pmin.value
+            ? list.push(errs, ValErr(iptr, "{sptr}/minProperties", "minProperties", "object has fewer than minProperties")):
+            : errs -> e1
+        using jsonx.obj_get(schema, "maxProperties"): -> max_v
+        using jsonx.num_to_int(max_v): -> pmax
+        using !is_nil(max_v): && jsonx.is_num(max_v): && is(pmax, result.ok): && n > pmax.value
+            ? list.push(e1, ValErr(iptr, "{sptr}/maxProperties", "maxProperties", "object has more than maxProperties")):
+            : e1 -> e2
+        using jsonx.obj_get(schema, "required"): -> req_v
+        using jsonx.is_arr(req_v): ? check_required_loop(req_v, 0, list.len(req_v):, inst, sptr, iptr, e2): : e2 -> e3
+        using jsonx.obj_get(schema, "dependentRequired"): -> dep_v
+        using jsonx.is_obj(dep_v):
+            ? check_dep_req(jsonx.obj_pairs(dep_v):, 0, jsonx.obj_len(dep_v):, inst, sptr, iptr, e3):
+            : e3 -> e4
+        using jsonx.obj_get(schema, "properties"): -> props_v
+        using jsonx.is_obj(props_v):
+            ? push_properties(jsonx.obj_pairs(props_v):, 0, jsonx.obj_len(props_v):, inst, sptr, iptr, work):
+            : work -> w1
+        using jsonx.obj_lookup(schema, "additionalProperties"): -> add_lu
+        using tuple.first(add_lu):
+            ? push_additional_props(jsonx.obj_pairs(inst):, 0, n, jsonx.is_obj(props_v): ? props_v : nil, tuple.second(add_lu):, sptr, iptr, w1, e4):
+            : (w1, e4) -> add_res
+        jsonx.is_obj(inst): ? add_res : (work, errs)
+    }
+
+    def eval_combinators(root_schema, schema, inst, sptr, iptr, refs, work, errs) {
+        using jsonx.obj_get(schema, "allOf"): -> all_v
+        using jsonx.is_arr(all_v): ? push_all_of(all_v, 0, list.len(all_v):, inst, sptr, iptr, refs, work): : work -> w1
+        using jsonx.obj_get(schema, "anyOf"): -> any_v
+        using jsonx.is_arr(any_v): ? count_passing_branches(root_schema, any_v, 0, list.len(any_v):, inst, "{sptr}/anyOf", iptr, refs, 0): : result.ok(-1) -> any_r
+        using jsonx.is_arr(any_v): && any_r.value == 0
+            ? list.push(errs, ValErr(iptr, "{sptr}/anyOf", "anyOf", "value did not match any branch of anyOf")):
+            : errs -> e1
+        using jsonx.obj_get(schema, "oneOf"): -> one_v
+        using jsonx.is_arr(one_v): ? count_passing_branches(root_schema, one_v, 0, list.len(one_v):, inst, "{sptr}/oneOf", iptr, refs, 0): : result.ok(-1) -> one_r
+        using jsonx.is_arr(one_v): && one_r.value != 1
+            ? list.push(e1, ValErr(iptr, "{sptr}/oneOf", "oneOf", "value matched {one_r.value} branches of oneOf (expected 1)")):
+            : e1 -> e2
+        using jsonx.obj_lookup(schema, "not"): -> not_lu
+        using tuple.first(not_lu): ? run_worklist(root_schema, [ValTask(tuple.second(not_lu):, inst, "{sptr}/not", iptr, refs)], []): : result.ok([]) -> not_r
+        using tuple.first(not_lu): && list.is_empty(not_r.value):
+            ? list.push(e2, ValErr(iptr, "{sptr}/not", "not", "value unexpectedly matched 'not' schema")):
+            : e2 -> e3
+        using jsonx.obj_lookup(schema, "if"): -> if_lu
+        using tuple.first(if_lu): ? run_worklist(root_schema, [ValTask(tuple.second(if_lu):, inst, "{sptr}/if", iptr, refs)], []): : result.ok([]) -> if_r
+        using jsonx.obj_lookup(schema, "then"): -> then_lu
+        using jsonx.obj_lookup(schema, "else"): -> else_lu
+        using tuple.first(if_lu): ? (
+            list.is_empty(if_r.value):
+                ? (tuple.first(then_lu): ? list.push(w1, ValTask(tuple.second(then_lu):, inst, "{sptr}/then", iptr, refs)): : w1)
+                : (tuple.first(else_lu): ? list.push(w1, ValTask(tuple.second(else_lu):, inst, "{sptr}/else", iptr, refs)): : w1)
+        ) : w1 -> w2
+        if !is(any_r, result.ok): { any_r }
+        else if !is(one_r, result.ok): { one_r }
+        else if !is(not_r, result.ok): { not_r }
+        else if !is(if_r, result.ok): { if_r }
+        else { result.ok((w2, e3)) }
+    }
+
+    def eval_ref_keyword(root_schema, schema, inst, sptr, iptr, refs, work, errs) {
+        using jsonx.obj_get(schema, "$ref"): -> ref_v
+        using jsonptr.parse_uri_fragment(ref_v): -> pr
+        using jsonptr.get_segs(root_schema, pr.value, 0, list.len(pr.value):): -> gr
+        if !jsonx.is_str(ref_v): {
+            result.ok((work, errs))
+        } else if !is(pr, result.ok): {
+            result.err(SchemaErr("invalid $ref '{ref_v}': {pr.error}"))
+        } else if !is(gr, result.ok): {
+            result.err(SchemaErr("dangling $ref '{ref_v}': {gr.error}"))
+        } else if !is_valid_schema_node(gr.value): {
+            result.err(SchemaErr("$ref '{ref_v}' target is not a valid schema"))
+        } else if list_has_str(refs, 0, list.len(refs):, ref_v): {
+            result.ok((work, list.push(errs, ValErr(iptr, "{sptr}/$ref", "$ref_cycle", "non-productive $ref cycle: {ref_v}")):))
+        } else {
+            result.ok((list.push(work, ValTask(gr.value, inst, ref_v, iptr, list.push(refs, ref_v):)):, errs))
+        }
+    }
+
+    // Main explicit-stack worklist loop (100% tail-recursive -> O(1) Go stack on 1500-deep trees!)
+    def run_worklist(root_schema, work, errs) {
+        using list.last(work): -> task
+        using list.pop(work): -> rest
+        using task.schema -> sc
+        using task.inst -> inst
+        using task.sptr -> sptr
+        using task.iptr -> iptr
+        using task.refs -> refs
+        // Basic value checks (type, const, enum, num, str)
+        using jsonx.obj_lookup(sc, "type"): -> type_lu
+        using tuple.first(type_lu): && !matches_type(inst, tuple.second(type_lu):):
+            ? list.push(errs, ValErr(iptr, "{sptr}/type", "type", "instance type mismatch")):
+            : errs -> e1
+        using jsonx.obj_lookup(sc, "const"): -> const_lu
+        using tuple.first(const_lu): && !jsonx.deep_equal(inst, tuple.second(const_lu):):
+            ? list.push(e1, ValErr(iptr, "{sptr}/const", "const", "instance does not equal const")):
+            : e1 -> e2
+        using jsonx.obj_get(sc, "enum"): -> enum_v
+        using jsonx.is_arr(enum_v): && !enum_contains(enum_v, 0, list.len(enum_v):, inst):
+            ? list.push(e2, ValErr(iptr, "{sptr}/enum", "enum", "instance not in enum")):
+            : e2 -> e3
+        using eval_num_keywords(sc, inst, sptr, iptr, e3): -> e4
+        using eval_str_keywords(sc, inst, sptr, iptr, e4): -> e5
+        using eval_arr_keywords(root_schema, sc, inst, sptr, iptr, rest, e5): -> ar
+        using eval_obj_keywords(sc, inst, sptr, iptr, tuple.first(ar.value):, tuple.second(ar.value):): -> ores
+        using eval_combinators(root_schema, sc, inst, sptr, iptr, refs, tuple.first(ores):, tuple.second(ores):): -> cr
+        using eval_ref_keyword(root_schema, sc, inst, sptr, iptr, refs, tuple.first(cr.value):, tuple.second(cr.value):): -> rr
+        if list.is_empty(work): {
+            result.ok(errs)
+        } else if jsonx.is_bool(sc): {
+            sc
+                ? run_worklist(root_schema, rest, errs):
+                : run_worklist(root_schema, rest, list.push(errs, ValErr(iptr, sptr, "false", "value disallowed by false schema")):):
+        } else if !jsonx.is_obj(sc): {
+            result.err(SchemaErr("subschema at '{sptr}' must be boolean or object"))
+        } else if !is(ar, result.ok): {
+            ar
+        } else if !is(cr, result.ok): {
+            cr
+        } else if !is(rr, result.ok): {
+            rr
+        } else {
+            run_worklist(root_schema, tuple.first(rr.value):, tuple.second(rr.value):):
+        }
+    }
+
+    // Deterministic sort of ValErr by (inst_loc, kw_loc, kw) bytewise ascending
+    def err_le(a, b) {
+        if a.inst_loc != b.inst_loc { a.inst_loc < b.inst_loc }
+        else if a.kw_loc != b.kw_loc { a.kw_loc < b.kw_loc }
+        else { a.kw <= b.kw }
+    }
+
+    def merge_errs(a, ia, na, b, ib, nb, out) {
+        using list.get(a, ia): -> ea
+        using list.get(b, ib): -> eb
+        if ia >= na {
+            ib >= nb ? out : merge_errs(a, ia, na, b, ib + 1, nb, list.push(out, eb):):
+        } else if ib >= nb {
+            merge_errs(a, ia + 1, na, b, ib, nb, list.push(out, ea):):
+        } else if err_le(ea, eb): {
+            merge_errs(a, ia + 1, na, b, ib, nb, list.push(out, ea):):
+        } else {
+            merge_errs(a, ia, na, b, ib + 1, nb, list.push(out, eb):):
+        }
+    }
+
+    def sort_errs(errs, lo, hi) {
+        using hi - lo -> len_r
+        using lo + len_r / 2 -> mid
+        using sort_errs(errs, lo, mid): -> l
+        using sort_errs(errs, mid, hi): -> r
+        len_r <= 1
+            ? list.slice(errs, lo, hi):
+            : merge_errs(l, 0, list.len(l):, r, 0, list.len(r):, []):
+    }
+
+    def errs_to_json(errs, i, n, acc) {
+        using list.get(errs, i): -> e
+        using jsonx.obj_put(jsonx.obj_empty:, "instanceLocation", e.inst_loc): -> o1
+        using jsonx.obj_put(o1, "keywordLocation", e.kw_loc): -> o2
+        using jsonx.obj_put(o2, "keyword", e.kw): -> o3
+        using jsonx.obj_put(o3, "message", e.msg): -> o4
+        i >= n ? acc : errs_to_json(errs, i + 1, n, list.push(acc, o4):):
+    }
+
+    def validate(root_schema, inst) {
+        using run_worklist(root_schema, [ValTask(root_schema, inst, "#", "", [])], []): -> vr
+        using sort_errs(vr.value, 0, list.len(vr.value):): -> sorted
+        if !is_valid_schema_node(root_schema): {
+            result.err(SchemaErr("root schema must be boolean or object"))
+        } else if !is(vr, result.ok): {
+            vr
+        } else {
+            result.ok(sorted)
+        }
+    }
+}
+
+def SchemaCfg(schema_path = "", has_data = false, data_path = "-")
+
+def parse_cli(args, i, n, cfg) {
+    using list.get(args, i): -> a
+    using i + 1 < n -> has_next
+    using list.get(args, i + 1): -> nxt
+    if i >= n {
+        cfg.schema_path == "" ? result.err("missing required --schema <SCHEMA.json>") : result.ok(cfg)
+    } else if a == "--schema" {
+        !has_next ? result.err("--schema requires a file path") : parse_cli(args, i + 2, n, cfg(schema_path = nxt)):
+    } else if str.starts_with(a, "--schema="): {
+        parse_cli(args, i + 1, n, cfg(schema_path = str.slice(a, 9, str.len(a):):)):
+    } else if a != "-" && str.starts_with(a, "-"): {
+        result.err("unknown flag: {a}")
+    } else if cfg.has_data {
+        result.err("unexpected extra argument: {a}")
+    } else {
+        parse_cli(args, i + 1, n, cfg(has_data = true, data_path = a)):
+    }
+}
+
+def read_all_stdin(acc, on_done) {
+    def on_chunk(chunk) {
+        bytes.is_empty(chunk):
+            ? on_done(acc):
+            : read_all_stdin(bytes.concat(acc, chunk):, on_done):
+    }
+    host.read_stdin(io.chunk_size:, on_chunk)
+}
+
+def read_source_bytes(path, on_ok, on_err) {
+    def on_file(r) {
+        !is(r, result.ok): ? on_err(r.error): : on_ok(r.value):
+    }
+    path == "-" ? read_all_stdin(bytes.empty:, on_ok): : host.read_file(path, on_file)
+}
+
+def run_schema(cfg) {
+    def on_serr(e) { io.fail(2, "json-schema: {cfg.schema_path}: {e}\n"): }
+    def on_derr(e) { io.fail(2, "json-schema: {cfg.data_path}: {e}\n"): }
+
+    def on_schema_raw(sraw) {
+        using jsonx.parse_default(sraw): -> sr
+        def on_data_raw(draw) {
+            using jsonx.parse_default(draw): -> dr
+            using jschema.validate(sr.value, dr.value): -> vr
+            using list.is_empty(vr.value): -> is_valid
+            using jsonx.obj_put(jsonx.obj_put(jsonx.obj_empty:, "valid", is_valid):, "errors", jschema.errs_to_json(vr.value, 0, list.len(vr.value):, []):): -> doc
+            using bytes.push_byte(jsonx.to_minify(doc):, 0x0A): -> out_bytes
+            if !is(dr, result.ok): {
+                io.fail(2, "json-schema: invalid instance JSON: {dr.error}\n"):
+            } else if !is(vr, result.ok): {
+                io.fail(2, "json-schema: {vr.error.msg}\n"):
+            } else if is_valid {
+                host.write_stdout(out_bytes, host.flush(host.done()))
+            } else {
+                host.write_stdout(out_bytes, host.flush(io.fail(1, "json-schema: validation failed\n"):))
+            }
+        }
+        !is(sr, result.ok):
+            ? io.fail(2, "json-schema: invalid schema JSON: {sr.error}\n"):
+            : read_source_bytes(cfg.data_path, on_data_raw, on_derr):
+    }
+    read_source_bytes(cfg.schema_path, on_schema_raw, on_serr):
+}
+
+def on_args(args) {
+    using parse_cli(args, 0, list.len(args):, SchemaCfg()): -> cr
+    !is(cr, result.ok): ? io.fail(2, "json-schema: {cr.error}\n"): : run_schema(cr.value):
+}
+
+entry prod io.with_args(on_args):

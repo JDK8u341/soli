@@ -1,0 +1,475 @@
+// diagx — Source-Span Diagnostic Renderer (2D byte/char/visual-column projection,
+// CJK/Emoji/Tab alignment, overlapping & multi-line spans, ANSI SGR, JSON & SARIF 2.1.0) (#19).
+import "./jsonx.soli"
+import "./unicodex.soli"
+
+def diagx_ansi {
+    (
+        bytes.from_list([0x1B, 0x5B, 0x31, 0x3B, 0x33, 0x31, 0x6D]):, // 0: bold red (error)
+        bytes.from_list([0x1B, 0x5B, 0x31, 0x3B, 0x33, 0x33, 0x6D]):, // 1: bold yellow (warning)
+        bytes.from_list([0x1B, 0x5B, 0x31, 0x3B, 0x33, 0x36, 0x6D]):, // 2: bold cyan (info)
+        bytes.from_list([0x1B, 0x5B, 0x31, 0x3B, 0x33, 0x34, 0x6D]):, // 3: bold blue (gutter/secondary)
+        bytes.from_list([0x1B, 0x5B, 0x30, 0x6D]):                    // 4: reset
+    )
+}
+
+def diagx {
+    // --- Line-start index & O(log L) coordinate projection ---
+    def build_line_starts(src) {
+        using bytes.len(src): -> n
+        def loop(pos, acc) {
+            using bytes.index_of(src, 0x0A, pos): -> nl
+            nl < 0 ? acc : loop(nl + 1, list.push(acc, nl + 1):):
+        }
+        loop(0, [0]):
+    }
+
+    // Binary search largest idx in [0..num_lines-1] with starts[idx] <= offset.
+    def find_line_idx(starts, num_lines, offset) {
+        def loop(lo, hi) {
+            using (lo + hi + 1) / 2 -> mid
+            if lo >= hi {
+                lo
+            } else if list.get(starts, mid): <= offset {
+                loop(mid, hi):
+            } else {
+                loop(lo, mid - 1):
+            }
+        }
+        loop(0, num_lines - 1):
+    }
+
+    // Returns (line_start, content_end) for 0-based line `idx`.
+    def line_bounds(src, src_len, starts, num_lines, idx) {
+        using list.get(starts, idx): -> ls
+        using idx + 1 < num_lines ? list.get(starts, idx + 1): - 1 : src_len -> raw_end
+        using raw_end > ls && bytes.get(src, raw_end - 1): == 0x0D ? raw_end - 1 : raw_end -> cend
+        (ls, cend)
+    }
+
+    // Project byte `offset` -> (line_1based, char_col_1based, visual_col_0based).
+    def project_offset(src, src_len, starts, num_lines, offset, tab_width) {
+        using find_line_idx(starts, num_lines, offset): -> idx
+        using line_bounds(src, src_len, starts, num_lines, idx): -> bnd
+        using tuple.first(bnd): -> ls
+        using tuple.second(bnd): -> cend
+        using offset < cend ? offset : cend -> target
+        using unicodex.project_prefix(bytes.slice(src, ls, target):, target - ls, tab_width): -> pr
+        target <= ls
+            ? (idx + 1, 1, 0)
+            : (idx + 1, tuple.first(pr):, tuple.second(pr):)
+    }
+
+    // --- JSON diagnostic schema validation & projection ---
+    def is_valid_utf8_boundary(src, src_len, off) {
+        off == src_len || (bytes.get(src, off): & 0xC0) != 0x80
+    }
+
+    def parse_exact_int(v) {
+        using jsonx.num_to_int(v): -> r
+        if !jsonx.is_num(v): {
+            result.err("expected integer")
+        } else if !jsonx.num_is_int(v): {
+            result.err("expected integer, got non-integer number")
+        } else {
+            r
+        }
+    }
+
+    def validate_and_project_spans(src, src_len, starts, num_lines, tab_width, spans_arr, i, n, acc) {
+        using list.get(spans_arr, i): -> sp
+        using jsonx.obj_lookup(sp, "start"): -> r_st
+        using jsonx.obj_lookup(sp, "end"): -> r_en
+        using jsonx.obj_lookup(sp, "label"): -> r_lb
+        using jsonx.obj_lookup(sp, "primary"): -> r_pr
+        using parse_exact_int(tuple.second(r_st):): -> ps
+        using parse_exact_int(tuple.second(r_en):): -> pe
+        using ps.value -> s_off
+        using pe.value -> e_off
+        using tuple.first(r_lb): && !jsonx.is_null(tuple.second(r_lb):): -> has_lb
+        using tuple.first(r_pr): && !jsonx.is_null(tuple.second(r_pr):): -> has_pr
+        using has_lb ? tuple.second(r_lb): : "" -> lb
+        using has_pr ? tuple.second(r_pr): : false -> pr
+        using project_offset(src, src_len, starts, num_lines, s_off, tab_width): -> p1
+        using s_off == e_off ? p1 : project_offset(src, src_len, starts, num_lines, e_off, tab_width): -> p2
+        // Resolved span tuple (11 fields):
+        //   0:orig_idx, 1:start, 2:end, 3:primary, 4:label,
+        //   5:s_line, 6:s_col, 7:s_vcol, 8:e_line, 9:e_col, 10:e_vcol
+        using (i, s_off, e_off, pr, lb, tuple.get(p1, 0):, tuple.get(p1, 1):, tuple.get(p1, 2):, tuple.get(p2, 0):, tuple.get(p2, 1):, tuple.get(p2, 2):) -> resolved
+        if i >= n {
+            result.ok(acc)
+        } else if !jsonx.is_obj(sp): {
+            result.err("span must be a JSON object")
+        } else if !tuple.first(r_st): || !tuple.first(r_en): {
+            result.err("span requires integer 'start' and 'end'")
+        } else if !is(ps, result.ok): || !is(pe, result.ok): {
+            result.err("span 'start' and 'end' must be integers")
+        } else if s_off < 0 || e_off < s_off || e_off > src_len {
+            result.err("span [{s_off}, {e_off}) out of source bounds [0, {src_len}]")
+        } else if !is_valid_utf8_boundary(src, src_len, s_off): || !is_valid_utf8_boundary(src, src_len, e_off): {
+            result.err("span offset falls on a UTF-8 continuation byte")
+        } else if has_lb && !jsonx.is_str(tuple.second(r_lb):): {
+            result.err("span 'label' must be a string")
+        } else if has_pr && !jsonx.is_bool(tuple.second(r_pr):): {
+            result.err("span 'primary' must be a boolean")
+        } else {
+            validate_and_project_spans(src, src_len, starts, num_lines, tab_width, spans_arr, i + 1, n, list.push(acc, resolved):):
+        }
+    }
+
+    def validate_and_project_diags(src, src_len, starts, num_lines, tab_width, diags_arr, i, n, acc) {
+        using list.get(diags_arr, i): -> d
+        using jsonx.obj_lookup(d, "severity"): -> r_sev
+        using jsonx.obj_lookup(d, "code"): -> r_code
+        using jsonx.obj_lookup(d, "message"): -> r_msg
+        using jsonx.obj_lookup(d, "note"): -> r_note
+        using jsonx.obj_lookup(d, "spans"): -> r_sp
+        using tuple.second(r_sev): -> sev
+        using tuple.first(r_code): && !jsonx.is_null(tuple.second(r_code):): -> has_code
+        using tuple.first(r_note): && !jsonx.is_null(tuple.second(r_note):): -> has_note
+        using has_code ? tuple.second(r_code): : "" -> code_s
+        using has_note ? tuple.second(r_note): : "" -> note_s
+        using tuple.second(r_sp): -> sp_arr
+        using validate_and_project_spans(src, src_len, starts, num_lines, tab_width, sp_arr, 0, list.len(sp_arr):, []): -> sp_res
+        if i >= n {
+            result.ok(acc)
+        } else if !jsonx.is_obj(d): {
+            result.err("diagnostic entry must be a JSON object")
+        } else if !tuple.first(r_sev): || !jsonx.is_str(sev): || (sev != "error" && sev != "warning" && sev != "info") {
+            result.err("diagnostic 'severity' must be 'error', 'warning', or 'info'")
+        } else if has_code && !jsonx.is_str(tuple.second(r_code):): {
+            result.err("diagnostic 'code' must be a string")
+        } else if !tuple.first(r_msg): || !jsonx.is_str(tuple.second(r_msg):): {
+            result.err("diagnostic requires string 'message'")
+        } else if has_note && !jsonx.is_str(tuple.second(r_note):): {
+            result.err("diagnostic 'note' must be a string")
+        } else if !tuple.first(r_sp): || !jsonx.is_arr(sp_arr): || list.len(sp_arr): == 0 {
+            result.err("diagnostic requires non-empty 'spans' array")
+        } else if !is(sp_res, result.ok): {
+            sp_res
+        } else {
+            validate_and_project_diags(
+                src, src_len, starts, num_lines, tab_width, diags_arr, i + 1, n,
+                list.push(acc, (sev, code_s, tuple.second(r_msg):, note_s, sp_res.value)):
+            ):
+        }
+    }
+
+    // Parse & validate diagnostic JSON against `src`, returning result.ok((file_s, starts, resolved_diags))
+    def load_and_project(src, diag_bytes, tab_width) {
+        using bytes.len(src): -> src_len
+        using build_line_starts(src): -> starts
+        using list.len(starts): -> num_lines
+        using jsonx.parse_default(diag_bytes): -> pr
+        using pr.value -> root
+        using jsonx.obj_lookup(root, "file"): -> r_file
+        using jsonx.obj_lookup(root, "diagnostics"): -> r_diags
+        using validate_and_project_diags(src, src_len, starts, num_lines, tab_width, tuple.second(r_diags):, 0, list.len(tuple.second(r_diags):):, []): -> dr
+        if !bytes.is_valid_utf8(src): {
+            result.err("source file is not valid UTF-8")
+        } else if !is(pr, result.ok): {
+            result.err("invalid diagnostic JSON: {pr.error}")
+        } else if !jsonx.is_obj(root): {
+            result.err("diagnostic input root must be a JSON object")
+        } else if !tuple.first(r_file): || !jsonx.is_str(tuple.second(r_file):): || tuple.second(r_file): == "" {
+            result.err("diagnostic input requires non-empty string 'file'")
+        } else if !tuple.first(r_diags): || !jsonx.is_arr(tuple.second(r_diags):): {
+            result.err("diagnostic input requires array 'diagnostics'")
+        } else if !is(dr, result.ok): {
+            dr
+        } else {
+            result.ok((tuple.second(r_file):, starts, dr.value))
+        }
+    }
+
+    // --- Helper: find primary span index ---
+    def primary_span_idx(spans, i, n) {
+        if i >= n {
+            0
+        } else if tuple.get(list.get(spans, i):, 3): {
+            i
+        } else {
+            primary_span_idx(spans, i + 1, n):
+        }
+    }
+
+    // --- Renderer 1: --format json (direct streaming bytes) ---
+    def emit_json_spans(spans, i, n, acc) {
+        using list.get(spans, i): -> sp
+        using i > 0 ? bytes.push_byte(acc, 0x2C): : acc -> a0
+        using tuple.get(sp, 3): ? "true" : "false" -> pr_s
+        using bytes.concat(
+            a0,
+            "\{\"start\":{tuple.get(sp, 1):},\"end\":{tuple.get(sp, 2):},\"primary\":{pr_s},\"label\":",
+            jsonx.encode_string(tuple.get(sp, 4):):,
+            ",\"start_line\":{tuple.get(sp, 5):},\"start_col\":{tuple.get(sp, 6):},\"start_visual_col\":{tuple.get(sp, 7):},\"end_line\":{tuple.get(sp, 8):},\"end_col\":{tuple.get(sp, 9):},\"end_visual_col\":{tuple.get(sp, 10):}}"
+        ): -> a1
+        i >= n ? acc : emit_json_spans(spans, i + 1, n, a1):
+    }
+
+    def emit_json_diags(diags, i, n, acc) {
+        using list.get(diags, i): -> d
+        using tuple.get(d, 0): -> sev
+        using tuple.get(d, 1): -> code_s
+        using tuple.get(d, 2): -> msg_s
+        using tuple.get(d, 3): -> note_s
+        using tuple.get(d, 4): -> spans
+        using i > 0 ? bytes.push_byte(acc, 0x2C): : acc -> a0
+        using bytes.concat(a0, "\{\"severity\":", jsonx.encode_string(sev):): -> a1
+        using code_s == "" ? a1 : bytes.concat(a1, ",\"code\":", jsonx.encode_string(code_s):): -> a2
+        using bytes.concat(a2, ",\"message\":", jsonx.encode_string(msg_s):): -> a3
+        using note_s == "" ? a3 : bytes.concat(a3, ",\"note\":", jsonx.encode_string(note_s):): -> a4
+        using bytes.concat(emit_json_spans(spans, 0, list.len(spans):, bytes.concat(a4, ",\"spans\":["):):, "]}"): -> a5
+        i >= n ? acc : emit_json_diags(diags, i + 1, n, a5):
+    }
+
+    def render_json(file_s, diags) {
+        using bytes.concat("\{\"file\":", jsonx.encode_string(file_s):, ",\"diagnostics\":["): -> head
+        bytes.concat(emit_json_diags(diags, 0, list.len(diags):, head):, "]}\n"):
+    }
+
+    // --- Renderer 2: --format sarif (OASIS SARIF 2.1.0) ---
+    def sarif_phys_loc(file_json, sp) {
+        using tuple.get(sp, 1): -> st
+        using tuple.get(sp, 2): - st -> blen
+        bytes.concat(
+            "\{\"artifactLocation\":\{\"uri\":", file_json,
+            "},\"region\":\{\"startLine\":{tuple.get(sp, 5):},\"startColumn\":{tuple.get(sp, 6):},\"endLine\":{tuple.get(sp, 8):},\"endColumn\":{tuple.get(sp, 9):},\"byteOffset\":{st},\"byteLength\":{blen}}}"
+        ):
+    }
+
+    def emit_sarif_related(file_json, spans, p_idx, i, n, rel_id, acc) {
+        using list.get(spans, i): -> sp
+        using rel_id > 1 ? bytes.push_byte(acc, 0x2C): : acc -> a0
+        using bytes.concat(
+            a0,
+            "\{\"id\":{rel_id},\"message\":\{\"text\":", jsonx.encode_string(tuple.get(sp, 4):):,
+            "},\"physicalLocation\":", sarif_phys_loc(file_json, sp):, "}"
+        ): -> a1
+        if i >= n {
+            acc
+        } else if i == p_idx {
+            emit_sarif_related(file_json, spans, p_idx, i + 1, n, rel_id, acc):
+        } else {
+            emit_sarif_related(file_json, spans, p_idx, i + 1, n, rel_id + 1, a1):
+        }
+    }
+
+    def emit_sarif_results(file_json, diags, i, n, acc) {
+        using list.get(diags, i): -> d
+        using tuple.get(d, 0): -> sev
+        using tuple.get(d, 1): -> code_s
+        using tuple.get(d, 2): -> msg_s
+        using tuple.get(d, 4): -> spans
+        using list.len(spans): -> sn
+        using primary_span_idx(spans, 0, sn): -> p_idx
+        using list.get(spans, p_idx): -> p_sp
+        using sev == "info" ? "note" : sev -> level_s
+        using i > 0 ? bytes.push_byte(acc, 0x2C): : acc -> a0
+        using code_s == ""
+            ? bytes.concat(a0, "\{\"level\":\"{level_s}\""):
+            : bytes.concat(a0, "\{\"ruleId\":", jsonx.encode_string(code_s):, ",\"level\":\"{level_s}\""): -> a1
+        using bytes.concat(
+            a1,
+            ",\"message\":\{\"text\":", jsonx.encode_string(msg_s):,
+            "},\"locations\":[\{\"physicalLocation\":", sarif_phys_loc(file_json, p_sp):, "}]"
+        ): -> a2
+        using sn > 1
+            ? bytes.concat(emit_sarif_related(file_json, spans, p_idx, 0, sn, 1, bytes.concat(a2, ",\"relatedLocations\":["):):, "]}"):
+            : bytes.push_byte(a2, 0x7D): -> a3
+        i >= n ? acc : emit_sarif_results(file_json, diags, i + 1, n, a3):
+    }
+
+    def render_sarif(file_s, diags) {
+        using jsonx.encode_string(file_s): -> file_json
+        using bytes.from_str("\{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[\{\"tool\":\{\"driver\":\{\"name\":\"errdiag\"}},\"results\":["): -> head
+        bytes.concat(emit_sarif_results(file_json, diags, 0, list.len(diags):, head):, "]}]}\n"):
+    }
+
+    // --- Renderer 3: --format text (plain & ANSI SGR) ---
+    def effective_end_line(starts, sp) {
+        using tuple.get(sp, 1): -> st
+        using tuple.get(sp, 2): -> en
+        using tuple.get(sp, 5): -> s_line
+        using tuple.get(sp, 8): -> e_line
+        if st == en || s_line == e_line {
+            s_line
+        } else if en == list.get(starts, e_line - 1): {
+            e_line - 1
+        } else {
+            e_line
+        }
+    }
+
+    // Insert unique sorted 1-based line number into ascending `lines` list.
+    def insert_unique_int(lst, i, n, val, out, done) {
+        using list.get(lst, i): -> cur
+        if i >= n {
+            done ? out : list.push(out, val):
+        } else if !done && val == cur {
+            insert_unique_int(lst, i + 1, n, val, list.push(out, cur):, true):
+        } else if !done && val < cur {
+            insert_unique_int(lst, i + 1, n, val, list.push(list.push(out, val):, cur):, true):
+        } else {
+            insert_unique_int(lst, i + 1, n, val, list.push(out, cur):, done):
+        }
+    }
+
+    def add_line_range(lines, cur_l, end_l) {
+        cur_l > end_l
+            ? lines
+            : add_line_range(insert_unique_int(lines, 0, list.len(lines):, cur_l, [], false):, cur_l + 1, end_l):
+    }
+
+    def collect_affected_lines(starts, spans, i, n, lines) {
+        using list.get(spans, i): -> sp
+        using tuple.get(sp, 5): -> s_line
+        using effective_end_line(starts, sp): -> eff_e
+        i >= n
+            ? lines
+            : collect_affected_lines(starts, spans, i + 1, n, add_line_range(lines, s_line, eff_e):):
+    }
+
+    // Annotation tuple: (v_start, primary, v_end, orig_idx, show_label, label_s)
+    def ann_less(a, b) {
+        using tuple.get(a, 0): -> as0
+        using tuple.get(b, 0): -> bs0
+        using tuple.get(a, 1): -> ap
+        using tuple.get(b, 1): -> bp
+        using tuple.get(a, 2): -> ae
+        using tuple.get(b, 2): -> be
+        if as0 != bs0 {
+            as0 < bs0
+        } else if ap != bp {
+            ap && !bp
+        } else if ae != be {
+            ae < be
+        } else {
+            tuple.get(a, 3): < tuple.get(b, 3):
+        }
+    }
+
+    def insert_ann(lst, i, n, item, out, done) {
+        using list.get(lst, i): -> cur
+        if i >= n {
+            done ? out : list.push(out, item):
+        } else if !done && ann_less(item, cur): {
+            insert_ann(lst, i + 1, n, item, list.push(list.push(out, item):, cur):, true):
+        } else {
+            insert_ann(lst, i + 1, n, item, list.push(out, cur):, done):
+        }
+    }
+
+    def collect_line_anns(starts, spans, line_num, line_vw, i, n, acc) {
+        using list.get(spans, i): -> sp
+        using tuple.get(sp, 0): -> orig_idx
+        using tuple.get(sp, 1): -> st
+        using tuple.get(sp, 2): -> en
+        using tuple.get(sp, 3): -> primary
+        using tuple.get(sp, 4): -> label_s
+        using tuple.get(sp, 5): -> s_line
+        using tuple.get(sp, 7): -> s_vcol
+        using tuple.get(sp, 8): -> e_line
+        using tuple.get(sp, 10): -> e_vcol
+        using effective_end_line(starts, sp): -> eff_e
+        using line_num == s_line ? s_vcol : 0 -> vs
+        using (st == en)
+            ? s_vcol + 1
+            : (s_line == e_line
+                ? (e_vcol > s_vcol ? e_vcol : s_vcol + 1)
+                : (line_num == s_line
+                    ? (line_vw > s_vcol + 1 ? line_vw : s_vcol + 1)
+                    : (line_num < e_line
+                        ? (line_vw > 1 ? line_vw : 1)
+                        : (e_vcol > 1 ? e_vcol : 1)))) -> ve
+        using (vs, primary, ve, orig_idx, line_num == eff_e && label_s != "", label_s) -> ann
+        if i >= n {
+            acc
+        } else if line_num < s_line || line_num > eff_e {
+            collect_line_anns(starts, spans, line_num, line_vw, i + 1, n, acc):
+        } else {
+            collect_line_anns(starts, spans, line_num, line_vw, i + 1, n, insert_ann(acc, 0, list.len(acc):, ann, [], false):):
+        }
+    }
+
+    def sev_color_bytes(sev) {
+        using diagx_ansi: -> a
+        sev == "error" ? tuple.get(a, 0): : (sev == "warning" ? tuple.get(a, 1): : tuple.get(a, 2):)
+    }
+
+    def wrap_ansi(use_color, col_b, txt) {
+        use_color ? bytes.concat(col_b, txt, tuple.get(diagx_ansi:, 4):): : bytes.from_str(txt):
+    }
+
+    def render_anns(anns, i, n, pad, use_color, sev_col, blue_col, acc) {
+        using list.get(anns, i): -> ann
+        using tuple.get(ann, 0): -> vs
+        using tuple.get(ann, 1): -> primary
+        using tuple.get(ann, 2): -> ve
+        using tuple.get(ann, 4): -> show_lb
+        using tuple.get(ann, 5): -> lb
+        using ve - vs > 1 ? ve - vs : 1 -> w
+        using bytes.repeat(primary ? 0x5E : 0x2D, w): -> marks
+        using show_lb ? bytes.concat(marks, " ", lb): : marks -> body
+        using wrap_ansi(use_color, primary ? sev_col : blue_col, body): -> cbody
+        using bytes.concat(acc, pad, " ", wrap_ansi(use_color, blue_col, "|"):, " ", bytes.repeat(0x20, vs):, cbody, "\n"): -> acc1
+        i >= n ? acc : render_anns(anns, i + 1, n, pad, use_color, sev_col, blue_col, acc1):
+    }
+
+    def render_lines(src, src_len, starts, num_lines, tab_width, spans, lines, i, ln, prev_l, gw, pad, use_color, sev_col, blue_col, acc) {
+        using list.get(lines, i): -> line_num
+        using i > 0 && line_num > prev_l + 1 -> need_gap
+        using need_gap ? bytes.concat(acc, pad, " ", wrap_ansi(use_color, blue_col, "..."):, "\n"): : acc -> acc0
+        using line_bounds(src, src_len, starts, num_lines, line_num - 1): -> bnd
+        using bytes.slice(src, tuple.first(bnd):, tuple.second(bnd):): -> raw_line
+        using unicodex.expand_tabs_and_width(raw_line, tab_width): -> exp
+        using tuple.first(exp): -> disp_line
+        using tuple.second(exp): -> line_vw
+        using to_str(line_num): -> lnum_s
+        using bytes.concat(bytes.repeat(0x20, gw - bytes.len(bytes.from_str(lnum_s):):):, lnum_s): -> lnum_padded
+        using bytes.concat(acc0, wrap_ansi(use_color, blue_col, lnum_padded):, " ", wrap_ansi(use_color, blue_col, "|"):, " ", disp_line, "\n"): -> acc1
+        using collect_line_anns(starts, spans, line_num, line_vw, 0, list.len(spans):, []): -> anns
+        using render_anns(anns, 0, list.len(anns):, pad, use_color, sev_col, blue_col, acc1): -> acc2
+        i >= ln ? acc : render_lines(src, src_len, starts, num_lines, tab_width, spans, lines, i + 1, ln, line_num, gw, pad, use_color, sev_col, blue_col, acc2):
+    }
+
+    def render_one_text(src, src_len, starts, num_lines, tab_width, file_s, d, use_color, acc) {
+        using tuple.get(d, 0): -> sev
+        using tuple.get(d, 1): -> code_s
+        using tuple.get(d, 2): -> msg_s
+        using tuple.get(d, 3): -> note_s
+        using tuple.get(d, 4): -> spans
+        using sev_color_bytes(sev): -> sev_col
+        using tuple.get(diagx_ansi:, 3): -> blue_col
+        using collect_affected_lines(starts, spans, 0, list.len(spans):, []): -> lines
+        using list.len(lines): -> ln
+        using list.get(lines, ln - 1): -> max_l
+        using bytes.len(bytes.from_str(to_str(max_l):):): -> gw
+        using bytes.repeat(0x20, gw): -> pad
+        using list.get(spans, primary_span_idx(spans, 0, list.len(spans):):): -> psp
+        using code_s == "" ? sev : "{sev}[{code_s}]" -> head_tok
+        using bytes.concat(
+            acc,
+            wrap_ansi(use_color, sev_col, head_tok):, ": ", msg_s, "\n",
+            pad, wrap_ansi(use_color, blue_col, "-->"):, " ", file_s, ":{tuple.get(psp, 5):}:{tuple.get(psp, 6):}\n",
+            pad, " ", wrap_ansi(use_color, blue_col, "|"):, "\n"
+        ): -> acc1
+        using render_lines(src, src_len, starts, num_lines, tab_width, spans, lines, 0, ln, 0, gw, pad, use_color, sev_col, blue_col, acc1): -> acc2
+        note_s == ""
+            ? acc2
+            : bytes.concat(acc2, pad, " ", wrap_ansi(use_color, blue_col, "="):, " note: ", note_s, "\n"):
+    }
+
+    def render_text(src, starts, file_s, diags, tab_width, use_color) {
+        using bytes.len(src): -> src_len
+        using list.len(starts): -> num_lines
+        using list.len(diags): -> dn
+        def loop(i, acc) {
+            using i > 0 ? bytes.push_byte(acc, 0x0A): : acc -> acc0
+            i >= dn
+                ? acc
+                : loop(i + 1, render_one_text(src, src_len, starts, num_lines, tab_width, file_s, list.get(diags, i):, use_color, acc0):):
+        }
+        loop(0, bytes.empty:):
+    }
+}

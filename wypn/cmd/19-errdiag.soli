@@ -1,0 +1,193 @@
+// WYPN #19 — Source-Span Diagnostic Renderer & SARIF Exporter (`errdiag`).
+import "../lib/diagx.soli"
+
+def errdiag_cli {
+    def strip_eq(arg, prefix) {
+        using bytes.from_str(arg): -> b
+        using bytes.len(bytes.from_str(prefix):): -> plen
+        bytes.starts_with(b, prefix):
+            ? result.ok(bytes.to_str(bytes.slice(b, plen, bytes.len(b):):):)
+            : result.err("no")
+    }
+
+    // Parse CLI flags.
+    // Returns result.ok((source_path, diag_path, fmt, color_mode, tab_width))
+    // fmt: 0=text, 1=sarif, 2=json
+    // color_mode: 0=auto, 1=always, 2=never
+    def parse_args(args) {
+        using list.len(args): -> n
+
+        def parse_fmt(s) {
+            s == "text" ? result.ok(0)
+                : (s == "sarif" ? result.ok(1)
+                : (s == "json" ? result.ok(2) : result.err("unknown --format: {s}")))
+        }
+
+        def parse_color(s) {
+            s == "auto" ? result.ok(0)
+                : (s == "always" ? result.ok(1)
+                : (s == "never" ? result.ok(2) : result.err("unknown --color: {s}")))
+        }
+
+        def parse_tw(s) {
+            using parse_int(s): -> r
+            !is(r, result.ok): || r.value <= 0 ? result.err("invalid --tab-width: {s}") : r
+        }
+
+        def loop(i, src_p, has_src, diag_p, has_diag, fmt, col, tw) {
+            using list.get(args, i): -> a
+            using strip_eq(a, "--source="): -> eq_s
+            using strip_eq(a, "--diag="): -> eq_d
+            using strip_eq(a, "--format="): -> eq_f
+            using strip_eq(a, "--color="): -> eq_c
+            using strip_eq(a, "--tab-width="): -> eq_t
+            if i >= n {
+                if !has_src {
+                    result.err("missing required --source <FILE>")
+                } else if !has_diag {
+                    result.err("missing required --diag <FILE|->")
+                } else {
+                    result.ok((src_p, diag_p, fmt, col, tw))
+                }
+            } else if a == "--source" {
+                i + 1 >= n
+                    ? result.err("--source requires a value")
+                    : loop(i + 2, list.get(args, i + 1):, true, diag_p, has_diag, fmt, col, tw):
+            } else if is(eq_s, result.ok): {
+                loop(i + 1, eq_s.value, true, diag_p, has_diag, fmt, col, tw):
+            } else if a == "--diag" {
+                i + 1 >= n
+                    ? result.err("--diag requires a value")
+                    : loop(i + 2, src_p, has_src, list.get(args, i + 1):, true, fmt, col, tw):
+            } else if is(eq_d, result.ok): {
+                loop(i + 1, src_p, has_src, eq_d.value, true, fmt, col, tw):
+            } else if a == "--format" {
+                i + 1 >= n
+                    ? result.err("--format requires a value")
+                    : set_fmt(i + 2, src_p, has_src, diag_p, has_diag, list.get(args, i + 1):, col, tw):
+            } else if is(eq_f, result.ok): {
+                set_fmt(i + 1, src_p, has_src, diag_p, has_diag, eq_f.value, col, tw):
+            } else if a == "--color" {
+                i + 1 >= n
+                    ? result.err("--color requires a value")
+                    : set_col(i + 2, src_p, has_src, diag_p, has_diag, fmt, list.get(args, i + 1):, tw):
+            } else if is(eq_c, result.ok): {
+                set_col(i + 1, src_p, has_src, diag_p, has_diag, fmt, eq_c.value, tw):
+            } else if a == "--tab-width" {
+                i + 1 >= n
+                    ? result.err("--tab-width requires a value")
+                    : set_tw(i + 2, src_p, has_src, diag_p, has_diag, fmt, col, list.get(args, i + 1):):
+            } else if is(eq_t, result.ok): {
+                set_tw(i + 1, src_p, has_src, diag_p, has_diag, fmt, col, eq_t.value):
+            } else {
+                result.err("unknown argument: {a}")
+            }
+        }
+
+        def set_fmt(ni, src_p, has_src, diag_p, has_diag, raw, col, tw) {
+            using parse_fmt(raw): -> r
+            !is(r, result.ok): ? r : loop(ni, src_p, has_src, diag_p, has_diag, r.value, col, tw):
+        }
+
+        def set_col(ni, src_p, has_src, diag_p, has_diag, fmt, raw, tw) {
+            using parse_color(raw): -> r
+            !is(r, result.ok): ? r : loop(ni, src_p, has_src, diag_p, has_diag, fmt, r.value, tw):
+        }
+
+        def set_tw(ni, src_p, has_src, diag_p, has_diag, fmt, col, raw) {
+            using parse_tw(raw): -> r
+            !is(r, result.ok): ? r : loop(ni, src_p, has_src, diag_p, has_diag, fmt, col, r.value):
+        }
+
+        loop(0, "", false, "", false, 0, 0, 4):
+    }
+
+    def read_stream_all(path, on_ok) {
+        def on_chunk(acc, chunk) { io.next(bytes.concat(acc, chunk):) }
+        def on_eof(acc) { on_ok(acc): }
+        def on_err(msg) { io.fail(1, "errdiag: {msg}\n"): }
+        io.stream_file(path, 65536, bytes.empty:, on_chunk, on_eof, on_err):
+    }
+
+    def run_parsed(parsed) {
+        using tuple.get(parsed, 0): -> src_path
+        using tuple.get(parsed, 1): -> diag_path
+        using tuple.get(parsed, 2): -> fmt
+        using tuple.get(parsed, 3): -> color_mode
+        using tuple.get(parsed, 4): -> tab_width
+
+        def execute(src_bytes, diag_bytes, use_color) {
+            using diagx.load_and_project(src_bytes, diag_bytes, tab_width): -> res
+            using tuple.get(res.value, 0): -> file_s
+            using tuple.get(res.value, 1): -> starts
+            using tuple.get(res.value, 2): -> diags
+            using fmt == 0
+                ? diagx.render_text(src_bytes, starts, file_s, diags, tab_width, use_color):
+                : (fmt == 1 ? diagx.render_sarif(file_s, diags): : diagx.render_json(file_s, diags):) -> out_bytes
+            if !is(res, result.ok): {
+                io.fail(1, "errdiag: {res.error}\n"):
+            } else if bytes.is_empty(out_bytes): {
+                host.flush(host.done())
+            } else {
+                host.write_stdout(out_bytes, host.flush(host.done()))
+            }
+        }
+
+        def after_both(src_bytes, diag_bytes) {
+            def on_fc(fc) {
+                execute(src_bytes, diag_bytes, !is_nil(fc): && fc == "1"):
+            }
+            def on_nc(nc) {
+                if !is_nil(nc): && nc != "" {
+                    execute(src_bytes, diag_bytes, false):
+                } else {
+                    host.env_get("FORCE_COLOR", on_fc)
+                }
+            }
+            if fmt != 0 || color_mode == 2 {
+                execute(src_bytes, diag_bytes, false):
+            } else if color_mode == 1 {
+                execute(src_bytes, diag_bytes, true):
+            } else {
+                host.env_get("NO_COLOR", on_nc)
+            }
+        }
+
+        def on_src_read(sres) {
+            def on_diag_bytes(dbytes) {
+                after_both(sres.value, dbytes):
+            }
+            def on_diag_file(dres) {
+                if !is(dres, result.ok): {
+                    io.fail(1, "errdiag: {dres.error}\n"):
+                } else {
+                    after_both(sres.value, dres.value):
+                }
+            }
+            if !is(sres, result.ok): {
+                io.fail(1, "errdiag: {sres.error}\n"):
+            } else if diag_path == "-" {
+                read_stream_all("-", on_diag_bytes):
+            } else {
+                host.read_file(diag_path, on_diag_file)
+            }
+        }
+
+        host.read_file(src_path, on_src_read)
+    }
+
+    def on_args(args) {
+        using parse_args(args): -> pr
+        if !is(pr, result.ok): {
+            io.fail(2, "errdiag: {pr.error}\n"):
+        } else {
+            run_parsed(pr.value):
+        }
+    }
+
+    def main {
+        io.with_args(on_args):
+    }
+}
+
+entry main errdiag_cli.main:

@@ -1,0 +1,128 @@
+// Challenge #11: Strict RFC 8259 JSON Codec & RFC 8785 JCS (`jsoncodec`)
+// Idiomatic 7-keyword Pure Soli: iterative explicit-stack `jsonx` + `std/io`.
+import "../lib/coreio.soli"
+import "../lib/jsonx.soli"
+
+def JsonCfg(sub = "", max_depth = 4096, indent = 2, has_file = false, file_arg = "-")
+
+def jsoncodec_cli {
+    def parse_uint(s) {
+        using parse_int(s): -> r
+        is(r, result.ok): ? r.value : -1
+    }
+
+    def parse_args(args, i, n, cfg) {
+        using list.get(args, i): -> a
+        using i + 1 < n -> has_next
+        using list.get(args, i + 1): -> nxt
+        using parse_uint(nxt): -> dval
+        using parse_uint(str.slice(a, 12, str.len(a):):): -> dv_eq
+        using parse_uint(str.slice(a, 9, str.len(a):):): -> iv_eq
+        if i >= n {
+            result.ok(cfg)
+        } else if a == "--max-depth" {
+            if !has_next { result.err("--max-depth requires an integer >= 1") }
+            else if dval < 1 { result.err("invalid --max-depth: {nxt}") }
+            else { parse_args(args, i + 2, n, cfg(max_depth = dval)): }
+        } else if str.starts_with(a, "--max-depth="): {
+            dv_eq < 1
+                ? result.err("invalid --max-depth: {a}")
+                : parse_args(args, i + 1, n, cfg(max_depth = dv_eq)):
+        } else if a == "--indent" {
+            if cfg.sub != "pretty" { result.err("--indent is only valid for pretty subcommand") }
+            else if !has_next { result.err("--indent requires an integer in 0..8") }
+            else if dval < 0 || dval > 8 { result.err("invalid --indent: {nxt}") }
+            else { parse_args(args, i + 2, n, cfg(indent = dval)): }
+        } else if str.starts_with(a, "--indent="): {
+            if cfg.sub != "pretty" { result.err("--indent is only valid for pretty subcommand") }
+            else if iv_eq < 0 || iv_eq > 8 { result.err("invalid --indent: {a}") }
+            else { parse_args(args, i + 1, n, cfg(indent = iv_eq)): }
+        } else if a != "-" && str.starts_with(a, "-"): {
+            result.err("unknown flag: {a}")
+        } else if cfg.has_file {
+            result.err("at most one input file may be specified")
+        } else {
+            parse_args(args, i + 1, n, cfg(has_file = true, file_arg = a)):
+        }
+    }
+}
+
+def read_all_stdin(acc, on_done) {
+    def on_chunk(chunk) {
+        bytes.is_empty(chunk):
+            ? on_done(acc):
+            : read_all_stdin(bytes.concat(acc, chunk):, on_done):
+    }
+    host.read_stdin(io.chunk_size:, on_chunk)
+}
+
+def run_jsoncodec(cfg) {
+    def emit_top_arr_batch(items, i, n, mode, indent) {
+        using i + 256 < n ? i + 256 : n -> end
+
+        def fmt_range(k, acc) {
+            using jsonx.serialize(list.get(items, k):, mode, indent): -> sr
+            using k > 0 ? bytes.push_byte(acc, 0x2C): : acc -> pre
+            if k >= end {
+                result.ok(acc)
+            } else if !is(sr, result.ok): {
+                sr
+            } else {
+                fmt_range(k + 1, bytes.concat(pre, sr.value):):
+            }
+        }
+
+        using fmt_range(i, i == 0 ? bytes.from_list([0x5B]): : bytes.empty:): -> br
+        if !is(br, result.ok): {
+            io.fail(1, "jsoncodec: {br.error}\n"):
+        } else if end >= n {
+            host.write_stdout(bytes.concat(br.value, bytes.from_str("]\n"):):, host.flush(host.done()))
+        } else {
+            host.write_stdout(br.value, emit_top_arr_batch(items, end, n, mode, indent))
+        }
+    }
+
+    def process(raw) {
+        using jsonx.parse(raw, cfg.max_depth): -> pr
+        using cfg.sub == "minify" ? 0 : (cfg.sub == "pretty" ? 1 : 2) -> mode
+        using jsonx.serialize(pr.value, mode, cfg.indent): -> sr
+        if !is(pr, result.ok): {
+            io.fail(1, "jsoncodec: {pr.error}\n"):
+        } else if cfg.sub == "validate" {
+            host.flush(host.done())
+        } else if mode != 1 && jsonx.is_arr(pr.value): && list.len(pr.value): > 256 {
+            emit_top_arr_batch(pr.value, 0, list.len(pr.value):, mode, cfg.indent):
+        } else if !is(sr, result.ok): {
+            io.fail(1, "jsoncodec: {sr.error}\n"):
+        } else {
+            host.write_stdout(bytes.push_byte(sr.value, 0x0A):, host.flush(host.done()))
+        }
+    }
+
+    def on_file(r) {
+        !is(r, result.ok):
+            ? io.fail(1, "jsoncodec: {cfg.file_arg}: {r.error}\n"):
+            : process(r.value):
+    }
+
+    cfg.file_arg == "-"
+        ? read_all_stdin(bytes.empty:, process):
+        : host.read_file(cfg.file_arg, on_file)
+}
+
+def on_args(args) {
+    using list.len(args): -> n
+    using list.get(args, 0): -> sub
+    using jsoncodec_cli.parse_args(args, 1, n, JsonCfg(sub = sub)): -> res
+    if n == 0 {
+        io.fail(2, "jsoncodec: missing subcommand (validate|minify|pretty|canonical)\n"):
+    } else if sub != "validate" && sub != "minify" && sub != "pretty" && sub != "canonical" {
+        io.fail(2, "jsoncodec: unknown subcommand: {sub}\n"):
+    } else if !is(res, result.ok): {
+        io.fail(2, "jsoncodec: {res.error}\n"):
+    } else {
+        run_jsoncodec(res.value):
+    }
+}
+
+entry prod io.with_args(on_args):

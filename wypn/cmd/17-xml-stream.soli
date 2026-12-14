@@ -1,0 +1,183 @@
+// WYPN #17 — Streaming W3C XML 1.0 Pull-Parser, Namespace Scoper & C14N Canonicalizer (`xml-stream`).
+import "../lib/xmlx.soli"
+
+def xml_cli {
+    def split_query_path(s) {
+        using bytes.from_str(s): -> bs
+        using bytes.len(bs): -> n
+        def loop(pos, acc) {
+            using bytes.index_of(bs, 0x2F, pos): -> sl
+            using sl < 0 ? n : sl -> seg_end
+            using bytes.slice(bs, pos, seg_end): -> part
+            if pos >= n {
+                result.err("empty segment in --path")
+            } else if seg_end == pos {
+                result.err("empty segment in --path")
+            } else if sl < 0 {
+                result.ok(list.push(acc, part):)
+            } else {
+                loop(sl + 1, list.push(acc, part):):
+            }
+        }
+        if n < 2 || bytes.get(bs, 0): != 0x2F {
+            result.err("--path must start with '/' and have at least one segment")
+        } else {
+            loop(1, []):
+        }
+    }
+
+    def parse_nonneg_int(s, min_val, label) {
+        using parse_int(s): -> r
+        !is(r, result.ok): || r.value < min_val
+            ? result.err("invalid {label}: {s}")
+            : r
+    }
+
+    def strip_eq_flag(arg, prefix) {
+        using bytes.from_str(arg): -> b
+        using bytes.len(bytes.from_str(prefix):): -> plen
+        bytes.starts_with(b, prefix):
+            ? result.ok(bytes.to_str(bytes.slice(b, plen, bytes.len(b):):):)
+            : result.err("no")
+    }
+
+    // Parse CLI flags after subcommand.
+    // Returns result.ok((mode, max_depth, max_exp_c, max_exp_b, query_parts, file_path)) or result.err(msg)
+    def parse_args(args) {
+        using list.len(args): -> n
+        using n > 0 ? list.get(args, 0): : "" -> sub
+        using sub == "validate" ? 0 : (sub == "events" ? 1 : (sub == "c14n" ? 2 : (sub == "query-path" ? 3 : -1))) -> mode
+
+        def loop(i, max_d, max_c, max_b, qpath, has_q, file_path, has_file) {
+            using list.get(args, i): -> a
+            using strip_eq_flag(a, "--max-depth="): -> eq_d
+            using strip_eq_flag(a, "--max-entity-expansions="): -> eq_c
+            using strip_eq_flag(a, "--max-entity-bytes="): -> eq_b
+            using strip_eq_flag(a, "--path="): -> eq_p
+            using split_query_path(qpath): -> qr
+            if i >= n {
+                if mode == 3 && !has_q {
+                    result.err("query-path requires --path <SLASH_PATH>")
+                } else if mode == 3 {
+                    !is(qr, result.ok): ? qr : result.ok((mode, max_d, max_c, max_b, qr.value, file_path))
+                } else {
+                    result.ok((mode, max_d, max_c, max_b, [], file_path))
+                }
+            } else if a == "--max-depth" && mode == 0 {
+                if i + 1 >= n {
+                    result.err("--max-depth requires a value")
+                } else {
+                    parse_val_d(i + 2, list.get(args, i + 1):, max_c, max_b, qpath, has_q, file_path, has_file):
+                }
+            } else if is(eq_d, result.ok): && mode == 0 {
+                parse_val_d(i + 1, eq_d.value, max_c, max_b, qpath, has_q, file_path, has_file):
+            } else if a == "--max-entity-expansions" && mode == 0 {
+                if i + 1 >= n {
+                    result.err("--max-entity-expansions requires a value")
+                } else {
+                    parse_val_c(i + 2, max_d, list.get(args, i + 1):, max_b, qpath, has_q, file_path, has_file):
+                }
+            } else if is(eq_c, result.ok): && mode == 0 {
+                parse_val_c(i + 1, max_d, eq_c.value, max_b, qpath, has_q, file_path, has_file):
+            } else if a == "--max-entity-bytes" && mode == 0 {
+                if i + 1 >= n {
+                    result.err("--max-entity-bytes requires a value")
+                } else {
+                    parse_val_b(i + 2, max_d, max_c, list.get(args, i + 1):, qpath, has_q, file_path, has_file):
+                }
+            } else if is(eq_b, result.ok): && mode == 0 {
+                parse_val_b(i + 1, max_d, max_c, eq_b.value, qpath, has_q, file_path, has_file):
+            } else if a == "--path" && mode == 3 {
+                if i + 1 >= n {
+                    result.err("--path requires a value")
+                } else {
+                    loop(i + 2, max_d, max_c, max_b, list.get(args, i + 1):, true, file_path, has_file):
+                }
+            } else if is(eq_p, result.ok): && mode == 3 {
+                loop(i + 1, max_d, max_c, max_b, eq_p.value, true, file_path, has_file):
+            } else if a != "-" && bytes.starts_with(bytes.from_str(a):, "-"): {
+                result.err("unknown option: {a}")
+            } else if has_file {
+                result.err("unexpected extra positional argument: {a}")
+            } else {
+                loop(i + 1, max_d, max_c, max_b, qpath, has_q, a, true):
+            }
+        }
+
+        def parse_val_d(next_i, raw, max_c, max_b, qpath, has_q, file_path, has_file) {
+            using parse_nonneg_int(raw, 1, "--max-depth"): -> r
+            !is(r, result.ok): ? r : loop(next_i, r.value, max_c, max_b, qpath, has_q, file_path, has_file):
+        }
+
+        def parse_val_c(next_i, max_d, raw, max_b, qpath, has_q, file_path, has_file) {
+            using parse_nonneg_int(raw, 0, "--max-entity-expansions"): -> r
+            !is(r, result.ok): ? r : loop(next_i, max_d, r.value, max_b, qpath, has_q, file_path, has_file):
+        }
+
+        def parse_val_b(next_i, max_d, max_c, raw, qpath, has_q, file_path, has_file) {
+            using parse_nonneg_int(raw, 0, "--max-entity-bytes"): -> r
+            !is(r, result.ok): ? r : loop(next_i, max_d, max_c, r.value, qpath, has_q, file_path, has_file):
+        }
+
+        if n == 0 {
+            result.err("usage: xml-stream <validate|events|c14n|query-path> [FLAGS] [FILE]")
+        } else if mode < 0 {
+            result.err("unknown subcommand: {sub}")
+        } else {
+            loop(1, 256, 10000, 1048576, "", false, "-", false):
+        }
+    }
+
+    def run_stream(parsed) {
+        using tuple.get(parsed, 0): -> mode
+        using xmlx.make_config(mode, tuple.get(parsed, 1):, tuple.get(parsed, 2):, tuple.get(parsed, 3):, tuple.get(parsed, 4):): -> cfg
+        using tuple.get(parsed, 5): -> path
+
+        def on_chunk(st, chunk) {
+            using xmlx.feed_chunk(cfg, st, chunk, false): -> r
+            if is(r, xmlx.ChunkErr): {
+                io.err(1, "xml-stream: {r.msg}\n")
+            } else if bytes.is_empty(r.out): {
+                io.next(r.state)
+            } else {
+                io.write(r.out, r.state)
+            }
+        }
+
+        def on_eof(st) {
+            using xmlx.feed_chunk(cfg, st, bytes.empty:, true): -> r
+            using xmlx.state_stats(r.state): -> stats
+            using bytes.from_str("elements={tuple.get(stats, 0):} max_depth={tuple.get(stats, 1):} namespaces={tuple.get(stats, 2):}\n"): -> summary
+            if is(r, xmlx.ChunkErr): {
+                io.fail(1, "xml-stream: {r.msg}\n"):
+            } else if mode == 0 {
+                host.write_stdout(summary, host.flush(host.done()))
+            } else if !bytes.is_empty(r.out): {
+                host.write_stdout(r.out, host.flush(host.done()))
+            } else {
+                host.flush(host.done())
+            }
+        }
+
+        def on_open_err(msg) {
+            io.fail(1, "xml-stream: {msg}\n"):
+        }
+
+        io.stream_file(path, 65536, xmlx.init_state:, on_chunk, on_eof, on_open_err):
+    }
+
+    def on_args(args) {
+        using parse_args(args): -> pr
+        if !is(pr, result.ok): {
+            io.fail(2, "xml-stream: {pr.error}\n"):
+        } else {
+            run_stream(pr.value):
+        }
+    }
+
+    def main {
+        io.with_args(on_args):
+    }
+}
+
+entry main xml_cli.main:

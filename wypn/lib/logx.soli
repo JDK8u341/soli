@@ -1,0 +1,356 @@
+// logx — Injectable Clock/Entropy, Pinned SplitMix64 PRNG, RFC 9562 Monotonic UUIDv7,
+// Hinnant UTC ISO-8601 Formatter, Hierarchical RUST_LOG Filter & Recursive Redactor (#20).
+import "./jsonx.soli"
+
+def logx_const {
+    (
+        int.parse_u64_hex("9E3779B97F4A7C15"): .value, // 0: SplitMix64 gamma
+        int.parse_u64_hex("BF58476D1CE4E5B9"): .value, // 1: SplitMix64 mul1
+        int.parse_u64_hex("94D049BB133111EB"): .value, // 2: SplitMix64 mul2
+        281474976710655                                 // 3: max 48-bit unsigned ms
+    )
+}
+
+def logx {
+    // --- Pinned SplitMix64 PRNG ---
+    def splitmix64_next(state) {
+        using logx_const: -> c
+        using int.add_wrap(state, tuple.get(c, 0):): -> s
+        using int.mul_wrap(int.bit_xor(s, int.ushr(s, 30):):, tuple.get(c, 1):): -> z1
+        using int.mul_wrap(int.bit_xor(z1, int.ushr(z1, 27):):, tuple.get(c, 2):): -> z2
+        using int.bit_xor(z2, int.ushr(z2, 31):): -> z3
+        (z3, s)
+    }
+
+    // Draw 10 random bytes R[0..9]: w1 -> R[0..7] BE, top 2 bytes of w2 -> R[8..9] BE.
+    // Returns (Bytes[10], next_state).
+    def splitmix64_draw10(state) {
+        using splitmix64_next(state): -> p1
+        using tuple.first(p1): -> w1
+        using splitmix64_next(tuple.second(p1):): -> p2
+        using tuple.first(p2): -> w2
+        using bytes.from_list([
+            int.ushr(w1, 56): & 0xFF,
+            int.ushr(w1, 48): & 0xFF,
+            int.ushr(w1, 40): & 0xFF,
+            int.ushr(w1, 32): & 0xFF,
+            int.ushr(w1, 24): & 0xFF,
+            int.ushr(w1, 16): & 0xFF,
+            int.ushr(w1, 8): & 0xFF,
+            w1 & 0xFF,
+            int.ushr(w2, 56): & 0xFF,
+            int.ushr(w2, 48): & 0xFF
+        ]): -> r10
+        (r10, tuple.second(p2):)
+    }
+
+    // --- Hex parsing & RFC 9562 UUIDv7 bit packing ---
+    def hex_digit_val(b) {
+        b >= 0x30 && b <= 0x39 ? b - 0x30
+            : (b >= 0x61 && b <= 0x66 ? b - 0x57
+            : (b >= 0x41 && b <= 0x46 ? b - 0x37 : -1))
+    }
+
+    // Parse exactly 20 hex chars into Bytes[10].
+    def parse_rand_hex20(s) {
+        using bytes.from_str(s): -> bs
+        using bytes.len(bs): -> n
+        def loop(i, acc) {
+            using hex_digit_val(bytes.get(bs, i):): -> hi
+            using hex_digit_val(bytes.get(bs, i + 1):): -> lo
+            if i >= 20 {
+                result.ok(bytes.from_list(acc):)
+            } else if hi < 0 || lo < 0 {
+                result.err("invalid hex in --rand-hex: {s}")
+            } else {
+                loop(i + 2, list.push(acc, (hi << 4) | lo):):
+            }
+        }
+        n != 20 ? result.err("--rand-hex must be exactly 20 hex characters") : loop(0, []):
+    }
+
+    def pack_uuidv7(ms, rand_a_12, r10) {
+        using (ms >> 40) & 0xFF -> b0
+        using (ms >> 32) & 0xFF -> b1
+        using (ms >> 24) & 0xFF -> b2
+        using (ms >> 16) & 0xFF -> b3
+        using (ms >> 8) & 0xFF -> b4
+        using ms & 0xFF -> b5
+        using 0x70 | ((rand_a_12 >> 8) & 0x0F) -> b6
+        using rand_a_12 & 0xFF -> b7
+        using 0x80 | (bytes.get(r10, 2): & 0x3F) -> b8
+        using bytes.get(r10, 3): -> b9
+        using bytes.get(r10, 4): -> b10
+        using bytes.get(r10, 5): -> b11
+        using bytes.get(r10, 6): -> b12
+        using bytes.get(r10, 7): -> b13
+        using bytes.get(r10, 8): -> b14
+        using bytes.get(r10, 9): -> b15
+        using int.to_hex((b0 << 24) | (b1 << 16) | (b2 << 8) | b3, 8): -> p1
+        using int.to_hex((b4 << 8) | b5, 4): -> p2
+        using int.to_hex((b6 << 8) | b7, 4): -> p3
+        using int.to_hex((b8 << 8) | b9, 4): -> p4
+        using int.to_hex((b10 << 40) | (b11 << 32) | (b12 << 24) | (b13 << 16) | (b14 << 8) | b15, 12): -> p5
+        "{p1}-{p2}-{p3}-{p4}-{p5}"
+    }
+
+    // Raw vector mode (--rand-hex): preserves all 12 bits of rand_a verbatim.
+    def uuidv7_raw(ts_ms, r10) {
+        using ((bytes.get(r10, 0): & 0x0F) << 8) | bytes.get(r10, 1): -> rand_a
+        pack_uuidv7(ts_ms, rand_a, r10):
+    }
+
+    // Monotonic generator state: (has_last, last_ms, seq)
+    def uuid_init_state { (false, 0, 0) }
+
+    // Monotonic step (RFC 9562 §6.2 Method 1):
+    // Returns (uuid_str, new_uuid_state).
+    def uuidv7_next(ust, ts_ms, r10) {
+        using tuple.get(ust, 0): -> has_last
+        using tuple.get(ust, 1): -> last_ms
+        using tuple.get(ust, 2): -> seq
+        using !has_last || ts_ms > last_ms -> advance
+        using (((bytes.get(r10, 0): & 0x0F) << 8) | bytes.get(r10, 1):) & 0x07FF -> fresh_seq
+        using seq + 1 > 0x0FFF -> roll
+        using advance ? ts_ms : (roll ? last_ms + 1 : last_ms) -> eff_ms
+        using advance ? fresh_seq : (roll ? 0 : seq + 1) -> eff_seq
+        (pack_uuidv7(eff_ms, eff_seq, r10):, (true, eff_ms, eff_seq))
+    }
+
+    // --- Euclidean Unix-ms to UTC ISO-8601 (Howard Hinnant's civil_from_days) ---
+    def pad_dec(val, width) {
+        using to_str(val): -> s
+        using bytes.len(bytes.from_str(s):): -> n
+        n >= width ? s : bytes.to_str(bytes.concat(bytes.repeat(0x30, width - n):, s):):
+    }
+
+    def format_utc_iso8601(ts_ms) {
+        using ts_ms % 1000 -> ms_part
+        using ts_ms / 1000 -> sec_all
+        using sec_all % 60 -> sec
+        using (sec_all / 60) % 60 -> min
+        using (sec_all / 3600) % 24 -> hour
+        using (sec_all / 86400) + 719468 -> z
+        using z / 146097 -> era
+        using z - era * 146097 -> doe
+        using (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365 -> yoe
+        using yoe + era * 400 -> y0
+        using doe - (365 * yoe + yoe / 4 - yoe / 100) -> doy
+        using (5 * doy + 2) / 153 -> mp
+        using doy - (153 * mp + 2) / 5 + 1 -> day
+        using mp < 10 ? mp + 3 : mp - 9 -> month
+        using month <= 2 ? y0 + 1 : y0 -> y
+        "{pad_dec(y, 4):}-{pad_dec(month, 2):}-{pad_dec(day, 2):}T{pad_dec(hour, 2):}:{pad_dec(min, 2):}:{pad_dec(sec, 2):}.{pad_dec(ms_part, 3):}Z"
+    }
+
+    // --- ASCII case-folding & trimming helpers ---
+    def ascii_lower_bytes(bs) {
+        using bytes.len(bs): -> n
+        def loop(i, acc) {
+            using bytes.get(bs, i): -> b
+            if i >= n {
+                acc
+            } else if b >= 0x41 && b <= 0x5A {
+                loop(i + 1, bytes.push_byte(acc, b + 32):):
+            } else {
+                loop(i + 1, bytes.push_byte(acc, b):):
+            }
+        }
+        bytes.index_of_any(bs, "ABCDEFGHIJKLMNOPQRSTUVWXYZ", 0): < 0 ? bs : loop(0, bytes.empty:):
+    }
+
+    def ascii_lower_str(s) {
+        bytes.to_str(ascii_lower_bytes(bytes.from_str(s):):):
+    }
+
+    def trim_ascii_ws(bs) {
+        using bytes.len(bs): -> n
+        using bytes.index_of_not_any(bs, " \t\r\n", 0): -> s
+        def find_end(i) {
+            using bytes.get(bs, i): -> b
+            if i < s { s }
+            else if b == 0x20 || b == 0x09 || b == 0x0D || b == 0x0A { find_end(i - 1): }
+            else { i + 1 }
+        }
+        s < 0 ? bytes.empty: : bytes.slice(bs, s, find_end(n - 1):):
+    }
+
+    // --- Level parsing & hierarchical RUST_LOG filter ---
+    // Levels: trace=0, debug=1, info=2, warn=3, error=4, off=5 (filter only)
+    def parse_level(s, allow_off) {
+        using ascii_lower_str(s): -> lc
+        if lc == "trace" { result.ok((0, "trace")) }
+        else if lc == "debug" { result.ok((1, "debug")) }
+        else if lc == "info" { result.ok((2, "info")) }
+        else if lc == "warn" { result.ok((3, "warn")) }
+        else if lc == "error" { result.ok((4, "error")) }
+        else if allow_off && lc == "off" { result.ok((5, "off")) }
+        else { result.err("unknown log level: {s}") }
+    }
+
+    // Parse filter string -> result.ok((global_level_int, [(prefix_bytes, level_int), ...]))
+    def parse_filter(spec) {
+        using bytes.from_str(spec): -> bs
+        using bytes.len(bs): -> n
+        def loop(pos, glob, rules) {
+            using bytes.index_of(bs, 0x2C, pos): -> comma
+            using comma < 0 ? n : comma -> end
+            using trim_ascii_ws(bytes.slice(bs, pos, end):): -> part
+            using bytes.len(part): -> pn
+            using bytes.index_of(part, 0x3D, 0): -> eq
+            using eq >= 0 ? trim_ascii_ws(bytes.slice(part, 0, eq):): : bytes.empty: -> pfx
+            using eq >= 0 ? trim_ascii_ws(bytes.slice(part, eq + 1, pn):): : part -> lvl_b
+            using parse_level(bytes.to_str(lvl_b):, true): -> lr
+            if pos >= n {
+                result.err("empty directive in filter")
+            } else if pn == 0 {
+                result.err("empty directive in filter")
+            } else if eq >= 0 && (bytes.is_empty(pfx): || bytes.index_of(part, 0x3D, eq + 1): >= 0) {
+                result.err("malformed filter directive: {bytes.to_str(part):}")
+            } else if !is(lr, result.ok): {
+                lr
+            } else if eq < 0 {
+                comma < 0
+                    ? result.ok((tuple.first(lr.value):, rules))
+                    : loop(comma + 1, tuple.first(lr.value):, rules):
+            } else {
+                comma < 0
+                    ? result.ok((glob, list.push(rules, (pfx, tuple.first(lr.value):)):))
+                    : loop(comma + 1, glob, list.push(rules, (pfx, tuple.first(lr.value):)):):
+            }
+        }
+        bytes.is_empty(trim_ascii_ws(bs):): ? result.err("empty filter specification") : loop(0, 2, []):
+    }
+
+    def target_matches_prefix(target_b, tlen, pfx_b, plen) {
+        if tlen == plen {
+            target_b == pfx_b
+        } else if tlen > plen + 1 {
+            bytes.starts_with_at(target_b, 0, pfx_b): &&
+                bytes.get(target_b, plen): == 0x3A &&
+                bytes.get(target_b, plen + 1): == 0x3A
+        } else {
+            false
+        }
+    }
+
+    def filter_allows(flt, target_s, event_lvl) {
+        using tuple.first(flt): -> glob
+        using tuple.second(flt): -> rules
+        using list.len(rules): -> rn
+        using bytes.from_str(target_s): -> tb
+        using bytes.len(tb): -> tlen
+
+        def scan(i, best_len, best_lvl) {
+            using list.get(rules, i): -> r
+            using tuple.first(r): -> pb
+            using bytes.len(pb): -> plen
+            if i >= rn {
+                event_lvl >= (best_len >= 0 ? best_lvl : glob)
+            } else if plen >= best_len && target_matches_prefix(tb, tlen, pb, plen): {
+                scan(i + 1, plen, tuple.second(r):):
+            } else {
+                scan(i + 1, best_len, best_lvl):
+            }
+        }
+
+        rn == 0 ? event_lvl >= glob : scan(0, -1, glob):
+    }
+
+    // --- Recursive ASCII case-insensitive JSON redaction ---
+    def redact_keys_has(keys, i, n, lc_k) {
+        if i >= n { false }
+        else if list.get(keys, i): == lc_k { true }
+        else { redact_keys_has(keys, i + 1, n, lc_k): }
+    }
+
+    def redact_val(v, keys, kn) {
+        if kn == 0 {
+            v
+        } else if jsonx.is_obj(v): {
+            redact_obj(jsonx.obj_pairs(v):, 0, list.len(jsonx.obj_pairs(v):):, keys, kn, jsonx.obj_empty:):
+        } else if jsonx.is_arr(v): {
+            redact_arr(v, 0, list.len(v):, keys, kn, []):
+        } else {
+            v
+        }
+    }
+
+    def redact_obj(pairs, i, n, keys, kn, acc) {
+        using list.get(pairs, i): -> p
+        using tuple.first(p): -> k
+        using tuple.second(p): -> val
+        using redact_keys_has(keys, 0, kn, ascii_lower_str(k):): ? "[REDACTED]" : redact_val(val, keys, kn): -> new_val
+        i >= n
+            ? acc
+            : redact_obj(pairs, i + 1, n, keys, kn, jsonx.obj_put(acc, k, new_val):):
+    }
+
+    def redact_arr(items, i, n, keys, kn, acc) {
+        i >= n
+            ? acc
+            : redact_arr(items, i + 1, n, keys, kn, list.push(acc, redact_val(list.get(items, i):, keys, kn):):):
+    }
+
+    def parse_redact_csv(s, base_keys) {
+        using bytes.from_str(s): -> bs
+        using bytes.len(bs): -> n
+        def loop(pos, acc) {
+            using bytes.index_of(bs, 0x2C, pos): -> comma
+            using comma < 0 ? n : comma -> end
+            using trim_ascii_ws(bytes.slice(bs, pos, end):): -> part
+            using ascii_lower_str(bytes.to_str(part):): -> lc
+            using bytes.is_empty(part): || redact_keys_has(acc, 0, list.len(acc):, lc): ? acc : list.push(acc, lc): -> acc2
+            if pos >= n { acc }
+            else if comma < 0 { acc2 }
+            else { loop(comma + 1, acc2): }
+        }
+        n == 0 ? base_keys : loop(0, base_keys):
+    }
+
+    // Parse and validate one input JSONL event line.
+    // Returns result.ok((lvl_int, lvl_str, target_str, msg_str, fields_jobj)) or result.err(msg).
+    def parse_event_line(line_bytes) {
+        using jsonx.parse_default(line_bytes): -> pr
+        using pr.value -> root
+        using jsonx.obj_lookup(root, "level"): -> r_lvl
+        using jsonx.obj_lookup(root, "target"): -> r_tgt
+        using jsonx.obj_lookup(root, "msg"): -> r_msg
+        using jsonx.obj_lookup(root, "fields"): -> r_fld
+        using parse_level(tuple.second(r_lvl):, false): -> lv
+        using tuple.first(r_fld): -> has_fld
+        using has_fld ? tuple.second(r_fld): : jsonx.obj_empty: -> fld
+        if !is(pr, result.ok): {
+            result.err("invalid JSONL record: {pr.error}")
+        } else if !jsonx.is_obj(root): {
+            result.err("JSONL record must be a JSON object")
+        } else if !tuple.first(r_lvl): || !jsonx.is_str(tuple.second(r_lvl):): {
+            result.err("event record requires string 'level'")
+        } else if !is(lv, result.ok): {
+            lv
+        } else if !tuple.first(r_tgt): || !jsonx.is_str(tuple.second(r_tgt):): {
+            result.err("event record requires string 'target'")
+        } else if !tuple.first(r_msg): || !jsonx.is_str(tuple.second(r_msg):): {
+            result.err("event record requires string 'msg'")
+        } else if has_fld && !jsonx.is_obj(fld): {
+            result.err("event record 'fields' must be a JSON object")
+        } else {
+            result.ok((tuple.first(lv.value):, tuple.second(lv.value):, tuple.second(r_tgt):, tuple.second(r_msg):, fld))
+        }
+    }
+
+    // Format emitted JSONL output line (with trailing '\n').
+    def encode_log_record(uuid_s, ts_ms, lvl_s, tgt_s, msg_s, fields_obj) {
+        using format_utc_iso8601(ts_ms): -> ts_s
+        using jsonx.to_minify(fields_obj): -> fser
+        bytes.concat(
+            "\{\"id\":\"{uuid_s}\",\"ts_ms\":{ts_ms},\"ts\":\"{ts_s}\",\"level\":\"{lvl_s}\",\"target\":",
+            jsonx.encode_string(tgt_s):,
+            ",\"msg\":",
+            jsonx.encode_string(msg_s):,
+            ",\"fields\":",
+            fser,
+            "}\n"
+        ):
+    }
+}

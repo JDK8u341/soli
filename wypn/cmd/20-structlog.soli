@@ -1,0 +1,715 @@
+// WYPN #20 — Structured Logger, Injectable Clock/Entropy, UUIDv7 & Rotating Sink (`structlog`).
+import "../lib/logx.soli"
+import "../lib/tomlx.soli"
+
+def structlog_cli {
+    def strip_eq(arg, prefix) {
+        using bytes.from_str(arg): -> b
+        using bytes.len(bytes.from_str(prefix):): -> plen
+        bytes.starts_with(b, prefix):
+            ? result.ok(bytes.to_str(bytes.slice(b, plen, bytes.len(b):):):)
+            : result.err("no")
+    }
+
+    def parse_now_ms(s) {
+        using parse_int(s): -> r
+        !is(r, result.ok): || r.value < 0 || r.value > 281474976710655
+            ? result.err("invalid --now-ms (must be 0..281474976710655): {s}")
+            : r
+    }
+
+    def parse_seed_hex(s) {
+        using bytes.len(bytes.from_str(s):): -> n
+        using int.parse_u64_hex(s): -> r
+        n < 1 || n > 16 || !is(r, result.ok):
+            ? result.err("invalid --seed (must be 1..16 hex digits): {s}")
+            : r
+    }
+
+    // --- Subcommand 1: uuidv7 ---
+    def parse_uuidv7_args(args) {
+        using list.len(args): -> n
+        // state: (count, has_now, now_ms, step_ms, has_seed, seed_u64, has_rand, rand_bytes)
+        def loop(i, cnt, has_now, now_ms, step_ms, has_seed, seed_u64, has_rand, rand_b) {
+            using list.get(args, i): -> a
+            using strip_eq(a, "--count="): -> eq_cnt
+            using strip_eq(a, "--now-ms="): -> eq_now
+            using strip_eq(a, "--step-ms="): -> eq_step
+            using strip_eq(a, "--seed="): -> eq_seed
+            using strip_eq(a, "--rand-hex="): -> eq_rand
+            if i >= n {
+                if has_rand && cnt > 1 {
+                    result.err("--rand-hex cannot be combined with --count > 1")
+                } else {
+                    result.ok((cnt, has_now, now_ms, step_ms, has_seed, seed_u64, has_rand, rand_b))
+                }
+            } else if a == "--count" {
+                i + 1 >= n ? result.err("--count requires a value")
+                    : set_cnt(i + 2, list.get(args, i + 1):, has_now, now_ms, step_ms, has_seed, seed_u64, has_rand, rand_b):
+            } else if is(eq_cnt, result.ok): {
+                set_cnt(i + 1, eq_cnt.value, has_now, now_ms, step_ms, has_seed, seed_u64, has_rand, rand_b):
+            } else if a == "--now-ms" {
+                i + 1 >= n ? result.err("--now-ms requires a value")
+                    : set_now(i + 2, cnt, list.get(args, i + 1):, step_ms, has_seed, seed_u64, has_rand, rand_b):
+            } else if is(eq_now, result.ok): {
+                set_now(i + 1, cnt, eq_now.value, step_ms, has_seed, seed_u64, has_rand, rand_b):
+            } else if a == "--step-ms" {
+                i + 1 >= n ? result.err("--step-ms requires a value")
+                    : set_step(i + 2, cnt, has_now, now_ms, list.get(args, i + 1):, has_seed, seed_u64, has_rand, rand_b):
+            } else if is(eq_step, result.ok): {
+                set_step(i + 1, cnt, has_now, now_ms, eq_step.value, has_seed, seed_u64, has_rand, rand_b):
+            } else if a == "--seed" {
+                i + 1 >= n ? result.err("--seed requires a value")
+                    : set_seed(i + 2, cnt, has_now, now_ms, step_ms, list.get(args, i + 1):, has_rand, rand_b):
+            } else if is(eq_seed, result.ok): {
+                set_seed(i + 1, cnt, has_now, now_ms, step_ms, eq_seed.value, has_rand, rand_b):
+            } else if a == "--rand-hex" {
+                i + 1 >= n ? result.err("--rand-hex requires a value")
+                    : set_rand(i + 2, cnt, has_now, now_ms, step_ms, has_seed, seed_u64, list.get(args, i + 1):):
+            } else if is(eq_rand, result.ok): {
+                set_rand(i + 1, cnt, has_now, now_ms, step_ms, has_seed, seed_u64, eq_rand.value):
+            } else {
+                result.err("unknown argument for uuidv7: {a}")
+            }
+        }
+
+        def set_cnt(ni, raw, has_now, now_ms, step_ms, has_seed, seed_u64, has_rand, rand_b) {
+            using parse_int(raw): -> r
+            !is(r, result.ok): || r.value <= 0
+                ? result.err("invalid --count: {raw}")
+                : loop(ni, r.value, has_now, now_ms, step_ms, has_seed, seed_u64, has_rand, rand_b):
+        }
+
+        def set_now(ni, cnt, raw, step_ms, has_seed, seed_u64, has_rand, rand_b) {
+            using parse_now_ms(raw): -> r
+            !is(r, result.ok): ? r : loop(ni, cnt, true, r.value, step_ms, has_seed, seed_u64, has_rand, rand_b):
+        }
+
+        def set_step(ni, cnt, has_now, now_ms, raw, has_seed, seed_u64, has_rand, rand_b) {
+            using parse_int(raw): -> r
+            !is(r, result.ok):
+                ? result.err("invalid --step-ms: {raw}")
+                : loop(ni, cnt, has_now, now_ms, r.value, has_seed, seed_u64, has_rand, rand_b):
+        }
+
+        def set_seed(ni, cnt, has_now, now_ms, step_ms, raw, has_rand, rand_b) {
+            using parse_seed_hex(raw): -> r
+            !is(r, result.ok): ? r : loop(ni, cnt, has_now, now_ms, step_ms, true, r.value, has_rand, rand_b):
+        }
+
+        def set_rand(ni, cnt, has_now, now_ms, step_ms, has_seed, seed_u64, raw) {
+            using logx.parse_rand_hex20(raw): -> r
+            !is(r, result.ok): ? r : loop(ni, cnt, has_now, now_ms, step_ms, has_seed, seed_u64, true, r.value):
+        }
+
+        loop(1, 1, false, 0, 0, false, 0, false, bytes.empty:):
+    }
+
+    def run_uuidv7(parsed) {
+        using tuple.get(parsed, 0): -> cnt
+        using tuple.get(parsed, 1): -> cli_has_now
+        using tuple.get(parsed, 2): -> cli_now_ms
+        using tuple.get(parsed, 3): -> step_ms
+        using tuple.get(parsed, 4): -> cli_has_seed
+        using tuple.get(parsed, 5): -> cli_seed
+        using tuple.get(parsed, 6): -> has_rand
+        using tuple.get(parsed, 7): -> rand_b
+
+        def exec_uuidv7(has_now, now_ms, has_seed, seed_u64) {
+            // Fast deterministic loop when both clock and entropy are deterministic.
+            def det_loop(i, cur_ms, rng_st, ust, acc) {
+                using logx.splitmix64_draw10(rng_st): -> dr
+                using logx.uuidv7_next(ust, cur_ms, tuple.first(dr):): -> nr
+                if i >= cnt {
+                    acc
+                } else {
+                    det_loop(
+                        i + 1,
+                        cur_ms + step_ms,
+                        tuple.second(dr):,
+                        tuple.second(nr):,
+                        bytes.concat(acc, tuple.first(nr):, "\n"):
+                    ):
+                }
+            }
+
+            // General async loop supporting live L2 clock_ms and/or live L2 rand_bytes.
+            def live_loop(i, cur_ms, rng_st, ust, acc) {
+                def with_both(ts_ms, r10, next_rng) {
+                    using logx.uuidv7_next(ust, ts_ms, r10): -> nr
+                    live_loop(
+                        i + 1,
+                        has_now ? cur_ms + step_ms : cur_ms,
+                        next_rng,
+                        tuple.second(nr):,
+                        bytes.concat(acc, tuple.first(nr):, "\n"):
+                    ):
+                }
+                def with_ts(ts_ms) {
+                    def on_rb(r10) { with_both(ts_ms, r10, rng_st): }
+                    using logx.splitmix64_draw10(rng_st): -> dr
+                    has_seed
+                        ? with_both(ts_ms, tuple.first(dr):, tuple.second(dr):):
+                        : host.rand_bytes(10, on_rb)
+                }
+                if i >= cnt {
+                    host.write_stdout(acc, host.flush(host.done()))
+                } else if has_now {
+                    with_ts(cur_ms):
+                } else {
+                    host.clock_ms(with_ts)
+                }
+            }
+
+            def on_raw_ts(ts_ms) {
+                host.write_stdout(bytes.from_str("{logx.uuidv7_raw(ts_ms, rand_b):}\n"):, host.flush(host.done()))
+            }
+
+            if has_rand {
+                has_now ? on_raw_ts(now_ms): : host.clock_ms(on_raw_ts)
+            } else if has_now && has_seed {
+                host.write_stdout(det_loop(0, now_ms, seed_u64, logx.uuid_init_state:, bytes.empty:):, host.flush(host.done()))
+            } else {
+                live_loop(0, now_ms, seed_u64, logx.uuid_init_state:, bytes.empty:):
+            }
+        }
+
+        def after_now_env(has_now, now_ms) {
+            def on_seed_env(ev) {
+                using parse_seed_hex(ev): -> sr
+                if is_nil(ev): || ev == "" {
+                    exec_uuidv7(has_now, now_ms, false, 0):
+                } else if !is(sr, result.ok): {
+                    io.fail(2, "structlog: {sr.error}\n"):
+                } else {
+                    exec_uuidv7(has_now, now_ms, true, sr.value):
+                }
+            }
+            cli_has_seed || has_rand
+                ? exec_uuidv7(has_now, now_ms, cli_has_seed, cli_seed):
+                : host.env_get("WYPN_RNG_SEED", on_seed_env)
+        }
+
+        def on_now_env(ev) {
+            using parse_now_ms(ev): -> nr
+            if is_nil(ev): || ev == "" {
+                after_now_env(false, 0):
+            } else if !is(nr, result.ok): {
+                io.fail(2, "structlog: {nr.error}\n"):
+            } else {
+                after_now_env(true, nr.value):
+            }
+        }
+
+        cli_has_now
+            ? after_now_env(true, cli_now_ms):
+            : host.env_get("WYPN_NOW_MS", on_now_env)
+    }
+
+    // --- Subcommand 2: log ---
+    // Parsed log CLI args (18 fields):
+    //   0:has_cfg, 1:cfg_path, 2:has_flt, 3:flt_str, 4:redact_csv,
+    //   5:has_out, 6:out_path, 7:has_mb, 8:max_bytes, 9:has_bk, 10:max_backups,
+    //   11:has_now, 12:now_ms, 13:step_ms, 14:has_seed, 15:seed_u64, 16:in_path
+    def parse_log_args(args) {
+        using list.len(args): -> n
+
+        def loop(i, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in) {
+            using list.get(args, i): -> a
+            using strip_eq(a, "--config="): -> eq_cfg
+            using strip_eq(a, "--filter="): -> eq_flt
+            using strip_eq(a, "--redact="): -> eq_red
+            using strip_eq(a, "--out="): -> eq_out
+            using strip_eq(a, "--max-bytes="): -> eq_mb
+            using strip_eq(a, "--max-backups="): -> eq_bk
+            using strip_eq(a, "--now-ms="): -> eq_now
+            using strip_eq(a, "--step-ms="): -> eq_step
+            using strip_eq(a, "--seed="): -> eq_seed
+            if i >= n {
+                result.ok((has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p))
+            } else if a == "--config" {
+                i + 1 >= n ? result.err("--config requires a value")
+                    : loop(i + 2, true, list.get(args, i + 1):, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in):
+            } else if is(eq_cfg, result.ok): {
+                loop(i + 1, true, eq_cfg.value, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in):
+            } else if a == "--filter" {
+                i + 1 >= n ? result.err("--filter requires a value")
+                    : loop(i + 2, has_cfg, cfg_p, true, list.get(args, i + 1):, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in):
+            } else if is(eq_flt, result.ok): {
+                loop(i + 1, has_cfg, cfg_p, true, eq_flt.value, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in):
+            } else if a == "--redact" {
+                i + 1 >= n ? result.err("--redact requires a value")
+                    : loop(i + 2, has_cfg, cfg_p, has_flt, flt_s, red_csv == "" ? list.get(args, i + 1): : "{red_csv},{list.get(args, i + 1):}", has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in):
+            } else if is(eq_red, result.ok): {
+                loop(i + 1, has_cfg, cfg_p, has_flt, flt_s, red_csv == "" ? eq_red.value : "{red_csv},{eq_red.value}", has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in):
+            } else if a == "--out" {
+                i + 1 >= n ? result.err("--out requires a value")
+                    : loop(i + 2, has_cfg, cfg_p, has_flt, flt_s, red_csv, true, list.get(args, i + 1):, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in):
+            } else if is(eq_out, result.ok): {
+                loop(i + 1, has_cfg, cfg_p, has_flt, flt_s, red_csv, true, eq_out.value, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in):
+            } else if a == "--max-bytes" {
+                i + 1 >= n ? result.err("--max-bytes requires a value")
+                    : set_mb(i + 2, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, list.get(args, i + 1):, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in):
+            } else if is(eq_mb, result.ok): {
+                set_mb(i + 1, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, eq_mb.value, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in):
+            } else if a == "--max-backups" {
+                i + 1 >= n ? result.err("--max-backups requires a value")
+                    : set_bk(i + 2, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, list.get(args, i + 1):, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in):
+            } else if is(eq_bk, result.ok): {
+                set_bk(i + 1, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, eq_bk.value, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in):
+            } else if a == "--now-ms" {
+                i + 1 >= n ? result.err("--now-ms requires a value")
+                    : set_now(i + 2, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, list.get(args, i + 1):, step_ms, has_seed, seed_u64, in_p, has_in):
+            } else if is(eq_now, result.ok): {
+                set_now(i + 1, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, eq_now.value, step_ms, has_seed, seed_u64, in_p, has_in):
+            } else if a == "--step-ms" {
+                i + 1 >= n ? result.err("--step-ms requires a value")
+                    : set_step(i + 2, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, list.get(args, i + 1):, has_seed, seed_u64, in_p, has_in):
+            } else if is(eq_step, result.ok): {
+                set_step(i + 1, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, eq_step.value, has_seed, seed_u64, in_p, has_in):
+            } else if a == "--seed" {
+                i + 1 >= n ? result.err("--seed requires a value")
+                    : set_seed(i + 2, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, list.get(args, i + 1):, in_p, has_in):
+            } else if is(eq_seed, result.ok): {
+                set_seed(i + 1, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, eq_seed.value, in_p, has_in):
+            } else if a != "-" && bytes.starts_with(bytes.from_str(a):, "-"): {
+                result.err("unknown option for log: {a}")
+            } else if has_in {
+                result.err("unexpected extra positional argument: {a}")
+            } else {
+                loop(i + 1, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, a, true):
+            }
+        }
+
+        def set_mb(ni, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, raw, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in) {
+            using parse_int(raw): -> r
+            !is(r, result.ok): || r.value < 0
+                ? result.err("invalid --max-bytes: {raw}")
+                : loop(ni, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, true, r.value, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in):
+        }
+
+        def set_bk(ni, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, raw, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in) {
+            using parse_int(raw): -> r
+            !is(r, result.ok): || r.value < 0
+                ? result.err("invalid --max-backups: {raw}")
+                : loop(ni, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, true, r.value, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in):
+        }
+
+        def set_now(ni, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, raw, step_ms, has_seed, seed_u64, in_p, has_in) {
+            using parse_now_ms(raw): -> r
+            !is(r, result.ok): ? r : loop(ni, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, true, r.value, step_ms, has_seed, seed_u64, in_p, has_in):
+        }
+
+        def set_step(ni, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, raw, has_seed, seed_u64, in_p, has_in) {
+            using parse_int(raw): -> r
+            !is(r, result.ok):
+                ? result.err("invalid --step-ms: {raw}")
+                : loop(ni, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, r.value, has_seed, seed_u64, in_p, has_in):
+        }
+
+        def set_seed(ni, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, raw, in_p, has_in) {
+            using parse_seed_hex(raw): -> r
+            !is(r, result.ok): ? r : loop(ni, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, true, r.value, in_p, has_in):
+        }
+
+        loop(1, false, "", false, "", "", false, "", false, 0, false, 3, false, 0, 0, false, 0, "-", false):
+    }
+
+    // Extract TOML config keys: filter (str), redact ([str]), max_bytes (int), max_backups (int).
+    // Returns result.ok((has_flt, flt_s, redact_keys_lc, has_mb, mb, has_bk, bk))
+    def parse_toml_config(bs) {
+        using tomlx.parse(bs): -> pr
+        using tomlx.tab_obj(pr.value): -> obj
+        using jsonx.obj_lookup(obj, "filter"): -> rf
+        using jsonx.obj_lookup(obj, "redact"): -> rr
+        using jsonx.obj_lookup(obj, "max_bytes"): -> rmb
+        using jsonx.obj_lookup(obj, "max_backups"): -> rbk
+
+        def extract_redact(items, i, n, acc) {
+            using list.get(items, i): -> el
+            using bytes.to_str(bytes.from_str(tomlx.scal_val(el):):): -> s
+            using logx.ascii_lower_str(bytes.to_str(logx.trim_ascii_ws(bytes.from_str(s):):):): -> lc
+            if i >= n {
+                result.ok(acc)
+            } else if !tomlx.is_scal(el): || tomlx.scal_typ(el): != "string" {
+                result.err("config 'redact' elements must be strings")
+            } else if lc == "" || logx.redact_keys_has(acc, 0, list.len(acc):, lc): {
+                extract_redact(items, i + 1, n, acc):
+            } else {
+                extract_redact(items, i + 1, n, list.push(acc, lc):):
+            }
+        }
+
+        def check_int_opt(lu, label) {
+            using tuple.second(lu): -> v
+            using parse_int(bytes.to_str(bytes.from_str(tomlx.scal_val(v):):):): -> pi
+            if !tuple.first(lu): {
+                result.ok((false, 0))
+            } else if !tomlx.is_scal(v): || tomlx.scal_typ(v): != "integer" || !is(pi, result.ok): || pi.value < 0 {
+                result.err("config '{label}' must be a non-negative integer")
+            } else {
+                result.ok((true, pi.value))
+            }
+        }
+
+        using tuple.first(rf): -> has_f
+        using has_f ? tuple.second(rf): : nil -> fv
+        using has_f && tomlx.is_scal(fv): && tomlx.scal_typ(fv): == "string" -> f_ok
+        using tuple.first(rr): -> has_r
+        using has_r ? tuple.second(rr): : nil -> rv
+        using has_r && tomlx.is_arr(rv): ? extract_redact(tomlx.arr_items(rv):, 0, list.len(tomlx.arr_items(rv):):, []): : result.ok([]) -> rr_res
+        using check_int_opt(rmb, "max_bytes"): -> mb_res
+        using check_int_opt(rbk, "max_backups"): -> bk_res
+        if !is(pr, result.ok): {
+            result.err("invalid TOML config: {pr.error}")
+        } else if has_f && !f_ok {
+            result.err("config 'filter' must be a string")
+        } else if has_r && !tomlx.is_arr(rv): {
+            result.err("config 'redact' must be an array of strings")
+        } else if !is(rr_res, result.ok): {
+            rr_res
+        } else if !is(mb_res, result.ok): {
+            mb_res
+        } else if !is(bk_res, result.ok): {
+            bk_res
+        } else {
+            result.ok((
+                has_f,
+                has_f ? bytes.to_str(bytes.from_str(tomlx.scal_val(fv):):): : "",
+                rr_res.value,
+                tuple.first(mb_res.value):, tuple.second(mb_res.value):,
+                tuple.first(bk_res.value):, tuple.second(bk_res.value):
+            ))
+        }
+    }
+
+    // Rotate active log file on disk (Windows-safe: active fd is ALREADY closed before calling!).
+    // Calls `on_reopened(new_fd):` or fails via `on_io_err(msg):`.
+    def rotate_disk_files(out_path, max_backups, on_io_err, on_reopened) {
+        def open_fresh {
+            def on_open(ores) {
+                is(ores, result.ok): ? on_reopened(ores.value): : on_io_err(ores.error):
+            }
+            host.open_write(out_path, on_open)
+        }
+
+        def rename_active {
+            def on_ren(rres) {
+                is(rres, result.ok): ? open_fresh: : on_io_err(rres.error):
+            }
+            host.rename_file(out_path, "{out_path}.1", on_ren)
+        }
+
+        def shift_loop(k) {
+            using "{out_path}.{k}" -> src_p
+            using "{out_path}.{k + 1}" -> dst_p
+            def on_ren(rres) {
+                is(rres, result.ok): ? shift_loop(k - 1): : on_io_err(rres.error):
+            }
+            def on_exists(ex) {
+                ex ? host.rename_file(src_p, dst_p, on_ren) : shift_loop(k - 1):
+            }
+            k < 1 ? rename_active: : host.file_exists(src_p, on_exists)
+        }
+
+        def after_del_oldest(dres) {
+            is(dres, result.ok): ? shift_loop(max_backups - 1): : on_io_err(dres.error):
+        }
+
+        max_backups == 0
+            ? open_fresh:
+            : host.remove_file("{out_path}.{max_backups}", after_del_oldest)
+    }
+
+    // Pure streaming log execution loop with batched per-window writes & exact size-based rotation.
+    def execute_log(flt, redact_keys, has_out, out_path, max_bytes, max_backups, has_now, init_ms, step_ms, has_seed, init_seed, in_path) {
+        using list.len(redact_keys): -> rkn
+
+        // Write `data` to `out_fd` (or stdout when `!has_out`), then invoke `then_fn():`.
+        def write_sink(out_fd, data, on_err, then_fn) {
+            def on_w(wres) {
+                is(wres, result.ok): ? then_fn: : on_err(wres.error):
+            }
+            if bytes.is_empty(data): {
+                then_fn:
+            } else if !has_out {
+                host.write_stdout(data, then_fn)
+            } else {
+                host.write_fd(out_fd, data, on_w)
+            }
+        }
+
+        // Emit one already-encoded JSONL line, rotating first if needed.
+        // Calls `on_done(new_out_fd, new_cur_size, new_batch):`.
+        def emit_encoded_line(out_fd, cur_size, batch, line_b, on_err, on_done) {
+            using bytes.len(line_b): -> llen
+            using has_out && max_bytes > 0 && cur_size > 0 && cur_size + llen > max_bytes -> need_rot
+
+            def after_reopen(new_fd) {
+                on_done(new_fd, llen, line_b):
+            }
+
+            def after_close {
+                rotate_disk_files(out_path, max_backups, on_err, after_reopen):
+            }
+
+            def after_flush_batch {
+                host.close_fd(out_fd, after_close)
+            }
+
+            if need_rot {
+                write_sink(out_fd, batch, on_err, after_flush_batch):
+            } else {
+                on_done(out_fd, cur_size + llen, bytes.concat(batch, line_b):):
+            }
+        }
+
+        // Process a list of raw JSONL lines extracted from a chunk.
+        // Fast synchronous path when deterministic (`has_now && has_seed`) and no rotation triggered on this line!
+        def run_lines(in_fd, out_fd, lines, i, ln, cur_size, batch, cur_ms, rng_st, ust, on_err, on_chunk_done) {
+            using list.get(lines, i): -> raw_line
+            using logx.trim_ascii_ws(raw_line): -> trimmed
+            using logx.parse_event_line(trimmed): -> evr
+            using tuple.get(evr.value, 0): -> lvl_i
+            using tuple.get(evr.value, 1): -> lvl_s
+            using tuple.get(evr.value, 2): -> tgt_s
+            using tuple.get(evr.value, 3): -> msg_s
+            using tuple.get(evr.value, 4): -> flds
+
+            def emit_with_ts_and_r10(ts_ms, r10, next_rng) {
+                using logx.uuidv7_next(ust, ts_ms, r10): -> nr
+                using logx.redact_val(flds, redact_keys, rkn): -> red_flds
+                using logx.encode_log_record(tuple.first(nr):, ts_ms, lvl_s, tgt_s, msg_s, red_flds): -> rec_b
+                using bytes.len(rec_b): -> rlen
+                using has_out && max_bytes > 0 && cur_size > 0 && cur_size + rlen > max_bytes -> need_rot
+                using has_now ? cur_ms + step_ms : cur_ms -> next_ms
+
+                def after_emit(new_fd, new_sz, new_batch) {
+                    run_lines(in_fd, new_fd, lines, i + 1, ln, new_sz, new_batch, next_ms, next_rng, tuple.second(nr):, on_err, on_chunk_done):
+                }
+
+                if !need_rot {
+                    run_lines(in_fd, out_fd, lines, i + 1, ln, cur_size + rlen, bytes.concat(batch, rec_b):, next_ms, next_rng, tuple.second(nr):, on_err, on_chunk_done):
+                } else {
+                    emit_encoded_line(out_fd, cur_size, batch, rec_b, on_err, after_emit):
+                }
+            }
+
+            def with_ts(ts_ms) {
+                def on_rb(r10) { emit_with_ts_and_r10(ts_ms, r10, rng_st): }
+                using logx.splitmix64_draw10(rng_st): -> dr
+                has_seed
+                    ? emit_with_ts_and_r10(ts_ms, tuple.first(dr):, tuple.second(dr):):
+                    : host.rand_bytes(10, on_rb)
+            }
+
+            if i >= ln {
+                on_chunk_done(out_fd, cur_size, batch, cur_ms, rng_st, ust):
+            } else if bytes.is_empty(trimmed): {
+                run_lines(in_fd, out_fd, lines, i + 1, ln, cur_size, batch, cur_ms, rng_st, ust, on_err, on_chunk_done):
+            } else if !is(evr, result.ok): {
+                on_err(evr.error):
+            } else if !logx.filter_allows(flt, tgt_s, lvl_i): {
+                run_lines(in_fd, out_fd, lines, i + 1, ln, cur_size, batch, cur_ms, rng_st, ust, on_err, on_chunk_done):
+            } else if has_now {
+                with_ts(cur_ms):
+            } else {
+                host.clock_ms(with_ts)
+            }
+        }
+
+        // Split a chunk + carry into (complete_lines_list, new_carry).
+        def split_chunk_lines(carry, chunk) {
+            using bytes.len(chunk): -> n
+            def scan(pos, cur_carry, acc) {
+                using bytes.index_of(chunk, 0x0A, pos): -> nl
+                using bytes.slice(chunk, pos, nl >= 0 ? nl : n): -> seg
+                using bytes.is_empty(cur_carry): ? seg : bytes.concat(cur_carry, seg): -> line
+                if pos >= n {
+                    (acc, cur_carry)
+                } else if nl >= 0 {
+                    scan(nl + 1, bytes.empty:, list.push(acc, line):):
+                } else {
+                    (acc, line)
+                }
+            }
+            scan(0, carry, []):
+        }
+
+        def stream_loop(in_fd, out_fd, carry, cur_size, batch, cur_ms, rng_st, ust) {
+            def fail_all(msg) {
+                io.close_if_open(in_fd, io.close_if_open(out_fd, io.fail(1, "structlog: {msg}\n"):):):
+            }
+
+            def finish_eof(eof_fd, eof_sz, eof_batch, eof_ms, eof_rng, eof_ust) {
+                def after_write {
+                    def after_out_close {
+                        io.close_if_open(in_fd, has_out ? host.done() : host.flush(host.done())):
+                    }
+                    has_out ? host.close_fd(eof_fd, after_out_close) : after_out_close:
+                }
+                write_sink(eof_fd, eof_batch, fail_all, after_write):
+            }
+
+            def on_chunk(chunk) {
+                using split_chunk_lines(carry, chunk): -> sp
+                using tuple.first(sp): -> lines
+                using tuple.second(sp): -> next_carry
+
+                def after_lines(new_fd, new_sz, new_batch, new_ms, new_rng, new_ust) {
+                    def next_read {
+                        stream_loop(in_fd, new_fd, next_carry, new_sz, bytes.empty:, new_ms, new_rng, new_ust):
+                    }
+                    // Flush batch at chunk boundary to keep RAM O(1) when not rotating!
+                    !has_out || max_bytes == 0
+                        ? write_sink(new_fd, new_batch, fail_all, next_read):
+                        : stream_loop(in_fd, new_fd, next_carry, new_sz, new_batch, new_ms, new_rng, new_ust):
+                }
+
+                if bytes.len(chunk): == 0 {
+                    if bytes.is_empty(carry): {
+                        finish_eof(out_fd, cur_size, batch, cur_ms, rng_st, ust):
+                    } else {
+                        run_lines(in_fd, out_fd, [carry], 0, 1, cur_size, batch, cur_ms, rng_st, ust, fail_all, finish_eof):
+                    }
+                } else {
+                    run_lines(in_fd, out_fd, lines, 0, list.len(lines):, cur_size, batch, cur_ms, rng_st, ust, fail_all, after_lines):
+                }
+            }
+
+            host.read_source(in_fd, 65536, on_chunk):
+        }
+
+        def start_with_in_fd(in_fd) {
+            def on_out_open(ores) {
+                if !is(ores, result.ok): {
+                    io.fail_close(in_fd, 1, "structlog: {ores.error}\n"):
+                } else {
+                    stream_loop(in_fd, ores.value, bytes.empty:, 0, bytes.empty:, init_ms, init_seed, logx.uuid_init_state:):
+                }
+            }
+            has_out
+                ? host.open_write(out_path, on_out_open)
+                : stream_loop(in_fd, nil, bytes.empty:, 0, bytes.empty:, init_ms, init_seed, logx.uuid_init_state:):
+        }
+
+        def on_in_err(msg) { io.fail(1, "structlog: {msg}\n"): }
+
+        io.with_input(in_path, on_in_err, start_with_in_fd):
+    }
+
+    def run_log(parsed) {
+        using tuple.get(parsed, 0): -> has_cfg
+        using tuple.get(parsed, 1): -> cfg_path
+        using tuple.get(parsed, 2): -> cli_has_flt
+        using tuple.get(parsed, 3): -> cli_flt_s
+        using tuple.get(parsed, 4): -> cli_red_csv
+        using tuple.get(parsed, 5): -> has_out
+        using tuple.get(parsed, 6): -> out_path
+        using tuple.get(parsed, 7): -> cli_has_mb
+        using tuple.get(parsed, 8): -> cli_mb
+        using tuple.get(parsed, 9): -> cli_has_bk
+        using tuple.get(parsed, 10): -> cli_bk
+        using tuple.get(parsed, 11): -> cli_has_now
+        using tuple.get(parsed, 12): -> cli_now_ms
+        using tuple.get(parsed, 13): -> step_ms
+        using tuple.get(parsed, 14): -> cli_has_seed
+        using tuple.get(parsed, 15): -> cli_seed
+        using tuple.get(parsed, 16): -> in_path
+
+        def with_all_resolved(cfg_res, env_log, has_now, now_ms, has_seed, seed_u64) {
+            using tuple.get(cfg_res, 0): -> cfg_has_flt
+            using tuple.get(cfg_res, 1): -> cfg_flt_s
+            using tuple.get(cfg_res, 2): -> cfg_redact
+            using tuple.get(cfg_res, 3): -> cfg_has_mb
+            using tuple.get(cfg_res, 4): -> cfg_mb
+            using tuple.get(cfg_res, 5): -> cfg_has_bk
+            using tuple.get(cfg_res, 6): -> cfg_bk
+            using !is_nil(env_log): && env_log != "" -> has_env_flt
+            using cli_has_flt ? cli_flt_s : (has_env_flt ? env_log : (cfg_has_flt ? cfg_flt_s : "info")) -> eff_flt_s
+            using logx.parse_filter(eff_flt_s): -> flt_r
+            using logx.parse_redact_csv(cli_red_csv, cfg_redact): -> eff_redact
+            using cli_has_mb ? cli_mb : (cfg_has_mb ? cfg_mb : 0) -> eff_mb
+            using cli_has_bk ? cli_bk : (cfg_has_bk ? cfg_bk : 3) -> eff_bk
+            if !is(flt_r, result.ok): {
+                io.fail(2, "structlog: {flt_r.error}\n"):
+            } else {
+                execute_log(flt_r.value, eff_redact, has_out, out_path, eff_mb, eff_bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_path):
+            }
+        }
+
+        def after_cfg(cfg_res) {
+            def after_env_log(env_log) {
+                def after_now(has_now, now_ms) {
+                    def on_seed_env(ev) {
+                        using parse_seed_hex(ev): -> sr
+                        if is_nil(ev): || ev == "" {
+                            with_all_resolved(cfg_res, env_log, has_now, now_ms, false, 0):
+                        } else if !is(sr, result.ok): {
+                            io.fail(2, "structlog: {sr.error}\n"):
+                        } else {
+                            with_all_resolved(cfg_res, env_log, has_now, now_ms, true, sr.value):
+                        }
+                    }
+                    cli_has_seed
+                        ? with_all_resolved(cfg_res, env_log, has_now, now_ms, true, cli_seed):
+                        : host.env_get("WYPN_RNG_SEED", on_seed_env)
+                }
+
+                def on_now_env(ev) {
+                    using parse_now_ms(ev): -> nr
+                    if is_nil(ev): || ev == "" {
+                        after_now(false, 0):
+                    } else if !is(nr, result.ok): {
+                        io.fail(2, "structlog: {nr.error}\n"):
+                    } else {
+                        after_now(true, nr.value):
+                    }
+                }
+
+                cli_has_now
+                    ? after_now(true, cli_now_ms):
+                    : host.env_get("WYPN_NOW_MS", on_now_env)
+            }
+
+            cli_has_flt ? after_env_log(nil): : host.env_get("WYPN_LOG", after_env_log)
+        }
+
+        def on_cfg_file(fres) {
+            using parse_toml_config(fres.value): -> cr
+            if !is(fres, result.ok): {
+                io.fail(1, "structlog: {fres.error}\n"):
+            } else if !is(cr, result.ok): {
+                io.fail(1, "structlog: {cr.error}\n"):
+            } else {
+                after_cfg(cr.value):
+            }
+        }
+
+        has_cfg
+            ? host.read_file(cfg_path, on_cfg_file)
+            : after_cfg((false, "", [], false, 0, false, 3)):
+    }
+
+    def on_args(args) {
+        using list.len(args): -> n
+        using n > 0 ? list.get(args, 0): : "" -> sub
+        using parse_uuidv7_args(args): -> pu
+        using parse_log_args(args): -> pl
+        if n == 0 {
+            io.fail(2, "usage: structlog <uuidv7|log> [FLAGS]\n"):
+        } else if sub == "uuidv7" {
+            !is(pu, result.ok): ? io.fail(2, "structlog: {pu.error}\n"): : run_uuidv7(pu.value):
+        } else if sub == "log" {
+            !is(pl, result.ok): ? io.fail(2, "structlog: {pl.error}\n"): : run_log(pl.value):
+        } else {
+            io.fail(2, "structlog: unknown subcommand: {sub}\n"):
+        }
+    }
+
+    def main {
+        io.with_args(on_args):
+    }
+}
+
+entry main structlog_cli.main:

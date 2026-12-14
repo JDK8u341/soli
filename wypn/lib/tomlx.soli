@@ -1,0 +1,1223 @@
+// tomlx — Pure clean-room TOML v1.0 parser, tagged-JSON codec, TOML encoder, and layered merger (#13, #20).
+// Idiomatic 7-keyword Pure Soli: strict table-origin invariants + O(1) active-table caching + jsonx.
+import "./jsonx.soli"
+
+// Table origin constants:
+// 0 = ROOT, 1 = EXPLICIT ([a.b]), 2 = IMPLICIT (ancestor of [a.b.c]),
+// 3 = DOTTED (a.b = 1), 4 = INLINE ({...}), 5 = AOT_ELEM ([[items]])
+
+def tomlx {
+    // Compact tagged 3-tuples (zero NodeInstance overhead for 10k+ TOML tables/scalars):
+    //   TScal: (0, typ, val)
+    //   TArr:  (1, items, is_aot)
+    //   TTab:  (2, obj, origin)
+    def TScal(typ, val) { (0, typ, val) }
+    def TArr(items, is_aot) { (1, items, is_aot) }
+    def TTab(obj, origin) { (2, obj, origin) }
+
+    def is_scal(v) { tuple.get(v, 0): == 0 }
+    def is_arr(v) { tuple.get(v, 0): == 1 }
+    def is_tab(v) { tuple.get(v, 0): == 2 }
+    def scal_typ(v) { tuple.get(v, 1): }
+    def scal_val(v) { tuple.get(v, 2): }
+    def arr_items(v) { tuple.get(v, 1): }
+    def arr_is_aot(v) { tuple.get(v, 2): }
+    def tab_obj(v) { tuple.get(v, 1): }
+    def tab_origin(v) { tuple.get(v, 2): }
+
+    def tab_empty(origin) { (2, jsonx.obj_empty:, origin) }
+
+    // --- Character classification helpers ---
+    def is_ws(b) { b == 0x20 || b == 0x09 }
+    def is_bare_key_byte(b) {
+        (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) ||
+        (b >= 0x30 && b <= 0x39) || b == 0x5F || b == 0x2D
+    }
+    def is_digit(b) { b >= 0x30 && b <= 0x39 }
+    def is_hex(b) {
+        (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x66) || (b >= 0x41 && b <= 0x46)
+    }
+    def is_oct(b) { b >= 0x30 && b <= 0x37 }
+    def is_bin(b) { b == 0x30 || b == 0x31 }
+    def is_illegal_ctrl(b) {
+        (b >= 0x00 && b <= 0x08) || b == 0x0B || b == 0x0C || (b >= 0x0E && b <= 0x1F) || b == 0x7F
+    }
+
+    def skip_ws(bs, pos, n) {
+        pos < n && is_ws(bytes.get(bs, pos):): ? skip_ws(bs, pos + 1, n): : pos
+    }
+
+    // Skip comment from '#' up to (not including) '\n' or '\r\n' or EOF; reject illegal controls & bare '\r'.
+    def skip_comment(bs, pos, n) {
+        using bytes.get(bs, pos): -> b
+        if pos >= n {
+            result.ok(pos)
+        } else if b == 0x0A {
+            result.ok(pos)
+        } else if b == 0x0D {
+            pos + 1 < n && bytes.get(bs, pos + 1): == 0x0A
+                ? result.ok(pos)
+                : result.err("bare CR in TOML comment")
+        } else if is_illegal_ctrl(b): {
+            result.err("illegal control byte in TOML comment")
+        } else {
+            skip_comment(bs, pos + 1, n):
+        }
+    }
+
+    // Skip spaces, tabs, newlines, and comments (used between statements and inside arrays).
+    def skip_ws_nl_comments(bs, pos, n) {
+        using bytes.get(bs, pos): -> b
+        using skip_comment(bs, pos + 1, n): -> cr
+        if pos >= n {
+            result.ok(pos)
+        } else if b == 0x20 || b == 0x09 || b == 0x0A {
+            skip_ws_nl_comments(bs, pos + 1, n):
+        } else if b == 0x0D {
+            pos + 1 < n && bytes.get(bs, pos + 1): == 0x0A
+                ? skip_ws_nl_comments(bs, pos + 2, n):
+                : result.err("bare CR in TOML")
+        } else if b == 0x23 {
+            !is(cr, result.ok): ? cr : skip_ws_nl_comments(bs, cr.value, n):
+        } else {
+            result.ok(pos)
+        }
+    }
+
+    // Verify end of statement (optional ws, optional comment, then EOL or EOF).
+    def consume_eol(bs, pos, n) {
+        using skip_ws(bs, pos, n): -> p
+        using bytes.get(bs, p): -> b
+        using skip_comment(bs, p + 1, n): -> cr
+        if p >= n {
+            result.ok(p)
+        } else if b == 0x0A {
+            result.ok(p + 1)
+        } else if b == 0x0D {
+            p + 1 < n && bytes.get(bs, p + 1): == 0x0A
+                ? result.ok(p + 2)
+                : result.err("bare CR at end of TOML line")
+        } else if b == 0x23 {
+            !is(cr, result.ok): ? cr : consume_eol(bs, cr.value, n):
+        } else {
+            result.err("unexpected trailing content on TOML line at byte {p}")
+        }
+    }
+
+    // --- Hex escapes (\uXXXX and \UXXXXXXXX) ---
+    def parse_hex_n(bs, pos, n, count, acc) {
+        using jsonx.hex_val(bytes.get(bs, pos):): -> hv
+        if count == 0 {
+            acc
+        } else if pos >= n || hv < 0 {
+            -1
+        } else {
+            parse_hex_n(bs, pos + 1, n, count - 1, (acc << 4) | hv):
+        }
+    }
+
+    def is_valid_scalar(cp) {
+        cp >= 0 && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF)
+    }
+
+    // --- Basic single-line string "..." (pos starts right after opening '"') ---
+    def scan_basic_str(bs, pos, n, acc) {
+        using bytes.get(bs, pos): -> b
+        using bytes.get(bs, pos + 1): -> esc
+        using parse_hex_n(bs, pos + 2, n, 4, 0): -> u4
+        using parse_hex_n(bs, pos + 2, n, 8, 0): -> u8
+        if pos >= n {
+            result.err("unterminated basic string")
+        } else if b == 0x22 {
+            result.ok((bytes.to_str(acc):, pos + 1))
+        } else if b == 0x0A || b == 0x0D || is_illegal_ctrl(b): {
+            result.err("illegal byte in single-line basic string")
+        } else if b == 0x5C {
+            if pos + 1 >= n { result.err("unterminated escape in basic string") }
+            else if esc == 0x22 { scan_basic_str(bs, pos + 2, n, bytes.push_byte(acc, 0x22):): }
+            else if esc == 0x5C { scan_basic_str(bs, pos + 2, n, bytes.push_byte(acc, 0x5C):): }
+            else if esc == 0x62 { scan_basic_str(bs, pos + 2, n, bytes.push_byte(acc, 0x08):): }
+            else if esc == 0x66 { scan_basic_str(bs, pos + 2, n, bytes.push_byte(acc, 0x0C):): }
+            else if esc == 0x6E { scan_basic_str(bs, pos + 2, n, bytes.push_byte(acc, 0x0A):): }
+            else if esc == 0x72 { scan_basic_str(bs, pos + 2, n, bytes.push_byte(acc, 0x0D):): }
+            else if esc == 0x74 { scan_basic_str(bs, pos + 2, n, bytes.push_byte(acc, 0x09):): }
+            else if esc == 0x75 {
+                is_valid_scalar(u4):
+                    ? scan_basic_str(bs, pos + 6, n, bytes.push_utf8(acc, u4):):
+                    : result.err("invalid \\uXXXX scalar in TOML string")
+            } else if esc == 0x55 {
+                is_valid_scalar(u8):
+                    ? scan_basic_str(bs, pos + 10, n, bytes.push_utf8(acc, u8):):
+                    : result.err("invalid \\UXXXXXXXX scalar in TOML string")
+            } else {
+                result.err("unknown escape in TOML basic string")
+            }
+        } else {
+            scan_basic_str(bs, pos + 1, n, bytes.push_byte(acc, b):):
+        }
+    }
+
+    // --- Literal single-line string '...' (pos starts right after opening '\'') ---
+    def scan_lit_str(bs, pos, n, start) {
+        using bytes.get(bs, pos): -> b
+        if pos >= n {
+            result.err("unterminated literal string")
+        } else if b == 0x27 {
+            result.ok((bytes.to_str(bytes.slice(bs, start, pos):):, pos + 1))
+        } else if b == 0x0A || b == 0x0D || is_illegal_ctrl(b): {
+            result.err("illegal byte in single-line literal string")
+        } else {
+            scan_lit_str(bs, pos + 1, n, start):
+        }
+    }
+
+    // Count consecutive identical quote bytes starting at pos
+    def count_quotes(bs, pos, n, q, cnt) {
+        pos < n && bytes.get(bs, pos): == q ? count_quotes(bs, pos + 1, n, q, cnt + 1): : cnt
+    }
+
+    // Skip line-ending backslash whitespace (spaces/tabs, then newline, then any spaces/tabs/newlines)
+    def skip_line_trim_ws(bs, pos, n) {
+        using bytes.get(bs, pos): -> b
+        if pos >= n {
+            result.ok(pos)
+        } else if b == 0x20 || b == 0x09 || b == 0x0A {
+            skip_line_trim_ws(bs, pos + 1, n):
+        } else if b == 0x0D {
+            pos + 1 < n && bytes.get(bs, pos + 1): == 0x0A
+                ? skip_line_trim_ws(bs, pos + 2, n):
+                : result.err("bare CR in multiline string line-ending backslash")
+        } else {
+            result.ok(pos)
+        }
+    }
+
+    def scan_ml_backslash_trim(bs, pos, n) {
+        using skip_ws(bs, pos, n): -> p
+        if p < n && bytes.get(bs, p): == 0x0A {
+            skip_line_trim_ws(bs, p + 1, n):
+        } else if p + 1 < n && bytes.get(bs, p): == 0x0D && bytes.get(bs, p + 1): == 0x0A {
+            skip_line_trim_ws(bs, p + 2, n):
+        } else {
+            result.err("invalid line-ending backslash in multiline basic string")
+        }
+    }
+
+    // --- Multi-line basic string """...""" ---
+    def scan_ml_basic_loop(bs, pos, n, acc) {
+        using bytes.get(bs, pos): -> b
+        using count_quotes(bs, pos, n, 0x22, 0): -> qn
+        using bytes.get(bs, pos + 1): -> esc
+        using parse_hex_n(bs, pos + 2, n, 4, 0): -> u4
+        using parse_hex_n(bs, pos + 2, n, 8, 0): -> u8
+        using scan_ml_backslash_trim(bs, pos + 1, n): -> tr
+        if pos >= n {
+            result.err("unterminated multiline basic string")
+        } else if b == 0x22 {
+            if qn >= 6 {
+                result.err("too many consecutive quotes in multiline basic string")
+            } else if qn >= 3 {
+                result.ok((bytes.to_str(bytes.concat(acc, bytes.repeat(0x22, qn - 3):):):, pos + qn))
+            } else {
+                scan_ml_basic_loop(bs, pos + qn, n, bytes.concat(acc, bytes.repeat(0x22, qn):):):
+            }
+        } else if b == 0x0D {
+            pos + 1 < n && bytes.get(bs, pos + 1): == 0x0A
+                ? scan_ml_basic_loop(bs, pos + 2, n, bytes.push_byte(acc, 0x0A):):
+                : result.err("bare CR in multiline basic string")
+        } else if b != 0x0A && is_illegal_ctrl(b): {
+            result.err("illegal control byte in multiline basic string")
+        } else if b == 0x5C {
+            if pos + 1 >= n { result.err("unterminated escape in multiline basic string") }
+            else if esc == 0x22 { scan_ml_basic_loop(bs, pos + 2, n, bytes.push_byte(acc, 0x22):): }
+            else if esc == 0x5C { scan_ml_basic_loop(bs, pos + 2, n, bytes.push_byte(acc, 0x5C):): }
+            else if esc == 0x62 { scan_ml_basic_loop(bs, pos + 2, n, bytes.push_byte(acc, 0x08):): }
+            else if esc == 0x66 { scan_ml_basic_loop(bs, pos + 2, n, bytes.push_byte(acc, 0x0C):): }
+            else if esc == 0x6E { scan_ml_basic_loop(bs, pos + 2, n, bytes.push_byte(acc, 0x0A):): }
+            else if esc == 0x72 { scan_ml_basic_loop(bs, pos + 2, n, bytes.push_byte(acc, 0x0D):): }
+            else if esc == 0x74 { scan_ml_basic_loop(bs, pos + 2, n, bytes.push_byte(acc, 0x09):): }
+            else if esc == 0x75 {
+                is_valid_scalar(u4):
+                    ? scan_ml_basic_loop(bs, pos + 6, n, bytes.push_utf8(acc, u4):):
+                    : result.err("invalid \\uXXXX scalar in multiline basic string")
+            } else if esc == 0x55 {
+                is_valid_scalar(u8):
+                    ? scan_ml_basic_loop(bs, pos + 10, n, bytes.push_utf8(acc, u8):):
+                    : result.err("invalid \\UXXXXXXXX scalar in multiline basic string")
+            } else if esc == 0x20 || esc == 0x09 || esc == 0x0A || esc == 0x0D {
+                !is(tr, result.ok): ? tr : scan_ml_basic_loop(bs, tr.value, n, acc):
+            } else {
+                result.err("unknown escape in multiline basic string")
+            }
+        } else {
+            scan_ml_basic_loop(bs, pos + 1, n, bytes.push_byte(acc, b):):
+        }
+    }
+
+    def scan_ml_basic(bs, pos, n) {
+        using pos < n && bytes.get(bs, pos): == 0x0A
+            ? pos + 1
+            : (pos + 1 < n && bytes.get(bs, pos): == 0x0D && bytes.get(bs, pos + 1): == 0x0A ? pos + 2 : pos) -> p0
+        scan_ml_basic_loop(bs, p0, n, bytes.empty:):
+    }
+
+    // --- Multi-line literal string '''...''' ---
+    def scan_ml_lit_loop(bs, pos, n, acc) {
+        using bytes.get(bs, pos): -> b
+        using count_quotes(bs, pos, n, 0x27, 0): -> qn
+        if pos >= n {
+            result.err("unterminated multiline literal string")
+        } else if b == 0x27 {
+            if qn >= 6 {
+                result.err("too many consecutive quotes in multiline literal string")
+            } else if qn >= 3 {
+                result.ok((bytes.to_str(bytes.concat(acc, bytes.repeat(0x27, qn - 3):):):, pos + qn))
+            } else {
+                scan_ml_lit_loop(bs, pos + qn, n, bytes.concat(acc, bytes.repeat(0x27, qn):):):
+            }
+        } else if b == 0x0D {
+            pos + 1 < n && bytes.get(bs, pos + 1): == 0x0A
+                ? scan_ml_lit_loop(bs, pos + 2, n, bytes.push_byte(acc, 0x0A):):
+                : result.err("bare CR in multiline literal string")
+        } else if b != 0x0A && is_illegal_ctrl(b): {
+            result.err("illegal control byte in multiline literal string")
+        } else {
+            scan_ml_lit_loop(bs, pos + 1, n, bytes.push_byte(acc, b):):
+        }
+    }
+
+    def scan_ml_lit(bs, pos, n) {
+        using pos < n && bytes.get(bs, pos): == 0x0A
+            ? pos + 1
+            : (pos + 1 < n && bytes.get(bs, pos): == 0x0D && bytes.get(bs, pos + 1): == 0x0A ? pos + 2 : pos) -> p0
+        scan_ml_lit_loop(bs, p0, n, bytes.empty:):
+    }
+
+    // --- Dotted keys ---
+    def scan_bare_key(bs, pos, n) {
+        pos < n && is_bare_key_byte(bytes.get(bs, pos):): ? scan_bare_key(bs, pos + 1, n): : pos
+    }
+
+    def parse_key_part(bs, pos, n) {
+        using skip_ws(bs, pos, n): -> p
+        using bytes.get(bs, p): -> b
+        using scan_bare_key(bs, p, n): -> be
+        if p >= n {
+            result.err("expected TOML key")
+        } else if b == 0x22 {
+            scan_basic_str(bs, p + 1, n, bytes.empty:):
+        } else if b == 0x27 {
+            scan_lit_str(bs, p + 1, n, p + 1):
+        } else if be > p {
+            result.ok((bytes.to_str(bytes.slice(bs, p, be):):, be))
+        } else {
+            result.err("invalid TOML key at byte {p}")
+        }
+    }
+
+    def parse_dotted_key_loop(bs, pos, n, acc) {
+        using parse_key_part(bs, pos, n): -> pr
+        using skip_ws(bs, tuple.second(pr.value):, n): -> p1
+        if !is(pr, result.ok): {
+            pr
+        } else if p1 < n && bytes.get(bs, p1): == 0x2E {
+            parse_dotted_key_loop(bs, p1 + 1, n, list.push(acc, tuple.first(pr.value):):):
+        } else {
+            result.ok((list.push(acc, tuple.first(pr.value):):, p1))
+        }
+    }
+
+    def parse_dotted_key(bs, pos, n) {
+        parse_dotted_key_loop(bs, pos, n, []):
+    }
+
+    // --- Date / Time validation ---
+    def parse_2d(bs, pos) {
+        (bytes.get(bs, pos): - 0x30) * 10 + (bytes.get(bs, pos + 1): - 0x30)
+    }
+
+    def parse_4d(bs, pos) {
+        parse_2d(bs, pos): * 100 + parse_2d(bs, pos + 2):
+    }
+
+    def days_in_month(y, m) {
+        using (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) -> leap
+        if m == 2 { leap ? 29 : 28 }
+        else if m == 4 || m == 6 || m == 9 || m == 11 { 30 }
+        else { 31 }
+    }
+
+    def is_date_at(bs, pos, n) {
+        pos + 10 <= n &&
+        is_digit(bytes.get(bs, pos):): && is_digit(bytes.get(bs, pos + 1):): &&
+        is_digit(bytes.get(bs, pos + 2):): && is_digit(bytes.get(bs, pos + 3):): &&
+        bytes.get(bs, pos + 4): == 0x2D &&
+        is_digit(bytes.get(bs, pos + 5):): && is_digit(bytes.get(bs, pos + 6):): &&
+        bytes.get(bs, pos + 7): == 0x2D &&
+        is_digit(bytes.get(bs, pos + 8):): && is_digit(bytes.get(bs, pos + 9):):
+    }
+
+    def is_time_at(bs, pos, n) {
+        pos + 8 <= n &&
+        is_digit(bytes.get(bs, pos):): && is_digit(bytes.get(bs, pos + 1):): &&
+        bytes.get(bs, pos + 2): == 0x3A &&
+        is_digit(bytes.get(bs, pos + 3):): && is_digit(bytes.get(bs, pos + 4):): &&
+        bytes.get(bs, pos + 5): == 0x3A &&
+        is_digit(bytes.get(bs, pos + 6):): && is_digit(bytes.get(bs, pos + 7):):
+    }
+
+    def scan_digits(bs, pos, n) {
+        pos < n && is_digit(bytes.get(bs, pos):): ? scan_digits(bs, pos + 1, n): : pos
+    }
+
+    def scan_time_part(bs, pos, n) {
+        using parse_2d(bs, pos): -> hh
+        using parse_2d(bs, pos + 3): -> mm
+        using parse_2d(bs, pos + 6): -> ss
+        using pos + 8 < n && bytes.get(bs, pos + 8): == 0x2E -> has_frac
+        using has_frac ? scan_digits(bs, pos + 9, n): : pos + 8 -> end_t
+        if !is_time_at(bs, pos, n): {
+            result.err("invalid TOML time")
+        } else if hh > 23 || mm > 59 || ss > 59 {
+            result.err("out-of-range TOML time")
+        } else if has_frac && end_t == pos + 9 {
+            result.err("empty fractional seconds in TOML time")
+        } else {
+            result.ok((bytes.slice(bs, pos, end_t):, end_t))
+        }
+    }
+
+    def scan_offset_part(bs, pos, n) {
+        using bytes.get(bs, pos): -> b
+        using parse_2d(bs, pos + 1): -> oh
+        using parse_2d(bs, pos + 4): -> om
+        if pos >= n {
+            result.ok((false, bytes.empty:, pos))
+        } else if b == 0x5A || b == 0x7A {
+            result.ok((true, bytes.from_str("Z"):, pos + 1))
+        } else if b == 0x2B || b == 0x2D {
+            if pos + 6 <= n && is_digit(bytes.get(bs, pos + 1):): && is_digit(bytes.get(bs, pos + 2):): &&
+               bytes.get(bs, pos + 3): == 0x3A && is_digit(bytes.get(bs, pos + 4):): && is_digit(bytes.get(bs, pos + 5):): &&
+               oh <= 23 && om <= 59 {
+                result.ok((true, bytes.slice(bs, pos, pos + 6):, pos + 6))
+            } else {
+                result.err("invalid timezone offset in TOML datetime")
+            }
+        } else {
+            result.ok((false, bytes.empty:, pos))
+        }
+    }
+
+    def parse_datetime_or_date(bs, pos, n) {
+        using parse_4d(bs, pos): -> yy
+        using parse_2d(bs, pos + 5): -> mo
+        using parse_2d(bs, pos + 8): -> dd
+        using bytes.slice(bs, pos, pos + 10): -> date_bs
+        using pos + 10 -> p10
+        using p10 < n ? bytes.get(bs, p10): : 0 -> sep
+        using sep == 0x54 || sep == 0x74 || (sep == 0x20 && is_time_at(bs, p10 + 1, n):) -> has_time
+        using scan_time_part(bs, p10 + 1, n): -> tr
+        using scan_offset_part(bs, tuple.second(tr.value):, n): -> orr
+        if mo < 1 || mo > 12 || dd < 1 || dd > days_in_month(yy, mo): {
+            result.err("invalid calendar date in TOML")
+        } else if !has_time {
+            result.ok(((0, "date-local", bytes.to_str(date_bs):), p10))
+        } else if !is(tr, result.ok): {
+            tr
+        } else if !is(orr, result.ok): {
+            orr
+        } else if tuple.get(orr.value, 0): {
+            result.ok((
+                (0, "datetime", bytes.to_str(bytes.concat(date_bs, bytes.from_str("T"):, tuple.first(tr.value):, tuple.get(orr.value, 1):):):),
+                tuple.get(orr.value, 2):
+            ))
+        } else {
+            result.ok((
+                (0, "datetime-local", bytes.to_str(bytes.concat(date_bs, bytes.from_str("T"):, tuple.first(tr.value):):):),
+                tuple.get(orr.value, 2):
+            ))
+        }
+    }
+
+    // --- Number / Boolean / Bare Token parser ---
+    def is_atom_delim(b) {
+        b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D ||
+        b == 0x2C || b == 0x5D || b == 0x7D || b == 0x23
+    }
+
+    def scan_atom_end(bs, pos, n) {
+        pos < n && !is_atom_delim(bytes.get(bs, pos):): ? scan_atom_end(bs, pos + 1, n): : pos
+    }
+
+    // Strip valid single underscores from a digit segment of given radix (2, 8, 10, 16)
+    def is_radix_digit(b, base) {
+        if base == 10 { is_digit(b): }
+        else if base == 16 { is_hex(b): }
+        else if base == 8 { is_oct(b): }
+        else { is_bin(b): }
+    }
+
+    def clean_digits_loop(bs, pos, n, base, prev_us, acc) {
+        using bytes.get(bs, pos): -> b
+        if pos >= n {
+            prev_us || bytes.is_empty(acc): ? result.err("invalid underscore in TOML number") : result.ok(acc)
+        } else if b == 0x5F {
+            prev_us || bytes.is_empty(acc):
+                ? result.err("invalid underscore in TOML number")
+                : clean_digits_loop(bs, pos + 1, n, base, true, acc):
+        } else if is_radix_digit(b, base): {
+            clean_digits_loop(bs, pos + 1, n, base, false, bytes.push_byte(acc, b):):
+        } else {
+            result.err("invalid digit in TOML number")
+        }
+    }
+
+    def check_no_leading_zero(raw_int) {
+        using bytes.len(raw_int): -> n
+        n <= 1 || bytes.get(raw_int, 0): != 0x30
+    }
+
+    def parse_decimal_float(raw, sign_bs, start, n) {
+        using bytes.index_of_any(raw, bytes.from_str("eE"):, start): -> epos
+        using epos >= 0 ? epos : n -> mant_end
+        using bytes.index_of(raw, 0x2E, start): -> dot_raw
+        using dot_raw >= 0 && dot_raw < mant_end ? dot_raw : -1 -> dot
+        using dot >= 0 ? dot : mant_end -> int_end
+        using bytes.slice(raw, start, int_end): -> int_seg
+        using clean_digits_loop(int_seg, 0, bytes.len(int_seg):, 10, false, bytes.empty:): -> ci
+        using dot >= 0 ? bytes.slice(raw, dot + 1, mant_end): : bytes.empty: -> frac_seg
+        using dot >= 0 ? clean_digits_loop(frac_seg, 0, bytes.len(frac_seg):, 10, false, bytes.empty:): : result.ok(bytes.empty:) -> cf
+        using epos >= 0 && epos + 1 < n && (bytes.get(raw, epos + 1): == 0x2B || bytes.get(raw, epos + 1): == 0x2D)
+            ? bytes.slice(raw, epos + 1, epos + 2):
+            : bytes.empty: -> esign
+        using epos >= 0 ? (bytes.is_empty(esign): ? epos + 1 : epos + 2) : n -> edig_start
+        using epos >= 0 ? bytes.slice(raw, edig_start, n): : bytes.empty: -> exp_seg
+        using epos >= 0 ? clean_digits_loop(exp_seg, 0, bytes.len(exp_seg):, 10, false, bytes.empty:): : result.ok(bytes.empty:) -> ce
+        using bytes.concat(
+            sign_bs, ci.value,
+            dot >= 0 ? bytes.concat(bytes.from_str("."):, cf.value): : bytes.empty:,
+            epos >= 0 ? bytes.concat(bytes.from_str("e"):, esign, ce.value): : bytes.empty:
+        ): -> clean_f
+        using parse_float(clean_f): -> pf
+        if !is(ci, result.ok): || !check_no_leading_zero(int_seg): {
+            result.err("invalid float integer part")
+        } else if !is(cf, result.ok): {
+            result.err("invalid float fractional part")
+        } else if !is(ce, result.ok): {
+            result.err("invalid float exponent part")
+        } else if !is(pf, result.ok): {
+            result.err("float parse error")
+        } else if float.is_nan(pf.value): {
+            result.ok((0, "float", "nan"))
+        } else if float.is_inf(pf.value): {
+            result.ok((0, "float", pf.value < 0.0 ? "-inf" : "inf"))
+        } else {
+            result.ok((0, "float", float.format_jcs(pf.value):))
+        }
+    }
+
+    def parse_atom(bs, pos, n) {
+        using scan_atom_end(bs, pos, n): -> end
+        using bytes.slice(bs, pos, end): -> raw
+        using bytes.to_str(raw): -> s
+        using bytes.len(raw): -> rn
+        using rn > 0 ? bytes.get(raw, 0): : 0 -> b0
+        using b0 == 0x2D || b0 == 0x2B -> has_sign
+        using has_sign ? 1 : 0 -> dstart
+        using b0 == 0x2D ? bytes.from_str("-"): : bytes.empty: -> sign_bs
+        using bytes.slice(raw, 2, rn): -> radix_body
+        using rn >= 3 && b0 == 0x30 && bytes.get(raw, 1): == 0x78 ? 16
+            : (rn >= 3 && b0 == 0x30 && bytes.get(raw, 1): == 0x6F ? 8
+            : (rn >= 3 && b0 == 0x30 && bytes.get(raw, 1): == 0x62 ? 2 : 0)) -> base
+        using clean_digits_loop(radix_body, 0, bytes.len(radix_body):, base, false, bytes.empty:): -> cr
+        using int.parse_radix(cr.value, base): -> pr
+        using bytes.index_of_any(raw, bytes.from_str(".eE"):, dstart): >= 0 -> is_flt
+        using bytes.slice(raw, dstart, rn): -> dec_body
+        using clean_digits_loop(dec_body, 0, bytes.len(dec_body):, 10, false, bytes.empty:): -> cd
+        using parse_int(bytes.concat(sign_bs, cd.value):): -> pi
+        using parse_decimal_float(raw, sign_bs, dstart, rn): -> pfr
+        if rn == 0 {
+            result.err("expected TOML value at byte {pos}")
+        } else if s == "true" || s == "false" {
+            result.ok(((0, "bool", s), end))
+        } else if s == "inf" || s == "+inf" {
+            result.ok(((0, "float", "inf"), end))
+        } else if s == "-inf" {
+            result.ok(((0, "float", "-inf"), end))
+        } else if s == "nan" || s == "+nan" || s == "-nan" {
+            result.ok(((0, "float", "nan"), end))
+        } else if base > 0 {
+            if !is(cr, result.ok): { cr }
+            else if !is(pr, result.ok): { result.err("TOML integer overflow") }
+            else { result.ok(((0, "integer", to_str(pr.value):), end)) }
+        } else if is_flt {
+            !is(pfr, result.ok): ? pfr : result.ok((pfr.value, end))
+        } else {
+            if !check_no_leading_zero(dec_body): {
+                result.err("leading zero in TOML integer: {s}")
+            } else if !is(cd, result.ok): {
+                cd
+            } else if !is(pi, result.ok): {
+                result.err("invalid or overflowing TOML integer: {s}")
+            } else {
+                result.ok(((0, "integer", to_str(pi.value):), end))
+            }
+        }
+    }
+
+    // --- Value parser (strings, arrays, inline tables, dates/times, numbers/bools) ---
+    def parse_array_loop(bs, pos, n, items) {
+        using skip_ws_nl_comments(bs, pos, n): -> sr
+        using sr.value -> p
+        using parse_value(bs, p, n): -> vr
+        using skip_ws_nl_comments(bs, tuple.second(vr.value):, n): -> sr2
+        using sr2.value -> p2
+        if !is(sr, result.ok): {
+            sr
+        } else if p >= n {
+            result.err("unterminated TOML array")
+        } else if bytes.get(bs, p): == 0x5D {
+            result.ok((TArr(items, false):, p + 1))
+        } else if !is(vr, result.ok): {
+            vr
+        } else if !is(sr2, result.ok): {
+            sr2
+        } else if p2 >= n {
+            result.err("unterminated TOML array")
+        } else if bytes.get(bs, p2): == 0x2C {
+            parse_array_loop(bs, p2 + 1, n, list.push(items, tuple.first(vr.value):):):
+        } else if bytes.get(bs, p2): == 0x5D {
+            result.ok((TArr(list.push(items, tuple.first(vr.value):):, false):, p2 + 1))
+        } else {
+            result.err("expected ',' or ']' in TOML array at byte {p2}")
+        }
+    }
+
+    def parse_inline_table_loop(bs, pos, n, tab, expect_key) {
+        using skip_ws(bs, pos, n): -> p
+        using parse_dotted_key(bs, p, n): -> kr
+        using skip_ws(bs, tuple.second(kr.value):, n): -> peq
+        using parse_value(bs, peq + 1, n): -> vr
+        using set_dotted(tab, tuple.first(kr.value):, 0, list.len(tuple.first(kr.value):):, tuple.first(vr.value):, true): -> ins_r
+        using skip_ws(bs, tuple.second(vr.value):, n): -> p2
+        if p >= n {
+            result.err("unterminated TOML inline table")
+        } else if bytes.get(bs, p): == 0x0A || bytes.get(bs, p): == 0x0D {
+            result.err("newline not allowed inside TOML inline table")
+        } else if bytes.get(bs, p): == 0x7D {
+            expect_key
+                ? result.err("trailing comma not allowed in TOML inline table")
+                : result.ok((TTab(tab_obj(tab):, 4):, p + 1))
+        } else if !is(kr, result.ok): {
+            kr
+        } else if peq >= n || bytes.get(bs, peq): != 0x3D {
+            result.err("expected '=' in TOML inline table")
+        } else if !is(vr, result.ok): {
+            vr
+        } else if !is(ins_r, result.ok): {
+            ins_r
+        } else if p2 >= n {
+            result.err("unterminated TOML inline table")
+        } else if bytes.get(bs, p2): == 0x7D {
+            result.ok((TTab(tab_obj(ins_r.value):, 4):, p2 + 1))
+        } else if bytes.get(bs, p2): == 0x2C {
+            parse_inline_table_loop(bs, p2 + 1, n, ins_r.value, true):
+        } else {
+            result.err("expected ',' or '}' in TOML inline table at byte {p2}")
+        }
+    }
+
+    def parse_value(bs, pos, n) {
+        using skip_ws(bs, pos, n): -> p
+        using bytes.get(bs, p): -> b
+        using scan_ml_basic(bs, p + 3, n): -> mlb
+        using scan_basic_str(bs, p + 1, n, bytes.empty:): -> bsr
+        using scan_ml_lit(bs, p + 3, n): -> mll
+        using scan_lit_str(bs, p + 1, n, p + 1): -> lsr
+        using scan_time_part(bs, p, n): -> tm
+        if p >= n {
+            result.err("unexpected end of TOML while parsing value")
+        } else if b == 0x22 {
+            if p + 2 < n && bytes.get(bs, p + 1): == 0x22 && bytes.get(bs, p + 2): == 0x22 {
+                !is(mlb, result.ok): ? mlb : result.ok(((0, "string", tuple.first(mlb.value):), tuple.second(mlb.value):))
+            } else {
+                !is(bsr, result.ok): ? bsr : result.ok(((0, "string", tuple.first(bsr.value):), tuple.second(bsr.value):))
+            }
+        } else if b == 0x27 {
+            if p + 2 < n && bytes.get(bs, p + 1): == 0x27 && bytes.get(bs, p + 2): == 0x27 {
+                !is(mll, result.ok): ? mll : result.ok(((0, "string", tuple.first(mll.value):), tuple.second(mll.value):))
+            } else {
+                !is(lsr, result.ok): ? lsr : result.ok(((0, "string", tuple.first(lsr.value):), tuple.second(lsr.value):))
+            }
+        } else if b == 0x5B {
+            parse_array_loop(bs, p + 1, n, []):
+        } else if b == 0x7B {
+            parse_inline_table_loop(bs, p + 1, n, tab_empty(4):, false):
+        } else if is_date_at(bs, p, n): {
+            parse_datetime_or_date(bs, p, n):
+        } else if is_time_at(bs, p, n): {
+            !is(tm, result.ok):
+                ? tm
+                : result.ok(((0, "time-local", bytes.to_str(tuple.first(tm.value):):), tuple.second(tm.value):))
+        } else {
+            parse_atom(bs, p, n):
+        }
+    }
+
+    // --- Table insertion with strict TOML v1.0 origin invariants ---
+    def set_dotted(tab, segs, i, n, val, in_inline) {
+        using list.get(segs, i): -> k
+        using tuple.get(tab, 1): -> tobj
+        using tuple.get(tab, 2): -> torig
+        using jsonx.obj_lookup(tobj, k): -> lu
+        using tuple.first(lu): -> exists
+        using tuple.second(lu): -> cur
+        using exists ? cur : tab_empty(3): -> sub_tab
+        using set_dotted(sub_tab, segs, i + 1, n, val, in_inline): -> sr
+        if i + 1 == n {
+            exists
+                ? result.err("duplicate TOML key '{k}'")
+                : result.ok((2, jsonx.obj_put(tobj, k, val):, torig))
+        } else if exists {
+            if !is_tab(cur): {
+                result.err("cannot assign dotted key through non-table '{k}'")
+            } else if tuple.get(cur, 2): == 4 {
+                result.err("cannot extend inline table '{k}' with dotted key")
+            } else if !in_inline && tuple.get(cur, 2): == 1 {
+                result.err("cannot extend explicit table '{k}' with dotted key")
+            } else if !is(sr, result.ok): {
+                sr
+            } else {
+                result.ok((2, jsonx.obj_put(tobj, k, sr.value):, torig))
+            }
+        } else {
+            !is(sr, result.ok):
+                ? sr
+                : result.ok((2, jsonx.obj_put(tobj, k, sr.value):, torig))
+        }
+    }
+
+    // Write back cached active table `cur_tab` into `root` along `path` (handles AOT last element).
+    def write_back(node, path, i, n, cur_tab) {
+        using list.get(path, i): -> k
+        using tuple.get(node, 1): -> nobj
+        using tuple.get(node, 2): -> norig
+        using jsonx.obj_get(nobj, k): -> child
+        using tuple.get(child, 1): -> citems
+        using list.len(citems): - 1 -> last_idx
+        using write_back(list.get(citems, last_idx):, path, i + 1, n, cur_tab): -> updated_elem
+        using write_back(child, path, i + 1, n, cur_tab): -> updated_child
+        if i >= n {
+            cur_tab
+        } else if is_arr(child): {
+            (2, jsonx.obj_put(nobj, k, (1, list.set(citems, last_idx, updated_elem):, true)):, norig)
+        } else {
+            (2, jsonx.obj_put(nobj, k, updated_child):, norig)
+        }
+    }
+
+    // Open [a.b.c] header: returns result.ok((new_root, target_tab))
+    def open_std_table(node, path, i, n) {
+        using list.get(path, i): -> k
+        using tuple.get(node, 1): -> nobj
+        using tuple.get(node, 2): -> norig
+        using jsonx.obj_lookup(nobj, k): -> lu
+        using tuple.first(lu): -> exists
+        using tuple.second(lu): -> cur
+        using tuple.get(cur, 1): -> citems
+        using list.len(citems): - 1 -> last_idx
+        using open_std_table(list.get(citems, last_idx):, path, i + 1, n): -> aot_r
+        using open_std_table(exists ? cur : tab_empty(2):, path, i + 1, n): -> sub_r
+        using tab_empty(1): -> fresh_tab
+        using (2, tuple.get(cur, 1):, 1) -> promoted
+        if i + 1 == n {
+            if !exists {
+                result.ok(((2, jsonx.obj_put(nobj, k, fresh_tab):, norig), fresh_tab))
+            } else if is_tab(cur): && tuple.get(cur, 2): == 2 {
+                result.ok(((2, jsonx.obj_put(nobj, k, promoted):, norig), promoted))
+            } else {
+                result.err("cannot redefine or extend table '{k}'")
+            }
+        } else if exists {
+            if is_arr(cur): {
+                if !tuple.get(cur, 2): || list.is_empty(citems): {
+                    result.err("cannot define subtable under static array '{k}'")
+                } else if !is(aot_r, result.ok): {
+                    aot_r
+                } else {
+                    result.ok((
+                        (2, jsonx.obj_put(nobj, k, (1, list.set(citems, last_idx, tuple.first(aot_r.value):):, true)):, norig),
+                        tuple.second(aot_r.value):
+                    ))
+                }
+            } else if is_tab(cur): {
+                if tuple.get(cur, 2): == 4 {
+                    result.err("cannot extend inline table '{k}' via [header]")
+                } else if !is(sub_r, result.ok): {
+                    sub_r
+                } else {
+                    result.ok((
+                        (2, jsonx.obj_put(nobj, k, tuple.first(sub_r.value):):, norig),
+                        tuple.second(sub_r.value):
+                    ))
+                }
+            } else {
+                result.err("cannot define table under non-table '{k}'")
+            }
+        } else {
+            !is(sub_r, result.ok):
+                ? sub_r
+                : result.ok(((2, jsonx.obj_put(nobj, k, tuple.first(sub_r.value):):, norig), tuple.second(sub_r.value):))
+        }
+    }
+
+    // Open [[a.b.c]] array-of-tables header: returns result.ok((new_root, new_elem_tab))
+    def open_aot_table(node, path, i, n) {
+        using list.get(path, i): -> k
+        using tuple.get(node, 1): -> nobj
+        using tuple.get(node, 2): -> norig
+        using jsonx.obj_lookup(nobj, k): -> lu
+        using tuple.first(lu): -> exists
+        using tuple.second(lu): -> cur
+        using tuple.get(cur, 1): -> citems
+        using list.len(citems): - 1 -> last_idx
+        using open_aot_table(list.get(citems, last_idx):, path, i + 1, n): -> aot_r
+        using open_aot_table(exists ? cur : tab_empty(2):, path, i + 1, n): -> sub_r
+        using tab_empty(5): -> elem
+        if i + 1 == n {
+            if !exists {
+                result.ok(((2, jsonx.obj_put(nobj, k, (1, [elem], true)):, norig), elem))
+            } else if is_arr(cur): && tuple.get(cur, 2): {
+                result.ok(((2, jsonx.obj_put(nobj, k, (1, list.push(citems, elem):, true)):, norig), elem))
+            } else {
+                result.err("cannot append [[{k}]] to non-array-of-tables")
+            }
+        } else if exists {
+            if is_arr(cur): {
+                if !tuple.get(cur, 2): || list.is_empty(citems): {
+                    result.err("cannot define [[...]] under static array '{k}'")
+                } else if !is(aot_r, result.ok): {
+                    aot_r
+                } else {
+                    result.ok((
+                        (2, jsonx.obj_put(nobj, k, (1, list.set(citems, last_idx, tuple.first(aot_r.value):):, true)):, norig),
+                        tuple.second(aot_r.value):
+                    ))
+                }
+            } else if is_tab(cur): {
+                if tuple.get(cur, 2): == 4 {
+                    result.err("cannot extend inline table '{k}' via [[header]]")
+                } else if !is(sub_r, result.ok): {
+                    sub_r
+                } else {
+                    result.ok((
+                        (2, jsonx.obj_put(nobj, k, tuple.first(sub_r.value):):, norig),
+                        tuple.second(sub_r.value):
+                    ))
+                }
+            } else {
+                result.err("cannot define [[...]] under non-table '{k}'")
+            }
+        } else {
+            !is(sub_r, result.ok):
+                ? sub_r
+                : result.ok(((2, jsonx.obj_put(nobj, k, tuple.first(sub_r.value):):, norig), tuple.second(sub_r.value):))
+        }
+    }
+
+    // --- Main document parser loop (O(1) active-table caching!) ---
+    def parse_doc_loop(bs, pos, n, root, cur_path, cur_tab) {
+        using skip_ws_nl_comments(bs, pos, n): -> sr
+        using sr.value -> p
+        using bytes.get(bs, p): -> b
+        using list.is_empty(cur_path): ? cur_tab : write_back(root, cur_path, 0, list.len(cur_path):, cur_tab): -> flushed_root
+        using p + 1 < n && bytes.get(bs, p + 1): == 0x5B -> is_aot_hdr
+        using parse_dotted_key(bs, is_aot_hdr ? p + 2 : p + 1, n): -> hkr
+        using skip_ws(bs, tuple.second(hkr.value):, n): -> hend
+        using is_aot_hdr ? consume_eol(bs, hend + 2, n): : consume_eol(bs, hend + 1, n): -> heol
+        using is_aot_hdr
+            ? open_aot_table(flushed_root, tuple.first(hkr.value):, 0, list.len(tuple.first(hkr.value):):):
+            : open_std_table(flushed_root, tuple.first(hkr.value):, 0, list.len(tuple.first(hkr.value):):): -> open_r
+        using parse_dotted_key(bs, p, n): -> kr
+        using skip_ws(bs, tuple.second(kr.value):, n): -> peq
+        using parse_value(bs, peq + 1, n): -> vr
+        using consume_eol(bs, tuple.second(vr.value):, n): -> veol
+        using set_dotted(cur_tab, tuple.first(kr.value):, 0, list.len(tuple.first(kr.value):):, tuple.first(vr.value):, false): -> ins_r
+        if !is(sr, result.ok): {
+            sr
+        } else if p >= n {
+            result.ok(flushed_root)
+        } else if b == 0x5B {
+            if !is(hkr, result.ok): {
+                hkr
+            } else if is_aot_hdr && (hend + 1 >= n || bytes.get(bs, hend): != 0x5D || bytes.get(bs, hend + 1): != 0x5D) {
+                result.err("expected ']]' closing array-of-tables header")
+            } else if !is_aot_hdr && (hend >= n || bytes.get(bs, hend): != 0x5D) {
+                result.err("expected ']' closing table header")
+            } else if !is(heol, result.ok): {
+                heol
+            } else if !is(open_r, result.ok): {
+                open_r
+            } else {
+                parse_doc_loop(bs, heol.value, n, tuple.first(open_r.value):, tuple.first(hkr.value):, tuple.second(open_r.value):):
+            }
+        } else {
+            if !is(kr, result.ok): {
+                kr
+            } else if peq >= n || bytes.get(bs, peq): != 0x3D {
+                result.err("expected '=' after TOML key at byte {peq}")
+            } else if !is(vr, result.ok): {
+                vr
+            } else if !is(veol, result.ok): {
+                veol
+            } else if !is(ins_r, result.ok): {
+                ins_r
+            } else {
+                parse_doc_loop(bs, veol.value, n, root, cur_path, ins_r.value):
+            }
+        }
+    }
+
+    def parse(bs) {
+        using tab_empty(0): -> empty_root
+        !bytes.is_valid_utf8(bs):
+            ? result.err("invalid UTF-8 in TOML document")
+            : parse_doc_loop(bs, 0, bytes.len(bs):, empty_root, [], empty_root):
+    }
+
+    // Parse a standalone TOML value literal (used for --set PATH=VAL and --env-prefix)
+    def parse_single_value(bs) {
+        using parse_value(bs, 0, bytes.len(bs):): -> vr
+        using skip_ws(bs, tuple.second(vr.value):, bytes.len(bs):): -> p_end
+        if !bytes.is_valid_utf8(bs): {
+            result.err("invalid UTF-8 in TOML value")
+        } else if !is(vr, result.ok): {
+            vr
+        } else if p_end != bytes.len(bs): {
+            result.err("unexpected trailing characters in TOML value")
+        } else {
+            result.ok(tuple.first(vr.value):)
+        }
+    }
+
+    // --- Convert TVal <-> toml-test v1.0 tagged JSON ---
+    def to_tagged_arr(items, i, n, acc) {
+        i >= n ? acc : to_tagged_arr(items, i + 1, n, list.push(acc, to_tagged_json(list.get(items, i):):):):
+    }
+
+    def to_tagged_obj(pairs, i, n, acc) {
+        using list.get(pairs, i): -> p
+        i >= n ? acc : to_tagged_obj(pairs, i + 1, n, jsonx.obj_put(acc, tuple.first(p):, to_tagged_json(tuple.second(p):):):):
+    }
+
+    def to_tagged_json(tv) {
+        using tuple.get(tv, 0): -> tag
+        using jsonx.obj_pairs(tuple.get(tv, 1):): -> ps
+        if tag == 0 {
+            jsonx.obj_put(jsonx.obj_put(jsonx.obj_empty:, "type", tuple.get(tv, 1):):, "value", tuple.get(tv, 2):):
+        } else if tag == 1 {
+            to_tagged_arr(tuple.get(tv, 1):, 0, list.len(tuple.get(tv, 1):):, []):
+        } else {
+            to_tagged_obj(ps, 0, list.len(ps):, jsonx.obj_empty:):
+        }
+    }
+
+    // Direct TVal -> compact tagged JSON Bytes (avoids materializing intermediate JSON AST).
+    def emit_tagged_arr(items, i, n, acc) {
+        using i > 0 ? bytes.push_byte(acc, 0x2C): : acc -> pre
+        if i >= n {
+            bytes.push_byte(acc, 0x5D):
+        } else {
+            emit_tagged_arr(items, i + 1, n, emit_tagged_val(list.get(items, i):, pre):):
+        }
+    }
+
+    def emit_tagged_obj(pairs, i, n, acc) {
+        using list.get(pairs, i): -> p
+        using i > 0 ? bytes.push_byte(acc, 0x2C): : acc -> pre
+        using bytes.push_byte(bytes.concat(pre, jsonx.encode_string(tuple.first(p):):):, 0x3A): -> hdr
+        if i >= n {
+            bytes.push_byte(acc, 0x7D):
+        } else {
+            emit_tagged_obj(pairs, i + 1, n, emit_tagged_val(tuple.second(p):, hdr):):
+        }
+    }
+
+    def emit_tagged_val(tv, acc) {
+        using tuple.get(tv, 0): -> tag
+        using jsonx.sort_pairs_utf16(jsonx.obj_pairs(tuple.get(tv, 1):):): -> sp
+        if tag == 0 {
+            bytes.concat(
+                acc,
+                bytes.from_str("\{\"type\":\""):,
+                bytes.from_str(tuple.get(tv, 1):):,
+                bytes.from_str("\",\"value\":"):,
+                jsonx.encode_string(tuple.get(tv, 2):):,
+                bytes.from_list([0x7D]):
+            ):
+        } else if tag == 1 {
+            emit_tagged_arr(tuple.get(tv, 1):, 0, list.len(tuple.get(tv, 1):):, bytes.push_byte(acc, 0x5B):):
+        } else {
+            emit_tagged_obj(sp, 0, list.len(sp):, bytes.push_byte(acc, 0x7B):):
+        }
+    }
+
+    def encode_tagged_json_bytes(tv) {
+        emit_tagged_val(tv, bytes.empty:):
+    }
+
+    def is_scalar_type_name(t) {
+        t == "string" || t == "integer" || t == "float" || t == "bool" ||
+        t == "datetime" || t == "datetime-local" || t == "date-local" || t == "time-local"
+    }
+
+    def from_tagged_arr(items, i, n, acc) {
+        using from_tagged_json(list.get(items, i):): -> er
+        if i >= n { result.ok((1, acc, false)) }
+        else if !is(er, result.ok): { er }
+        else { from_tagged_arr(items, i + 1, n, list.push(acc, er.value):): }
+    }
+
+    def from_tagged_obj(pairs, i, n, acc) {
+        using list.get(pairs, i): -> p
+        using from_tagged_json(tuple.second(p):): -> vr
+        if i >= n { result.ok((2, acc, 0)) }
+        else if !is(vr, result.ok): { vr }
+        else { from_tagged_obj(pairs, i + 1, n, jsonx.obj_put(acc, tuple.first(p):, vr.value):): }
+    }
+
+    def from_tagged_json(jv) {
+        using jsonx.obj_lookup(jv, "type"): -> tlu
+        using jsonx.obj_lookup(jv, "value"): -> vlu
+        using jsonx.obj_pairs(jv): -> ps
+        if jsonx.is_arr(jv): {
+            from_tagged_arr(jv, 0, list.len(jv):, []):
+        } else if jsonx.is_obj(jv): {
+            if jsonx.obj_len(jv): == 2 && tuple.first(tlu): && tuple.first(vlu): &&
+               jsonx.is_str(tuple.second(tlu):): && jsonx.is_str(tuple.second(vlu):): &&
+               is_scalar_type_name(tuple.second(tlu):): {
+                result.ok((0, tuple.second(tlu):, tuple.second(vlu):))
+            } else {
+                from_tagged_obj(ps, 0, list.len(ps):, jsonx.obj_empty:):
+            }
+        } else {
+            result.err("tagged JSON must contain objects, arrays, or tagged scalars")
+        }
+    }
+
+    // --- Deterministic TOML v1.0 encoder ---
+    def is_bare_key_str(s) {
+        using bytes.from_str(s): -> bs
+        using bytes.len(bs): -> n
+        def chk(i) {
+            if i >= n { true }
+            else if is_bare_key_byte(bytes.get(bs, i):): { chk(i + 1): }
+            else { false }
+        }
+        n > 0 && chk(0):
+    }
+
+    def fmt_key(k) {
+        is_bare_key_str(k): ? bytes.from_str(k): : jsonx.encode_string(k):
+    }
+
+    def fmt_path(segs, i, n, acc) {
+        using fmt_key(list.get(segs, i):): -> kb
+        i >= n
+            ? acc
+            : fmt_path(segs, i + 1, n, i == 0 ? kb : bytes.concat(acc, bytes.from_str("."):, kb):):
+    }
+
+    def all_tables(items, i, n) {
+        if i >= n { true }
+        else if !is_tab(list.get(items, i):): { false }
+        else { all_tables(items, i + 1, n): }
+    }
+
+    def fmt_inline_arr(items, i, n, acc) {
+        using fmt_inline_val(list.get(items, i):): -> vb
+        if i >= n {
+            bytes.push_byte(acc, 0x5D):
+        } else {
+            fmt_inline_arr(items, i + 1, n, bytes.concat(i > 0 ? bytes.concat(acc, bytes.from_str(", "):): : acc, vb):):
+        }
+    }
+
+    def fmt_inline_tab(pairs, i, n, acc) {
+        using list.get(pairs, i): -> p
+        using bytes.concat(fmt_key(tuple.first(p):):, bytes.from_str(" = "):, fmt_inline_val(tuple.second(p):):): -> kv
+        if i >= n {
+            bytes.push_byte(acc, 0x7D):
+        } else {
+            fmt_inline_tab(pairs, i + 1, n, bytes.concat(i > 0 ? bytes.concat(acc, bytes.from_str(", "):): : acc, kv):):
+        }
+    }
+
+    def fmt_float_toml(s) {
+        if s == "inf" || s == "-inf" || s == "nan" {
+            bytes.from_str(s):
+        } else if str.contains(s, "."): || str.contains(s, "e"): || str.contains(s, "E"): {
+            bytes.from_str(s):
+        } else {
+            bytes.from_str(s + ".0"):
+        }
+    }
+
+    def fmt_inline_val(tv) {
+        using tuple.get(tv, 0): -> tag
+        using tuple.get(tv, 1): -> p1
+        using tuple.get(tv, 2): -> p2
+        using jsonx.sort_pairs_utf16(jsonx.obj_pairs(p1):): -> sp
+        if tag == 0 {
+            if p1 == "string" { jsonx.encode_string(p2): }
+            else if p1 == "float" { fmt_float_toml(p2): }
+            else { bytes.from_str(p2): }
+        } else if tag == 1 {
+            fmt_inline_arr(p1, 0, list.len(p1):, bytes.from_list([0x5B]):):
+        } else {
+            list.is_empty(sp):
+                ? bytes.from_list([0x7B, 0x7D]):
+                : fmt_inline_tab(sp, 0, list.len(sp):, bytes.from_list([0x7B]):):
+        }
+    }
+
+    def emit_direct_kvs(pairs, i, n, acc) {
+        using list.get(pairs, i): -> p
+        using tuple.first(p): -> k
+        using tuple.second(p): -> v
+        using tuple.get(v, 1): -> v1
+        using is_arr(v): && !list.is_empty(v1): && all_tables(v1, 0, list.len(v1):): -> is_aot_out
+        if i >= n {
+            acc
+        } else if is_tab(v): || is_aot_out {
+            emit_direct_kvs(pairs, i + 1, n, acc):
+        } else {
+            emit_direct_kvs(
+                pairs, i + 1, n,
+                bytes.concat(acc, fmt_key(k):, bytes.from_str(" = "):, fmt_inline_val(v):, bytes.from_list([0x0A]):):
+            ):
+        }
+    }
+
+    def emit_aot_elems(path, items, i, n, acc) {
+        using list.get(items, i): -> elem
+        using bytes.concat(acc, bytes.from_str("[["):, fmt_path(path, 0, list.len(path):, bytes.empty:):, bytes.from_str("]]\n"):): -> hdr
+        i >= n
+            ? acc
+            : emit_aot_elems(path, items, i + 1, n, emit_table_body(path, elem, hdr):):
+    }
+
+    def emit_subtables(prefix, pairs, i, n, acc) {
+        using list.get(pairs, i): -> p
+        using tuple.first(p): -> k
+        using tuple.second(p): -> v
+        using tuple.get(v, 1): -> v1
+        using list.push(prefix, k): -> sub_path
+        using is_arr(v): && !list.is_empty(v1): && all_tables(v1, 0, list.len(v1):): -> is_aot_out
+        using bytes.concat(acc, bytes.from_str("["):, fmt_path(sub_path, 0, list.len(sub_path):, bytes.empty:):, bytes.from_str("]\n"):): -> tab_hdr
+        if i >= n {
+            acc
+        } else if is_tab(v): {
+            emit_subtables(prefix, pairs, i + 1, n, emit_table_body(sub_path, v, tab_hdr):):
+        } else if is_aot_out {
+            emit_subtables(prefix, pairs, i + 1, n, emit_aot_elems(sub_path, v1, 0, list.len(v1):, acc):):
+        } else {
+            emit_subtables(prefix, pairs, i + 1, n, acc):
+        }
+    }
+
+    def emit_table_body(prefix, tab, acc) {
+        using jsonx.sort_pairs_utf16(jsonx.obj_pairs(tuple.get(tab, 1):):): -> sp
+        using emit_direct_kvs(sp, 0, list.len(sp):, acc): -> acc1
+        emit_subtables(prefix, sp, 0, list.len(sp):, acc1):
+    }
+
+    def encode_toml(root_tab) {
+        emit_table_body([], root_tab, bytes.empty:):
+    }
+
+    // --- Deep merge + provenance tracking ---
+    def fmt_prov_path(segs) {
+        bytes.to_str(fmt_path(segs, 0, list.len(segs):, bytes.empty:):):
+    }
+
+    def purge_prov_loop(pairs, i, n, p_str, prefix_dot, acc) {
+        using list.get(pairs, i): -> p
+        using tuple.first(p): -> k
+        if i >= n {
+            acc
+        } else if k == p_str || str.starts_with(k, prefix_dot): {
+            purge_prov_loop(pairs, i + 1, n, p_str, prefix_dot, acc):
+        } else {
+            purge_prov_loop(pairs, i + 1, n, p_str, prefix_dot, jsonx.obj_put(acc, k, tuple.second(p):):):
+        }
+    }
+
+    def purge_prov(prov, p_str) {
+        using jsonx.obj_pairs(prov): -> ps
+        purge_prov_loop(ps, 0, list.len(ps):, p_str, p_str + ".", jsonx.obj_empty:):
+    }
+
+    def record_prov_tab(pairs, i, n, segs, src, prov) {
+        using list.get(pairs, i): -> p
+        using list.push(segs, tuple.first(p):): -> child_segs
+        using tuple.second(p): -> v
+        using jsonx.obj_pairs(tuple.get(v, 1):): -> cps
+        if i >= n {
+            prov
+        } else if is_tab(v): {
+            record_prov_tab(pairs, i + 1, n, segs, src, record_prov_tab(cps, 0, list.len(cps):, child_segs, src, prov):):
+        } else {
+            record_prov_tab(pairs, i + 1, n, segs, src, jsonx.obj_put(prov, fmt_prov_path(child_segs):, src):):
+        }
+    }
+
+    def merge_tables_loop(pairs, i, n, segs, base_tab, prov, src) {
+        using list.get(pairs, i): -> p
+        using tuple.first(p): -> k
+        using tuple.second(p): -> nv
+        using tuple.get(base_tab, 1): -> bobj
+        using tuple.get(base_tab, 2): -> borig
+        using list.push(segs, k): -> child_segs
+        using jsonx.obj_lookup(bobj, k): -> lu
+        using tuple.first(lu): -> exists
+        using tuple.second(lu): -> ov
+        using merge_tables(ov, nv, child_segs, prov, src): -> sub_m
+        using fmt_prov_path(child_segs): -> p_str
+        using purge_prov(prov, p_str): -> purged
+        using is_tab(nv):
+            ? record_prov_tab(jsonx.obj_pairs(tuple.get(nv, 1):):, 0, jsonx.obj_len(tuple.get(nv, 1):):, child_segs, src, purged):
+            : jsonx.obj_put(purged, p_str, src): -> next_prov
+        if i >= n {
+            (base_tab, prov)
+        } else if exists && is_tab(ov): && is_tab(nv): {
+            merge_tables_loop(
+                pairs, i + 1, n, segs,
+                (2, jsonx.obj_put(bobj, k, tuple.first(sub_m):):, borig),
+                tuple.second(sub_m):, src
+            ):
+        } else {
+            merge_tables_loop(
+                pairs, i + 1, n, segs,
+                (2, jsonx.obj_put(bobj, k, nv):, borig),
+                next_prov, src
+            ):
+        }
+    }
+
+    def merge_tables(base_tab, over_tab, segs, prov, src) {
+        using jsonx.obj_pairs(tuple.get(over_tab, 1):): -> ps
+        merge_tables_loop(ps, 0, list.len(ps):, segs, base_tab, prov, src):
+    }
+
+    // Build a single-leaf nested TTab from path segs and value, then merge into (root, prov).
+    def wrap_path_val(segs, i, n, val) {
+        i >= n
+            ? val
+            : (2, jsonx.obj_put(jsonx.obj_empty:, list.get(segs, i):, wrap_path_val(segs, i + 1, n, val):):, 0)
+    }
+
+    def merge_at_path(root_tab, prov, segs, val, src) {
+        merge_tables(root_tab, wrap_path_val(segs, 0, list.len(segs):, val):, [], prov, src):
+    }
+}
