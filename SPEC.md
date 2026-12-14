@@ -1,197 +1,103 @@
-# Soli Language Specification (v0.3)
+# Soli Language Specification (v0.4-pure)
 
-> **Soli** (`.soli`) — *A Haskell-like Lazy Graph Language with One-Shot Algebraic Effects*  
-> Pure by default. `def` + `using` wires lazy graphs. `:` pulls the trigger. Effects are typed, fine-grained, and handled cleanly.
+Soli is a pure lazy graph language with Dialogue I/O. The **seven keywords** are `import`, `def`, `memo`, `using`, `if`, `else`, and `entry`. The literals `true`, `false`, and `nil` are reserved. (`fn` and `new` are ordinary identifiers.)
 
----
+## 1. Nodes, outputs and scope
 
-## 1. Design Philosophy
+A `def` declares a node. A node body may contain lazy `using` bindings, nested `def` declarations, and at most one trailing expression. A data constructor may omit its body.
 
-Soli combines **Haskell-inspired purity, laziness, and tail-recursive computation** with **declarative dependency graphs (`def` + `using` + `entry`)** and **one-shot algebraic effects (`effect` / `perform` / `handle` / `resume`)**:
-
-1. **Pure by default, zero imperative loops**: There is no `var`, `while`, `break`, or `continue`. Iteration is expressed through **tail-call optimized (TCO)** recursion, higher-order folds, and `using new` lazy streams.
-2. **Explicit sharing vs. global memoization**: Zero-argument `def`s and `using` slots are call-by-need lazy singletons with automatic cycle detection. Parameterized pure `def(args)` are lazy and GC-able by default; prefix with `memo def` to opt into global DP memoization (`memo def fib(n)`).
-3. **Fine-grained typed effects & algebraic handlers**: Effects are never lumped into one vague flag. Host capabilities (`IO`, `FS`, `Env`, `Clock`, `Sys`), node state (`State`), encapsulated local mutability (`ST`, dischargeable back to pure via `run_st`), and user-defined algebraic effects (`effect Fail`, `effect Yield`, `effect Log`, ...) are explicitly declared, statically subset-checked, and discharged via `handle ... with` or wired at `entry`.
-
----
-
-## 2. Lexical Structure & Keywords
-
-### Keywords
-`def` · `memo` · `effect` · `using` · `new` · `fn` · `state` · `let` · `if` · `else` · `return` · `perform` · `handle` · `with` · `run_st` · `entry` · `import`
-
-### Reserved Literals & Special Identifiers
-- **Literals**: `true` · `false` · `nil`
-- **`self`**: Resolves to the enclosing `NodeInstance` inside any `def` (unless shadowed).
-- **`resume`**: Bound automatically inside `handle ... with` operation arms as a **one-shot continuation**.
-
-### Numeric & String Literals
-- **Integers**: Decimal (`42`, `1_000_000`), hex (`0xFF`, `0xcbf29ce484222325` full 64-bit bit-pattern), binary (`0b1010_0101`), octal (`0o755`).
-- **Floats**: Decimal (`3.14`) and scientific notation (`1e5`, `2.5e-3`).
-- **Strings**: UTF-8 double-quoted strings with interpolation (`"x={expr}"`) and escapes `\n`, `\t`, `\r`, `\\`, `\"`, `\{`, `\}`, `\0`, `\u{XXXX}`.
-
-### The Unambiguous `:` Rule
-The colon `:` triggers or accesses a node:
-
-| Syntax | Meaning |
-| :--- | :--- |
-| `x` | Node reference / blueprint itself (unforced, first-class value) |
-| `x:` | Trigger `x`'s default behavior `fn :` with 0 arguments |
-| `x:(a, b)` | Trigger `x`'s default behavior `fn :` with arguments `(a, b)` |
-| `x:m(a, b)` | Invoke `fn` method `m` (or instantiate nested `def` `m` unforced) |
-| `io:print("hi"):` | Left-associative chaining |
-
----
-
-## 3. Data Types
-
-All standard values in Soli are **immutable**:
-
-- **Primitives**: `Int` (64-bit signed), `Float` (IEEE-754 64-bit), `Bool`, `Str` (UTF-8, rune-indexed), `Bytes` (raw immutable byte sequence, zero-copy `:slice`), `Nil`
-- **Collections**: `List`, `Tuple`, `Record` (`#{ k = v }`, immutable update `r#{ k = v2 }`)
-- **First-class Nodes & Continuations**: `NodeInstance`, `DefRef`, one-shot `Resume`
-- **Encapsulated Effect Handles**:
-  - `ST` handles (only constructible under `ST` effect; **cannot escape `run_st`**): `STRef` (`st:ref(v):`), `ByteBuf` (`st:bytes(cap):`), `MutList` (`st:list(cap):`, `st:list_filled(n, v):`)
-  - `FS` streaming handle: `FileHandle` (`fs:open_read(path):` returning `Result` record)
-
----
-
-## 4. `def`, `memo`, `using`, and Tail-Call Optimization
-
-### 4.1 Node Definitions
 ```soli
-// Pure def (default: effect set = {}, parameterized calls are NOT globally cached)
-def gcd(a, b) {
-    fn : {
-        if b == 0 { return a }
-        gcd(b, a % b):
-    }
+def A(x) {
+    x + 1
 }
 
-// Explicitly globally memoized pure DP node
-memo def fib(n)(
-    using fib(n - 1) -> a;
-    using fib(n - 2) -> b;
-) {
-    fn : {
-        if n <= 0 { return 0 }
-        if n == 1 { return 1 }
-        a: + b:
-    }
+def B(x) {
+    A(x)
 }
 
-// Typed effectful def
-effect[IO, FS, Env, Sys] def main(
-    using io;
-    using fs;
-    using env;
-    using sys;
-) { ... }
-```
-
-### 4.2 Lazy `using` & Sharing Semantics
-- **0-arg pure `def` & `using` slots**: Evaluated lazily on first `:`, latched in scope (or globally for 0-arg pure `def`), with automatic `CycleError` detection.
-- **Parameterized pure `def(args)`**: Evaluated lazily on `:`, GC-able when unreferenced (zero unbounded cache growth on streams).
-- **`memo def(args)`**: Globally memoized by `(Def, value_hash(args))` for $O(n)$ DP graphs. Rejected on effectful `def`s.
-- **`using new expr -> x`**: Fresh local lazy slot cached only within the enclosing node instance.
-- **Native TCO**: Self tail-calls reuse the active frame in-place (zero stack/heap growth); mutual and `def:` tail-calls execute via an $O(1)$-stack trampoline.
-
----
-
-## 5. Typed Effect System & One-Shot Algebraic Effects
-
-### 5.1 Built-in Effect Types
-| Effect Type | Capability / Purpose | Dischargeable to Pure? |
-| :--- | :--- | :--- |
-| `IO` | `stdin`/`stdout`/`stderr` (`io`) | No (wired at `entry`) |
-| `FS` | Filesystem reads/writes/handles (`fs`) | No (wired at `entry`) |
-| `Env` | Environment variables & CLI args (`env`) | No (wired at `entry`) |
-| `Clock` | Wall-clock timestamps (`clock`) | No (wired at `entry`) |
-| `Sys` | Process exit (`sys`) | No (wired at `entry`) |
-| `State` | Private node `state` slots | Via isolated `entry` or algebraic state |
-| `ST` | Encapsulated local mutability (`st:ref`, `st:bytes`, `st:list`) | **Yes — via `run_st { ... }` with escape check!** |
-
-### 5.2 User-Defined Algebraic Effects
-```soli
-effect Fail {
-    fn fail(msg)
-}
-
-effect Yield {
-    fn emit(item)
+def C(x) {
+    A(x):
 }
 ```
 
-### 5.3 Performing & Handling Effects
-```soli
-effect[Fail] def parse_port(s) {
-    fn : {
-        let r = parse_int:(s)
-        if r.tag == "err" {
-            perform Fail:fail("invalid integer")
-        }
-        let n = r.value
-        if n < 0 || n > 65535 {
-            perform Fail:fail("port out of range")
-        }
-        n
-    }
-}
+- **Trailing expression = anonymous lazy `using`**: The final expression in any `def` body is evaluated lazily on demand when triggered with `:`. Constructing `A(1)` does not evaluate `x + 1`.
+- **Strict value preservation**: Triggering a node with `:` returns the exact value produced by its trailing expression and **never** auto-triggers a returned `Node` or `Def` blueprint:
+  - `B(1):` returns the `A(1)` node itself.
+  - `B(1)::` triggers `B(1)` to get `A(1)`, then triggers `A(1)` to produce `2`.
+  - `C(1):` evaluates `A(1):` directly and returns `2`.
+- A `def` with no trailing expression (e.g. a data constructor `def Point(x, y)` or a module `def math { ... }`) has no default `:` output.
 
-// Pure def: Fail is discharged completely by `handle`!
-def safe_port(s) {
-    fn : {
-        handle {
-            #{ tag = "ok", value = parse_port(s): }
-        } with {
-            Fail:fail(msg) -> #{ tag = "err", error = msg }
-        }
-    }
-}
-```
-
-### 5.4 Static Effect Rules
-1. **Subset containment**: If `A` uses or invokes `B`, every effect in `Effects(B)` must be active in `A` (declared on `A` or discharged by an enclosing `handle` / `run_st`).
-2. **Operation checking**: `perform E:op(args...)` checks that `E` is declared, `op` exists with matching arity, and `E` is active.
-3. **Exhaustive handling**: A `handle { body } with { ... }` that handles effect `E` must cover every operation of `E`. Inside `body`, `E` is added to active effects; handler arms and the optional `return(v) -> expr` clause execute in the **outer** effect set (deep handler semantics).
-4. **One-shot + Tail-Resumptive Fast Path**:
-   - Calling `resume` at most once is enforced at runtime (second call raises an error).
-   - Abort arms (no `resume`) and tail-resumptive arms (`resume(val)` in tail position) execute directly on the call stack with **zero goroutine/continuation overhead**.
-   - General one-shot arms (non-tail `resume` or first-class `resume`) execute via a cleanly-cancelled delimited fiber with deterministic cleanup.
-5. **`run_st { body }`**:
-   - Discharges `ST` locally inside `body` so pure `def`s can use local `STRef` / `ByteBuf` / `MutList` (like Haskell `runST`) and freeze results to immutable `Bytes` / `List` / `Record`.
-   - Runtime recursively rejects any escaping `ST` or `FS` handle in `run_st`'s return value.
-6. **`entry` Validation**:
-   - User-defined algebraic effects must be handled before reaching `entry`; only host effects (`IO`, `FS`, `Env`, `Clock`, `Sys`, `State`, `ST`) may remain unhandled at `entry`.
-
----
-
-## 6. Formal Grammar (EBNF)
+### Grammar of a body
 
 ```ebnf
-program     := (import_decl | effect_decl | def_decl | entry_decl)*
-import_decl := "import" STRING
-effect_decl := "effect" IDENT ("{" op_decl* "}")?
-op_decl     := "fn" IDENT "(" (IDENT ("," IDENT)*)? ")" ";"?
-def_decl    := ("memo" | "effect" "[" IDENT ("," IDENT)* "]")?
-               "def" IDENT params? using_hdr? "{" member* "}"
-params      := "(" (IDENT ("," IDENT)*)? ")"
-using_hdr   := "(" using_item* ")"
-using_item  := "using" "new"? expr ("->" pattern)? ";"?
-pattern     := IDENT | "(" IDENT ("," IDENT)* ")"
-member      := def_decl | fn_decl | state_decl
-state_decl  := "state" IDENT "=" expr ";"?          /* requires State effect */
-fn_decl     := "fn" (IDENT | ":") params? "{" stmt* "}"
-stmt        := "let" IDENT "=" expr
-             | "if" expr block ("else" (block | if_expr))?
-             | "return" expr?
-             | IDENT "=" expr                       /* state mutation only, requires State */
-             | expr
-expr        := pipe_expr
-             | "perform" IDENT ":" IDENT "(" expr_list? ")"
-             | "handle" block "with" "{" handle_arm* return_arm? "}"
-             | "run_st" block
-handle_arm  := IDENT ":" IDENT "(" (IDENT ("," IDENT)*)? ")" "->" (block | expr) ";"?
-return_arm  := "return" "(" IDENT ")" "->" (block | expr) ";"?
-entry_decl  := "entry" IDENT? IDENT ("(" (IDENT "=" expr ","?)* ")")? ":"
+defDecl      = [ "memo" ] "def" IDENT [ "(" paramList ")" ] [ "(" usingList ")" ] [ body ]
+body         = "{" { usingBinding | defDecl } [ expression ] "}"
 ```
+
+- Local `using`, `def`, and `memo def` declarations may appear in any order before the optional trailing expression.
+- Same-level collisions between parameters, `using` targets, and nested `def` names are rejected statically; inner nested `def` scopes may lexically shadow outer names.
+- Multiple sequential expressions or declarations after the trailing expression are invalid. Legacy `: { ... }` blocks are not supported.
+- The special receiver `self` denotes the current `def` node unless shadowed. A nested definition can escape as a blueprint and retain its lexical environment.
+- Default parameter expressions may reference outer lexical scopes or earlier parameters only; they cannot reference `self`, their own/later parameters, own `using` slots, or own nested `def`s.
+- `if cond { expr } else { expr }` and `cond ? expr : expr` evaluate only the chosen branch.
+- `=` is used in parameter defaults, named arguments, and immutable copy-updates. There is no assignment.
+- **Zero methods & unified `.` access**: Soli has no method syntax (`x:m(...)`). Every member—parameter field, lazy `using` slot, nested `def`, or module primitive—is accessed with `.` (`rect.scale(2):`, `option.some(42)`, `list.len(xs):`, `bytes.slice(b, 0, 4):`). Postfix `:` is strictly 0-arg `__getvalue__` on a `Node` or `Def` blueprint (applying `:` to primitive values such as `Int`, `Str`, `List`, `Bytes`, `Tuple`, `Bool`, or `Nil` is an error) and may be chained (`B(1)::`).
+
+### Binding and evaluation
+
+- `using expr -> target` wires a lazy dependency. It can appear in a definition header or body. The target is mandatory. The expression is evaluated on demand (call-by-need) and the slot shares its result.
+- **Exclusive Hit Checker for guarded targets**: Guarded targets support `using a -> cond ? b`, `using a -> cond ? b : c`, and multiple guarded rules for the same slot. Duplicate unconditional rules targeting the same slot are rejected statically. At runtime, when a slot is demanded, all candidate guards for that slot are evaluated:
+  - `0` matching guards: raises an uncreated-target runtime error.
+  - `1` matching guard: lazily evaluates only that single matched rule (order-independent).
+  - `>= 2` matching guards: raises an ambiguous multi-branch runtime error.
+- Cyclic lazy slots (including alias cycles `using b -> a; using a -> b`) and cyclic `self:` re-entry raise `CycleError` when demanded; unreferenced cycles remain lazy.
+- Constructing any node, list, or tuple forces parameter fields to weak head normal form. Passing `Fib(40)` as a field does not trigger `Fib(40):`. Local dependencies remain lazy. A bare parameterized definition such as `using Fib -> f` passes a blueprint without instantiation.
+- **Pure structural values**: All nodes are pure immutable values comparing structurally (`==` compares def identity, parent, and fields, with numeric `1 == 1.0`). Top-level zero-argument nodes are lazy singletons. Ordinary parameterized nodes are lightweight and garbage-collectible. `memo def` caches shared instances keyed by canonical arguments under a global parent or at the top level. Triggering `g:` on any retained node memoizes its `:` output on `g`.
+- Direct tail calls can reuse private transient execution storage. Nodes retained by the graph preserve their original parameter fields.
+- All I/O is described by data. The host trampoline recognizes only the canonical `std/host` command constructors returned by `entry` and resumes their continuations.
+
+## 2. Expressions
+
+| Syntax | Meaning |
+|---|---|
+| `F` | Blueprint or zero-argument reference |
+| `F(a, b)` | Construct a node with positional arguments |
+| `F(b = 2)` | Construct a node using named arguments and defaults |
+| `node:` | Evaluate 0-arg `__getvalue__` output (preserves exact returned value; rejects primitives) |
+| `node::` | Chained `:` trigger (e.g. `B(1):` returns `A(1)`, `B(1)::` evaluates `A(1):`) |
+| `F(a, b):` | Construct a node and evaluate its output |
+| `m.child` | Access a parameter field, lazy slot, or nested `def` |
+| `m.child(x)` | Construct a nested node |
+| `m.child(x):` | Construct and evaluate a nested node |
+| `p(field = val)` | Make an immutable copy with a replaced field |
+| `is(x, Def):` | Test constructor identity, e.g. `is(r, result.ok):` |
+| `x \|> f` | Evaluate `f(x):` |
+| `x \|> f(a, b)` | Evaluate `f(x, a, b):` |
+| `x \|> m.child(a)` | Evaluate `m.child(x, a):` |
+
+## 3. Persistent Value Types & Built-in Def Modules
+
+All runtime values are strictly immutable:
+- **Primitives**: `Int` (64-bit), `Float` (64-bit), `Bool`, `Str` (UTF-8), `Nil`
+- **`Bytes`** (`bytes.*`): Immutable Rope of bytes (`bytes.empty:`, `bytes.from_str`, `bytes.from_list`, `bytes.repeat`, `bytes.concat`, `bytes.len`, `bytes.is_empty`, `bytes.get`, `bytes.slice`, `bytes.index_of`, `bytes.index_of_bytes`, `bytes.index_of_any`, `bytes.push_byte`, `bytes.starts_with`, `bytes.ends_with`, `bytes.to_str`, `bytes.to_list`).
+- **`List`** (`list.*`): Persistent 16-way Bit-Partitioned Vector Trie (`list.len`, `list.is_empty`, `list.head`, `list.tail`, `list.uncons`, `list.last`, `list.init`, `list.pop`, `list.get`, `list.get_or`, `list.set`, `list.push`, `list.prepend`, `list.slice`, `list.concat`, `list.reverse`, `list.contains`, `list.index_of`, `list.take`, `list.drop`, `list.join`, `list.zip`, `list.enumerate`, `list.distinct`, `list.filled`, plus stdlib algorithms `list.qsort`, `list.unique`, `list.flatten`, `list.intersperse`, `list.range_step`, `list.zip_index`, `list.frequencies`).
+- **`Str`** (`str.*`): Immutable UTF-8 strings (`str.len`, `str.byte_len`, `str.is_empty`, `str.upper`, `str.lower`, `str.trim`, `str.trim_prefix`, `str.trim_suffix`, `str.contains`, `str.starts_with`, `str.ends_with`, `str.split`, `str.replace`, `str.slice`, `str.chars`, `str.index_of`, `str.repeat`, plus stdlib `str.join`, `str.lines`, `str.words`, `str.is_blank`, `str.pad_left`, `str.pad_right`, `str.reverse`, `str.capitalize`).
+- **`Tuple`** (`tuple.*`): `tuple.len`, `tuple.get`, `tuple.first`, `tuple.second`, `tuple.to_list`.
+- **`Float` / `Int`** (`float.*`, `int.*`): `float.is_nan`, `float.is_inf`, `float.abs`, `float.neg`, `float.sign`, `float.floor`, `float.ceil`, `float.round`, `float.sqrt`, `float.pow`, `float.clamp`, `float.min`, `float.max`; `int.is_even`, `int.is_odd`, `int.abs`, `int.neg`, `int.sign`, `int.pow`, `int.clamp`, `int.min`, `int.max`.
+- **Universal built-in defs**: `is`, `is_nil`, `type_of`, `len`, `concat`, `to_str`, `to_int`, `to_float`, `to_bool`, `parse_int`, `parse_float`, `range`, `repeat`, `map`, `filter`, `flat_map`, `fold`, `fold_right`, `partition`, `zip`, `zip_with`, `any`, `all`, `find`, `count`, `take`, `drop`, `take_while`, `drop_while`, `reverse`, `sort_by`, `group_by`, `chunk`, `sum`, `product`, `abs`, `min`, `max`, `clamp`, `pow`, `sqrt`, `floor`, `ceil`, `round`, `id`, `const`, `compose`, `assert`, `panic`.
+- **`Node`**: Unified `def` data records, ADTs, lazy graph nodes, and modules.
+- Dynamic runtime string-keyed tables live in the pure standard library (`std/dict.soli`).
+
+---
+
+## 4. Dialogue Host Protocol (`std/host.soli` & `std/io.soli`)
+
+Built-in `host` command constructors:
+- `host.done(value = nil)` / `host.exit(code)`
+- `host.args(then)` / `host.env_get(key, then)`
+- `host.clock_ms(then)` / `host.clock_sec(then)` / `host.clock_iso(then)`
+- `host.read_stdin(n, then)` / `host.write_stdout(data, then)` / `host.write_stderr(data, then)` / `host.flush(then)`
+- `host.open_read(path, then)` / `host.read_fd(fd, n, then)` / `host.close_fd(fd, then)`
+- `host.read_file(path, then)` / `host.write_file(path, data, then)` / `host.file_exists(path, then)`
+
+Open file descriptors allocated by `host.open_read` are closed deterministically by `host.close_fd` and automatically cleaned up when `RunEntry` exits.

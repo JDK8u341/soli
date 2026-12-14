@@ -1,87 +1,54 @@
 # Soli
 
-**Soli** (`.soli`) is a minimalist **Lazy Parameterized Singleton Graph** programming language, implemented in zero-dependency Go.
-
-- **Everything is a `def`**: modules, services, closures, and cached computations share one primitive.
-- **Lazy by default, memoized by identity**: `using fib(n - 1)` automatically yields $O(n)$ dynamic programming; `using new` opts out of global caching for call-by-need locals and infinite streams.
-- **One trigger operator (`:`)**: pass unforced blueprints as first-class values (`x`), or pull the trigger (`x:`, `x:method()`).
-- **Explicit effect membrane & zero-framework DI**: host capabilities (`io`, `clock`, `env`, `fs`) and mutable `state` live behind `effect def` (statically enforced before execution) and are wired/mocked at `entry`.
-- **Batteries-included embedded stdlib**: ships with immutable methods across all primitive/collection types, 46 pure builtins, and 7 embedded Soli standard library modules (`math`, `list`, `str`, `stream`, `option`, `result`, `testing`).
-
-## Quick Taste
+Soli is a pure lazy graph language implemented in Go with **7 keywords** (`import`, `def`, `memo`, `using`, `if`, `else`, `entry`), zero methods, and Dialogue I/O. Define nodes with `def`, wire lazy dependencies with `using`, navigate members with `.`, and trigger a node's lazy trailing expression with `:`.
 
 ```soli
-// Automatic O(n) memoized Fibonacci via parameterized singletons
-def fib(n)(
-    using fib(n - 1) -> left;
-    using fib(n - 2) -> right;
-) {
-    fn : {
-        if n <= 1 { return n }
-        left: + right:
-    }
+memo def Fib(n) {
+    using Fib(n - 1) -> left
+    using Fib(n - 2) -> right
+    if n <= 1 { n } else { left: + right: }
 }
 
-effect def main(
-    using io;
-    using fib(40) -> ans;
-) {
-    fn : {
-        io:println("fib(40) = {ans:}"):
-    }
-}
-
-entry prod main(io = io):
+entry prod host.write_stdout("{Fib(40):}\n", host.done())
 ```
 
-## Build & Run
+Every `def`'s optional final expression acts as an anonymous lazy `using` output that preserves its exact returned value (never auto-triggering returned nodes):
 
-Targets **Go 1.27** (`go.mod` specifies `go 1.27.0`, zero third-party dependencies):
+```soli
+def A(x) { x + 1 }
+def B(x) { A(x) }
+def C(x) { A(x): }
+// B(1):  -> A(1) node
+// B(1):: -> 2
+// C(1):  -> 2
+```
 
-```bash
-# Build single binary
+See [examples/outputs.soli](examples/outputs.soli) and [the language specification](SPEC.md).
+
+## Unified Syntax
+
+| Form | Meaning |
+|---|---|
+| `def scale(k) { width * k }` | Nested definition with lazy trailing output |
+| `rect.scale(2):` | Access nested definition with `.` and trigger `:` |
+| `B(1):` / `B(1)::` | Preserve returned node / chained trigger |
+| `list.len(xs):` / `xs \|> list.len` | Pure built-in primitive module `def` |
+| `is(r, result.ok):` | Constructor identity check |
+| `bytes.empty:` / `bytes.slice(b, 0, n):` | Persistent `Bytes` rope operations |
+| `using a -> cond ? b` | Guarded lazy binding with exclusive Hit Checker |
+
+## Build and run
+
+Use Go 1.24 or later. The standard library is embedded at build time.
+
+```sh
 go build -o bin/soli ./cmd/soli
-
-# Run examples (with --stats to inspect singleton memoization hits)
+go run ./cmd/soli run examples/outputs.soli --entry prod
 go run ./cmd/soli run examples/fib.soli --stats
-go run ./cmd/soli run examples/qsort.soli --stats
-go run ./cmd/soli run examples/nats.soli
-go run ./cmd/soli run examples/hello_cnt.soli
-go run ./cmd/soli run examples/std_showcase.soli --stats
-
-# Switch entry wiring between prod and mock test
-go run ./cmd/soli run examples/di_mock.soli --entry prod
-go run ./cmd/soli run examples/di_mock.soli --entry test
-
-# Pass CLI arguments to a script (read via `env:args():`)
-go run ./cmd/soli run script.soli -- arg1 arg2
-
-# Static parse + explicit effect boundary check only
 go run ./cmd/soli check examples/std_showcase.soli
-
-# Run full test suite
-go test -v ./...
+go test -race ./...
 ```
 
-## Standard Library & Host Effects
+Other examples cover [infinite streams](examples/nats.soli), [quicksort](examples/qsort.soli), and [the standard library](examples/std_showcase.soli). Dialogue programs return commands built with [host](std/host.soli) and [io](std/io.soli).
 
-- **Embedded Standard Library (`std/*.soli`)** — automatically available without imports (and shadowable by user `def`s):
-  - Pure modules: `math` (`pi`/`e`/`tau`, `gcd`, `lcm`, `fact`, `fib`, `is_prime`, `sign`, `lerp`, `sum_to`), `list` (`qsort`, `unique`, `flatten`, `intersperse`, `range_step`, `zip_index`, `frequencies`), `str` (`join`, `lines`, `words`, `is_blank`, `pad_left`, `pad_right`, `reverse`, `capitalize`), `stream` (`nats`, `const_stream`, `fibs`, `take`, `drop`, `map`, `filter`), `option`, `result`.
-  - Effect module: `testing` (`effect def` assertion collector with `check`, `eq`, `passed`, `failed`, `failures`, `summary`).
-- **Host Effects (`effect def`, mockable via `entry`)**:
-  - `io` (`print`, `println`, `eprintln`, `read_line`, `read_all`), `clock` (`now_ms`, `now_sec`, `iso`), `env` (`get`, `get_or`, `args`), `fs` (`read_text`, `write_text`, `exists`).
-
-## Documentation & Examples
-
-- Language Specification: [SPEC.md](./SPEC.md)
-- Example Programs: [`examples/`](./examples/)
-  - `hello_cnt.soli` — Stateful counter singleton & `entry` wiring
-  - `fib.soli` — Automatic $O(n)$ memoized DP via parameterized singletons
-  - `qsort.soli` — Immutable lazy quicksort with tuple destructuring
-  - `nats.soli` — Infinite lazy stream in 6 lines
-  - `di_mock.soli` — Transitive zero-framework DI mocking via `entry`
-  - `std_showcase.soli` — End-to-end showcase of all 7 embedded standard library modules
-
-## License
-
-Licensed under the [Apache License, Version 2.0](./LICENSE).
+Licensed under [Apache 2.0](LICENSE).

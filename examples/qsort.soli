@@ -1,28 +1,19 @@
 // Immutable lazy quicksort: no lambdas, single-pass lazy destructuring
 
-def lt(p) {
-    fn :(x) { x < p }
+def qsort(arr) {
+    using list.uncons(arr):          -> (pivot, rest)
+    using partition(rest, lt_pivot): -> (smaller, bigger)
+    using qsort(smaller)             -> left
+    using qsort(bigger)              -> right
+
+    def lt_pivot(x) { x < pivot }
+
+    if list.len(arr): <= 1 { arr } else { concat(left:, [pivot], right:): }
 }
 
-def qsort(arr)(
-    using arr:uncons()                  -> (pivot, rest);
-    using partition(lt(pivot:)):(rest:) -> (smaller, bigger);
-    using qsort(smaller:)               -> left;
-    using qsort(bigger:)                -> right;
-) {
-    fn : {
-        if arr:len() <= 1 { return arr }
-        concat:(left:, [pivot:], right:)
-    }
+def main {
+    using qsort([3, 1, 4, 1, 5, 9, 2, 6]) -> sorted
+    host.write_stdout("sorted = {sorted:}\n", host.done())
 }
 
-effect[IO] def main(
-    using io;
-    using qsort([3, 1, 4, 1, 5, 9, 2, 6]) -> sorted;
-) {
-    fn : {
-        io:println("sorted = {sorted:}"):
-    }
-}
-
-entry prod main(io = io):
+entry prod main():

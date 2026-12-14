@@ -1,0 +1,12 @@
+// The trailing expression of any `def` is its anonymous lazy `using` output (`:`).
+// Returned nodes preserve their value untouched (never auto-triggered).
+def Price(amount, fee) {
+    using amount + fee -> subtotal
+    def twice(x) { x * 2 }
+    using twice(subtotal): -> total
+    total
+}
+
+def Wrap(a, f) { Price(a, f) }
+
+entry prod host.write_stdout("{Wrap(19, 2)::}\n", host.done())

@@ -1,28 +1,17 @@
-// Infinite lazy stream via `using new` (call-by-need without global retention)
+// Infinite lazy stream built purely on `def` + call-by-need `using` slots.
 
-def nats(n)(
-    using new nats(n + 1) -> next;
-) {
-    fn head() { n }
-    fn tail() { next }
+def nats(head) {
+    using nats(head + 1) -> tail
 }
 
-def take(k, stream)(
-    using new take(k - 1, stream:tail()) -> rest;
-) {
-    fn : {
-        if k <= 0 { return [] }
-        concat:([stream:head()], rest:)
-    }
+def take_stream(k, s) {
+    using take_stream(k - 1, s.tail) -> rest
+    if k <= 0 { [] } else { concat([s.head], rest:): }
 }
 
-effect[IO] def main(
-    using io;
-    using take(10, nats(1)) -> first_ten;
-) {
-    fn : {
-        io:println("nats = {first_ten:}"):
-    }
+def main {
+    using take_stream(10, nats(1)) -> first_ten
+    host.write_stdout("nats = {first_ten:}\n", host.done())
 }
 
-entry prod main(io = io):
+entry prod main():
