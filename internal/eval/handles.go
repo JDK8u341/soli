@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"unicode/utf8"
 )
 
 // ExitError signals a clean process termination initiated by `host:exit(code)`.
@@ -64,11 +65,22 @@ func ConcatBytes(a, b *BytesVal) *BytesVal {
 		return a
 	}
 	// Coalesce tiny adjacent flat leaves to avoid excessive rope nodes on short tokens.
-	if a.left == nil && b.left == nil && a.length+b.length <= 64 {
+	if a.left == nil && b.left == nil && a.length+b.length <= 512 {
 		out := make([]byte, a.length+b.length)
 		copy(out, a.data)
 		copy(out[a.length:], b.data)
 		return &BytesVal{data: out, length: len(out)}
+	}
+	// Coalesce right-spine flat leaf with short flat appends to keep rope node count low.
+	if a.left != nil && a.right != nil && a.right.left == nil && b.left == nil && a.right.length+b.length <= 512 {
+		out := make([]byte, a.right.length+b.length)
+		copy(out, a.right.data)
+		copy(out[a.right.length:], b.data)
+		return &BytesVal{
+			left:   a.left,
+			right:  &BytesVal{data: out, length: len(out)},
+			length: a.length + b.length,
+		}
 	}
 	return &BytesVal{
 		left:   a,
@@ -419,6 +431,64 @@ func builtinBytesModule() *BuiltinDef {
 				}
 				return boxInt(-1), nil
 			}),
+			"index_of_not_any": fastBuiltin("index_of_not_any", -1, func(rt *Runtime, args []Value) (Value, error) {
+				if len(args) != 2 && len(args) != 3 {
+					return nil, fmt.Errorf("bytes.index_of_not_any(b, chars[, from]) expects 2 or 3 arguments, got %d", len(args))
+				}
+				b, err := asBytesArg("index_of_not_any", args[0])
+				if err != nil {
+					return nil, err
+				}
+				chars, err := asRawBytes(args[1], "bytes.index_of_not_any")
+				if err != nil {
+					return nil, err
+				}
+				from := int64(0)
+				if len(args) == 3 {
+					fv, ok := args[2].(IntVal)
+					if !ok {
+						return nil, fmt.Errorf("bytes.index_of_not_any: from index must be Int")
+					}
+					from = fv.V
+				}
+				if from < 0 {
+					from = 0
+				}
+				bs := b.Bytes()
+				if from >= int64(len(bs)) {
+					return boxInt(-1), nil
+				}
+				var lut [256]bool
+				for _, c := range chars {
+					lut[c] = true
+				}
+				for i := int(from); i < len(bs); i++ {
+					if !lut[bs[i]] {
+						return boxInt(int64(i)), nil
+					}
+				}
+				return boxInt(-1), nil
+			}),
+			"starts_with_at": fastBuiltin("starts_with_at", 3, func(rt *Runtime, args []Value) (Value, error) {
+				b, err := asBytesArg("starts_with_at", args[0])
+				if err != nil {
+					return nil, err
+				}
+				posVal, ok := args[1].(IntVal)
+				if !ok {
+					return nil, fmt.Errorf("bytes.starts_with_at(b, pos, sub): pos must be Int")
+				}
+				sub, err := asRawBytes(args[2], "bytes.starts_with_at")
+				if err != nil {
+					return nil, err
+				}
+				bs := b.Bytes()
+				pos := posVal.V
+				if pos < 0 || pos+int64(len(sub)) > int64(len(bs)) {
+					return boxBool(false), nil
+				}
+				return boxBool(bytes.Equal(bs[pos:pos+int64(len(sub))], sub)), nil
+			}),
 			"push_byte": fastBuiltin("push_byte", 2, func(rt *Runtime, args []Value) (Value, error) {
 				b, err := asBytesArg("push_byte", args[0])
 				if err != nil {
@@ -457,7 +527,25 @@ func builtinBytesModule() *BuiltinDef {
 				if err != nil {
 					return nil, err
 				}
-				return StrVal{V: string(b.Bytes())}, nil
+				bs := b.Bytes()
+				if len(bs) == 0 {
+					return StrVal{V: ""}, nil
+				}
+				if len(bs) <= 16 && rt != nil {
+					h := uint32(2166136261)
+					for _, c := range bs {
+						h ^= uint32(c)
+						h *= 16777619
+					}
+					idx := h & 1023
+					if cached := rt.strIntern[idx]; len(cached) == len(bs) && cached == string(bs) {
+						return StrVal{V: cached}, nil
+					}
+					s := string(bs)
+					rt.strIntern[idx] = s
+					return StrVal{V: s}, nil
+				}
+				return StrVal{V: string(bs)}, nil
 			}),
 			"to_list": fastBuiltin("to_list", 1, func(rt *Runtime, args []Value) (Value, error) {
 				b, err := asBytesArg("to_list", args[0])
@@ -470,6 +558,92 @@ func builtinBytesModule() *BuiltinDef {
 					elems[i] = IntVal{V: int64(by)}
 				}
 				return NewListVal(elems), nil
+			}),
+			"is_valid_utf8": fastBuiltin("is_valid_utf8", 1, func(rt *Runtime, args []Value) (Value, error) {
+				b, err := asBytesArg("is_valid_utf8", args[0])
+				if err != nil {
+					return nil, err
+				}
+				return boxBool(utf8.Valid(b.Bytes())), nil
+			}),
+			"utf8_count": fastBuiltin("utf8_count", 1, func(rt *Runtime, args []Value) (Value, error) {
+				b, err := asBytesArg("utf8_count", args[0])
+				if err != nil {
+					return nil, err
+				}
+				return boxInt(int64(utf8.RuneCount(b.Bytes()))), nil
+			}),
+			"utf8_decode_at": fastBuiltin("utf8_decode_at", 2, func(rt *Runtime, args []Value) (Value, error) {
+				b, err := asBytesArg("utf8_decode_at", args[0])
+				if err != nil {
+					return nil, err
+				}
+				posVal, ok := args[1].(IntVal)
+				if !ok {
+					return nil, fmt.Errorf("bytes.utf8_decode_at(b, pos): pos must be Int, got %s", args[1].TypeName())
+				}
+				bs := b.Bytes()
+				if posVal.V < 0 || posVal.V >= int64(len(bs)) {
+					return nil, fmt.Errorf("bytes.utf8_decode_at(%d) out of range [0, %d)", posVal.V, len(bs))
+				}
+				pos := int(posVal.V)
+				if bs[pos] < 0x80 {
+					return &TupleVal{Elems: []Value{boxInt(int64(bs[pos])), boxInt(int64(pos + 1))}}, nil
+				}
+				r, sz := utf8.DecodeRune(bs[pos:])
+				if r == utf8.RuneError && sz == 1 {
+					return &TupleVal{Elems: []Value{boxInt(-1), boxInt(int64(pos + 1))}}, nil
+				}
+				return &TupleVal{Elems: []Value{boxInt(int64(r)), boxInt(int64(pos + sz))}}, nil
+			}),
+			"push_utf8": fastBuiltin("push_utf8", 2, func(rt *Runtime, args []Value) (Value, error) {
+				b, err := asBytesArg("push_utf8", args[0])
+				if err != nil {
+					return nil, err
+				}
+				cpVal, ok := args[1].(IntVal)
+				if !ok {
+					return nil, fmt.Errorf("bytes.push_utf8(b, cp): codepoint must be Int, got %s", args[1].TypeName())
+				}
+				cp := cpVal.V
+				if cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+					return nil, fmt.Errorf("bytes.push_utf8: invalid Unicode scalar value U+%X", cp)
+				}
+				if cp < 0x80 {
+					return ConcatBytes(b, singleByteVals[byte(cp)]), nil
+				}
+				var tmp [4]byte
+				n := utf8.EncodeRune(tmp[:], rune(cp))
+				buf := make([]byte, n)
+				copy(buf, tmp[:n])
+				return ConcatBytes(b, NewBytesVal(buf)), nil
+			}),
+			"index_of_non_ascii": fastBuiltin("index_of_non_ascii", -1, func(rt *Runtime, args []Value) (Value, error) {
+				if len(args) != 1 && len(args) != 2 {
+					return nil, fmt.Errorf("bytes.index_of_non_ascii(b[, from]) expects 1 or 2 arguments, got %d", len(args))
+				}
+				b, err := asBytesArg("index_of_non_ascii", args[0])
+				if err != nil {
+					return nil, err
+				}
+				from := int64(0)
+				if len(args) == 2 {
+					fv, ok := args[1].(IntVal)
+					if !ok {
+						return nil, fmt.Errorf("bytes.index_of_non_ascii: from must be Int")
+					}
+					from = fv.V
+				}
+				if from < 0 {
+					from = 0
+				}
+				bs := b.Bytes()
+				for i := int(from); i < len(bs); i++ {
+					if bs[i] >= 0x80 {
+						return boxInt(int64(i)), nil
+					}
+				}
+				return boxInt(-1), nil
 			}),
 		},
 	}

@@ -2,10 +2,13 @@ package eval
 
 import (
 	"bufio"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/JDK8u341/soli/internal/token"
@@ -15,6 +18,7 @@ type openFile struct {
 	path   string
 	file   *os.File
 	reader *bufio.Reader
+	writer *bufio.Writer
 }
 
 func (rt *Runtime) allocFD(path string, f *os.File) int64 {
@@ -31,13 +35,39 @@ func (rt *Runtime) allocFD(path string, f *os.File) int64 {
 	return id
 }
 
+func (rt *Runtime) allocWriteFD(path string, f *os.File) int64 {
+	if rt.openFDs == nil {
+		rt.openFDs = make(map[int64]*openFile)
+	}
+	rt.nextFD++
+	id := rt.nextFD
+	rt.openFDs[id] = &openFile{
+		path:   path,
+		file:   f,
+		writer: bufio.NewWriterSize(f, 64*1024),
+	}
+	return id
+}
+
 func (rt *Runtime) closeAllFDs() {
 	for id, of := range rt.openFDs {
-		if of != nil && of.file != nil {
-			_ = of.file.Close()
+		if of != nil {
+			if of.writer != nil {
+				_ = of.writer.Flush()
+			}
+			if of.file != nil {
+				_ = of.file.Close()
+			}
 		}
 		delete(rt.openFDs, id)
 	}
+}
+
+func (rt *Runtime) listEnv() []string {
+	if rt.EnvAll != nil {
+		return rt.EnvAll()
+	}
+	return os.Environ()
 }
 
 func (rt *Runtime) lookupEnv(key string) (string, bool) {
@@ -196,6 +226,25 @@ func (rt *Runtime) runDialogue(val Value) (Value, error) {
 				return nil, err
 			}
 
+		case "env_all":
+			rawEnv := rt.listEnv()
+			type kvPair struct{ k, v string }
+			pairs := make([]kvPair, 0, len(rawEnv))
+			for _, entry := range rawEnv {
+				if idx := strings.IndexByte(entry, '='); idx >= 0 {
+					pairs = append(pairs, kvPair{k: entry[:idx], v: entry[idx+1:]})
+				}
+			}
+			sort.Slice(pairs, func(i, j int) bool { return pairs[i].k < pairs[j].k })
+			elems := make([]Value, len(pairs))
+			for i, p := range pairs {
+				elems[i] = &TupleVal{Elems: []Value{StrVal{V: p.k}, StrVal{V: p.v}}}
+			}
+			val, err = rt.resumeWith(cmd, inst, NewListVal(elems))
+			if err != nil {
+				return nil, err
+			}
+
 		case "clock_ms":
 			val, err = rt.resumeWith(cmd, inst, IntVal{V: time.Now().UnixMilli()})
 			if err != nil {
@@ -210,6 +259,29 @@ func (rt *Runtime) runDialogue(val Value) (Value, error) {
 
 		case "clock_iso":
 			val, err = rt.resumeWith(cmd, inst, StrVal{V: time.Now().UTC().Format(time.RFC3339Nano)})
+			if err != nil {
+				return nil, err
+			}
+
+		case "rand_bytes":
+			nv, has, err := rt.cmdField(inst, "n")
+			if err != nil {
+				return nil, err
+			}
+			if !has {
+				return nil, fmt.Errorf("host command \"rand_bytes\" requires integer field `n`")
+			}
+			nInt, ok := nv.(IntVal)
+			if !ok || nInt.V < 0 || nInt.V > 1<<20 {
+				return nil, fmt.Errorf("host command \"rand_bytes\" `n` must be Int in 0..1048576")
+			}
+			buf := make([]byte, int(nInt.V))
+			if len(buf) > 0 {
+				if _, err := io.ReadFull(rand.Reader, buf); err != nil {
+					return nil, fmt.Errorf("rand_bytes: %w", err)
+				}
+			}
+			val, err = rt.resumeWith(cmd, inst, NewBytesVal(buf))
 			if err != nil {
 				return nil, err
 			}
@@ -327,6 +399,34 @@ func (rt *Runtime) runDialogue(val Value) (Value, error) {
 				return nil, err
 			}
 
+		case "open_write":
+			pv, has, err := rt.cmdField(inst, "path")
+			if err != nil {
+				return nil, err
+			}
+			if !has {
+				return nil, fmt.Errorf("host command \"open_write\" requires string field `path`")
+			}
+			p, ok := pv.(StrVal)
+			if !ok {
+				return nil, fmt.Errorf("host command \"open_write\" `path` must be Str, got %s", pv.TypeName())
+			}
+			f, openErr := os.OpenFile(p.V, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+			var res Value
+			if openErr != nil {
+				res, err = rt.makeResultNode("err", StrVal{V: openErr.Error()})
+			} else {
+				fd := rt.allocWriteFD(p.V, f)
+				res, err = rt.makeResultNode("ok", IntVal{V: fd})
+			}
+			if err != nil {
+				return nil, err
+			}
+			val, err = rt.resumeWith(cmd, inst, res)
+			if err != nil {
+				return nil, err
+			}
+
 		case "read_fd":
 			fdv, hasFD, err := rt.cmdField(inst, "fd")
 			if err != nil {
@@ -345,8 +445,8 @@ func (rt *Runtime) runDialogue(val Value) (Value, error) {
 				return nil, fmt.Errorf("host command \"read_fd\" expects Int `fd` and positive Int `n`")
 			}
 			of, ok := rt.openFDs[fdInt.V]
-			if !ok {
-				return nil, fmt.Errorf("read_fd: invalid or closed fd %d", fdInt.V)
+			if !ok || of.reader == nil {
+				return nil, fmt.Errorf("read_fd: invalid or closed readable fd %d", fdInt.V)
 			}
 			buf := make([]byte, int(nInt.V))
 			nr, err := of.reader.Read(buf)
@@ -354,6 +454,91 @@ func (rt *Runtime) runDialogue(val Value) (Value, error) {
 				return nil, fmt.Errorf("read_fd(%q): %w", of.path, err)
 			}
 			val, err = rt.resumeWith(cmd, inst, NewBytesVal(buf[:nr]))
+			if err != nil {
+				return nil, err
+			}
+
+		case "write_fd":
+			fdv, hasFD, err := rt.cmdField(inst, "fd")
+			if err != nil {
+				return nil, err
+			}
+			dv, hasD, err := rt.cmdField(inst, "data")
+			if err != nil {
+				return nil, err
+			}
+			if !hasFD || !hasD {
+				return nil, fmt.Errorf("host command \"write_fd\" requires `fd` and `data`")
+			}
+			fdInt, ok := fdv.(IntVal)
+			if !ok {
+				return nil, fmt.Errorf("host command \"write_fd\" `fd` must be Int, got %s", fdv.TypeName())
+			}
+			of, exists := rt.openFDs[fdInt.V]
+			if !exists || of.writer == nil {
+				res, err := rt.makeResultNode("err", StrVal{V: fmt.Sprintf("write_fd: invalid or closed writable fd %d", fdInt.V)})
+				if err != nil {
+					return nil, err
+				}
+				val, err = rt.resumeWith(cmd, inst, res)
+				if err != nil {
+					return nil, err
+				}
+				continue
+			}
+			var writeErr error
+			if bv, ok := dv.(*BytesVal); ok {
+				_, writeErr = bv.WriteTo(of.writer)
+			} else if dv != nil {
+				dv, err = rt.deepResolveValue(dv)
+				if err != nil {
+					return nil, err
+				}
+				_, writeErr = of.writer.WriteString(dv.Display())
+			}
+			var res Value
+			if writeErr != nil {
+				res, err = rt.makeResultNode("err", StrVal{V: writeErr.Error()})
+			} else {
+				res, err = rt.makeResultNode("ok", nilVal)
+			}
+			if err != nil {
+				return nil, err
+			}
+			val, err = rt.resumeWith(cmd, inst, res)
+			if err != nil {
+				return nil, err
+			}
+
+		case "flush_fd":
+			fdv, hasFD, err := rt.cmdField(inst, "fd")
+			if err != nil {
+				return nil, err
+			}
+			if !hasFD {
+				return nil, fmt.Errorf("host command \"flush_fd\" requires field `fd`")
+			}
+			fdInt, ok := fdv.(IntVal)
+			if !ok {
+				return nil, fmt.Errorf("host command \"flush_fd\" `fd` must be Int, got %s", fdv.TypeName())
+			}
+			of, exists := rt.openFDs[fdInt.V]
+			var flushErr error
+			if !exists || of.writer == nil {
+				flushErr = fmt.Errorf("flush_fd: invalid or closed writable fd %d", fdInt.V)
+			} else {
+				flushErr = of.writer.Flush()
+			}
+			var res Value
+			if flushErr != nil {
+				res, err = rt.makeResultNode("err", StrVal{V: flushErr.Error()})
+			} else {
+				res, err = rt.makeResultNode("ok", nilVal)
+			}
+			if err != nil {
+				return nil, err
+			}
+			val, err = rt.resumeWith(cmd, inst, res)
 			if err != nil {
 				return nil, err
 			}
@@ -373,8 +558,16 @@ func (rt *Runtime) runDialogue(val Value) (Value, error) {
 				}
 				if of, exists := rt.openFDs[fdInt.V]; exists {
 					delete(rt.openFDs, fdInt.V)
-					if err := of.file.Close(); err != nil {
-						return nil, fmt.Errorf("close_fd(%q): %w", of.path, err)
+					var flushErr error
+					if of.writer != nil {
+						flushErr = of.writer.Flush()
+					}
+					closeErr := of.file.Close()
+					if flushErr != nil {
+						return nil, fmt.Errorf("close_fd(%q) flush: %w", of.path, flushErr)
+					}
+					if closeErr != nil {
+						return nil, fmt.Errorf("close_fd(%q): %w", of.path, closeErr)
 					}
 				}
 			}
@@ -439,6 +632,72 @@ func (rt *Runtime) runDialogue(val Value) (Value, error) {
 			var res Value
 			if writeErr := os.WriteFile(p.V, data, 0o644); writeErr != nil {
 				res, err = rt.makeResultNode("err", StrVal{V: writeErr.Error()})
+			} else {
+				res, err = rt.makeResultNode("ok", nilVal)
+			}
+			if err != nil {
+				return nil, err
+			}
+			val, err = rt.resumeWith(cmd, inst, res)
+			if err != nil {
+				return nil, err
+			}
+
+		case "rename_file":
+			ov, hasO, err := rt.cmdField(inst, "old_path")
+			if err != nil {
+				return nil, err
+			}
+			nv, hasN, err := rt.cmdField(inst, "new_path")
+			if err != nil {
+				return nil, err
+			}
+			if !hasO || !hasN {
+				return nil, fmt.Errorf("host command \"rename_file\" requires `old_path` and `new_path`")
+			}
+			oldP, ok1 := ov.(StrVal)
+			newP, ok2 := nv.(StrVal)
+			if !ok1 || !ok2 {
+				return nil, fmt.Errorf("host command \"rename_file\" expects Str paths")
+			}
+			renErr := os.Rename(oldP.V, newP.V)
+			if renErr != nil {
+				// Windows fallback if destination exists and Rename failed to overwrite.
+				if _, statErr := os.Stat(newP.V); statErr == nil {
+					_ = os.Remove(newP.V)
+					renErr = os.Rename(oldP.V, newP.V)
+				}
+			}
+			var res Value
+			if renErr != nil {
+				res, err = rt.makeResultNode("err", StrVal{V: renErr.Error()})
+			} else {
+				res, err = rt.makeResultNode("ok", nilVal)
+			}
+			if err != nil {
+				return nil, err
+			}
+			val, err = rt.resumeWith(cmd, inst, res)
+			if err != nil {
+				return nil, err
+			}
+
+		case "remove_file":
+			pv, has, err := rt.cmdField(inst, "path")
+			if err != nil {
+				return nil, err
+			}
+			if !has {
+				return nil, fmt.Errorf("host command \"remove_file\" requires string field `path`")
+			}
+			p, ok := pv.(StrVal)
+			if !ok {
+				return nil, fmt.Errorf("host command \"remove_file\" `path` must be Str, got %s", pv.TypeName())
+			}
+			remErr := os.Remove(p.V)
+			var res Value
+			if remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
+				res, err = rt.makeResultNode("err", StrVal{V: remErr.Error()})
 			} else {
 				res, err = rt.makeResultNode("ok", nilVal)
 			}

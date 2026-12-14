@@ -66,6 +66,7 @@ type Runtime struct {
 	Stdin           io.Reader
 	Args            []string
 	EnvLookup       func(string) (string, bool)
+	EnvAll          func() []string
 	Stats           Stats
 	nextID          uint64
 	evalStack       []evalFrame
@@ -75,6 +76,7 @@ type Runtime struct {
 	ioBufs          *ioBuffers
 	openFDs         map[int64]*openFile
 	nextFD          int64
+	strIntern       [1024]string
 	initErr         error
 }
 

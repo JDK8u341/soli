@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"time"
 
 	"github.com/JDK8u341/soli/internal/checker"
@@ -14,6 +15,9 @@ import (
 const version = "0.4.0-pure"
 
 func main() {
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(30)
+	}
 	if len(os.Args) < 2 {
 		printUsage()
 		os.Exit(2)

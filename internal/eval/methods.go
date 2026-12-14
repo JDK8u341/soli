@@ -968,8 +968,67 @@ func builtinFloatModule() *BuiltinDef {
 				}
 				return FloatVal{V: math.Max(a, b)}, nil
 			}),
+			"format_jcs": fastBuiltin("format_jcs", 1, func(rt *Runtime, args []Value) (Value, error) {
+				f, err := asFloat("format_jcs", args[0])
+				if err != nil {
+					return nil, err
+				}
+				s, err := formatFloatJCS(f)
+				if err != nil {
+					return nil, err
+				}
+				return StrVal{V: s}, nil
+			}),
 		},
 	}
+}
+
+// formatFloatJCS formats a finite IEEE-754 float64 strictly per ECMAScript / RFC 8785 §3.2.2.3.
+func formatFloatJCS(f float64) (string, error) {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return "", fmt.Errorf("float.format_jcs: non-finite number %v", f)
+	}
+	if f == 0 {
+		return "0", nil
+	}
+	neg := f < 0
+	if neg {
+		f = -f
+	}
+	raw := strconv.FormatFloat(f, 'e', -1, 64)
+	eIdx := strings.IndexByte(raw, 'e')
+	mant := raw[:eIdx]
+	exp, err := strconv.Atoi(raw[eIdx+1:])
+	if err != nil {
+		return "", err
+	}
+	digits := strings.ReplaceAll(mant, ".", "")
+	k := len(digits)
+	n := exp + 1 // ES6 Number::toString n: 10^(n-1) <= f < 10^n
+
+	var out string
+	switch {
+	case k <= n && n <= 21:
+		out = digits + strings.Repeat("0", n-k)
+	case 0 < n && n < k && n <= 21:
+		out = digits[:n] + "." + digits[n:]
+	case -5 <= n && n <= 0:
+		out = "0." + strings.Repeat("0", -n) + digits
+	default:
+		head := digits[:1]
+		if k > 1 {
+			head += "." + digits[1:]
+		}
+		if exp >= 0 {
+			out = head + "e+" + strconv.Itoa(exp)
+		} else {
+			out = head + "e-" + strconv.Itoa(-exp)
+		}
+	}
+	if neg {
+		return "-" + out, nil
+	}
+	return out, nil
 }
 
 // builtinIntModule exposes Int operations as pure built-in defs (`int.*`).
@@ -1098,6 +1157,212 @@ func builtinIntModule() *BuiltinDef {
 					return boxInt(a), nil
 				}
 				return boxInt(b), nil
+			}),
+			"bit_and": fastBuiltin("bit_and", 2, func(rt *Runtime, args []Value) (Value, error) {
+				a, err := asInt("bit_and", args[0])
+				if err != nil {
+					return nil, err
+				}
+				b, err := asInt("bit_and", args[1])
+				if err != nil {
+					return nil, err
+				}
+				return boxInt(a & b), nil
+			}),
+			"bit_or": fastBuiltin("bit_or", 2, func(rt *Runtime, args []Value) (Value, error) {
+				a, err := asInt("bit_or", args[0])
+				if err != nil {
+					return nil, err
+				}
+				b, err := asInt("bit_or", args[1])
+				if err != nil {
+					return nil, err
+				}
+				return boxInt(a | b), nil
+			}),
+			"bit_xor": fastBuiltin("bit_xor", 2, func(rt *Runtime, args []Value) (Value, error) {
+				a, err := asInt("bit_xor", args[0])
+				if err != nil {
+					return nil, err
+				}
+				b, err := asInt("bit_xor", args[1])
+				if err != nil {
+					return nil, err
+				}
+				return boxInt(a ^ b), nil
+			}),
+			"bit_not": fastBuiltin("bit_not", 1, func(rt *Runtime, args []Value) (Value, error) {
+				a, err := asInt("bit_not", args[0])
+				if err != nil {
+					return nil, err
+				}
+				return boxInt(^a), nil
+			}),
+			"shl": fastBuiltin("shl", 2, func(rt *Runtime, args []Value) (Value, error) {
+				a, err := asInt("shl", args[0])
+				if err != nil {
+					return nil, err
+				}
+				s, err := asInt("shl", args[1])
+				if err != nil {
+					return nil, err
+				}
+				if s < 0 || s >= 64 {
+					return boxInt(0), nil
+				}
+				return boxInt(int64(uint64(a) << uint(s))), nil
+			}),
+			"shr": fastBuiltin("shr", 2, func(rt *Runtime, args []Value) (Value, error) {
+				a, err := asInt("shr", args[0])
+				if err != nil {
+					return nil, err
+				}
+				s, err := asInt("shr", args[1])
+				if err != nil {
+					return nil, err
+				}
+				if s < 0 {
+					return boxInt(0), nil
+				}
+				if s >= 64 {
+					if a < 0 {
+						return boxInt(-1), nil
+					}
+					return boxInt(0), nil
+				}
+				return boxInt(a >> uint(s)), nil
+			}),
+			"ushr": fastBuiltin("ushr", 2, func(rt *Runtime, args []Value) (Value, error) {
+				a, err := asInt("ushr", args[0])
+				if err != nil {
+					return nil, err
+				}
+				s, err := asInt("ushr", args[1])
+				if err != nil {
+					return nil, err
+				}
+				if s < 0 || s >= 64 {
+					return boxInt(0), nil
+				}
+				return boxInt(int64(uint64(a) >> uint(s))), nil
+			}),
+			"add_wrap": fastBuiltin("add_wrap", 2, func(rt *Runtime, args []Value) (Value, error) {
+				a, err := asInt("add_wrap", args[0])
+				if err != nil {
+					return nil, err
+				}
+				b, err := asInt("add_wrap", args[1])
+				if err != nil {
+					return nil, err
+				}
+				return boxInt(int64(uint64(a) + uint64(b))), nil
+			}),
+			"mul_wrap": fastBuiltin("mul_wrap", 2, func(rt *Runtime, args []Value) (Value, error) {
+				a, err := asInt("mul_wrap", args[0])
+				if err != nil {
+					return nil, err
+				}
+				b, err := asInt("mul_wrap", args[1])
+				if err != nil {
+					return nil, err
+				}
+				return boxInt(int64(uint64(a) * uint64(b))), nil
+			}),
+			"to_hex": fastBuiltin("to_hex", -1, func(rt *Runtime, args []Value) (Value, error) {
+				if len(args) != 1 && len(args) != 2 {
+					return nil, fmt.Errorf("int.to_hex(n[, width]) expects 1 or 2 arguments, got %d", len(args))
+				}
+				n, err := asInt("to_hex", args[0])
+				if err != nil {
+					return nil, err
+				}
+				w := 0
+				if len(args) == 2 {
+					wv, err := asInt("to_hex", args[1])
+					if err != nil {
+						return nil, err
+					}
+					if wv > 0 {
+						w = int(wv)
+					}
+				}
+				s := strconv.FormatUint(uint64(n), 16)
+				if len(s) < w {
+					s = strings.Repeat("0", w-len(s)) + s
+				}
+				return StrVal{V: s}, nil
+			}),
+			"to_hex_upper": fastBuiltin("to_hex_upper", -1, func(rt *Runtime, args []Value) (Value, error) {
+				if len(args) != 1 && len(args) != 2 {
+					return nil, fmt.Errorf("int.to_hex_upper(n[, width]) expects 1 or 2 arguments, got %d", len(args))
+				}
+				n, err := asInt("to_hex_upper", args[0])
+				if err != nil {
+					return nil, err
+				}
+				w := 0
+				if len(args) == 2 {
+					wv, err := asInt("to_hex_upper", args[1])
+					if err != nil {
+						return nil, err
+					}
+					if wv > 0 {
+						w = int(wv)
+					}
+				}
+				s := strings.ToUpper(strconv.FormatUint(uint64(n), 16))
+				if len(s) < w {
+					s = strings.Repeat("0", w-len(s)) + s
+				}
+				return StrVal{V: s}, nil
+			}),
+			"parse_u64_hex": fastBuiltin("parse_u64_hex", 1, func(rt *Runtime, args []Value) (Value, error) {
+				var raw string
+				switch x := args[0].(type) {
+				case StrVal:
+					raw = x.V
+				case *BytesVal:
+					raw = string(x.Bytes())
+				default:
+					return rt.makeResultNode("err", StrVal{V: fmt.Sprintf("int.parse_u64_hex: expected Str or Bytes, got %s", args[0].TypeName())})
+				}
+				if len(raw) == 0 || len(raw) > 16 {
+					return rt.makeResultNode("err", StrVal{V: fmt.Sprintf("invalid u64 hex: %q", raw)})
+				}
+				for i := 0; i < len(raw); i++ {
+					c := raw[i]
+					if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+						return rt.makeResultNode("err", StrVal{V: fmt.Sprintf("invalid u64 hex: %q", raw)})
+					}
+				}
+				u, err := strconv.ParseUint(raw, 16, 64)
+				if err != nil {
+					return rt.makeResultNode("err", StrVal{V: err.Error()})
+				}
+				return rt.makeResultNode("ok", boxInt(int64(u)))
+			}),
+			"parse_radix": fastBuiltin("parse_radix", 2, func(rt *Runtime, args []Value) (Value, error) {
+				var raw string
+				switch x := args[0].(type) {
+				case StrVal:
+					raw = x.V
+				case *BytesVal:
+					raw = string(x.Bytes())
+				default:
+					return rt.makeResultNode("err", StrVal{V: fmt.Sprintf("int.parse_radix: expected Str or Bytes, got %s", args[0].TypeName())})
+				}
+				base, err := asInt("parse_radix", args[1])
+				if err != nil {
+					return nil, err
+				}
+				if base < 2 || base > 36 {
+					return rt.makeResultNode("err", StrVal{V: fmt.Sprintf("invalid radix: %d", base)})
+				}
+				n, err := strconv.ParseInt(raw, int(base), 64)
+				if err != nil {
+					return rt.makeResultNode("err", StrVal{V: err.Error()})
+				}
+				return rt.makeResultNode("ok", boxInt(n))
 			}),
 		},
 	}

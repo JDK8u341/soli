@@ -639,41 +639,28 @@ func (rt *Runtime) evalIRTail(expr fastExpr, node *NodeInstance, frame *outputFr
 				if err != nil {
 					return nil, err
 				}
-				if dc.subCD == node.Compiled && parent == node.Parent && node.transient && !node.Escaped && !node.Compiled.Decl.IsMemo && !node.Compiled.UsesSelf && node.Compiled.Output != nil {
+				if parent == node.Parent && node.transient && !node.Escaped && !dc.subCD.Decl.IsMemo && !dc.subCD.UsesSelf && dc.subCD.Output != nil {
 					if okReuse, err := rt.prepareInPlaceReuseO1(node, defArgs); err != nil {
 						rt.popArgStack(base)
 						return nil, err
 					} else if okReuse {
-						if len(node.ArgList) != len(defArgs) {
-							node.ArgList = dupValueSlice(defArgs)
-						} else {
-							copy(node.ArgList, defArgs)
-						}
+						reuseNodeInPlace(node, dc.subCD, defArgs)
 						rt.popArgStack(base)
-						if len(node.Slots) > 0 {
-							clear(node.Slots)
-						}
-						if len(node.Rules) > 0 {
-							clear(node.Rules)
-						}
-						if len(node.Conds) > 0 {
-							clear(node.Conds)
-						}
-						node.defaultState = stateUnforced
-						node.defaultVal = nil
 						frame.setTail(node)
 						return nil, nil
 					}
 				}
-				if !dc.subCD.Decl.IsMemo && !dc.subCD.UsesSelf && len(dc.subCD.Decl.Params) > 0 && dc.subCD.Output != nil && frame != nil && frame.transientCount < len(frame.transientNodes) {
+				if !dc.subCD.Decl.IsMemo && !dc.subCD.UsesSelf && dc.subCD.Output != nil && frame != nil {
 					if err := rt.resolveArgsInPlace(defArgs); err != nil {
 						rt.popArgStack(base)
 						return nil, err
 					}
 					inst := rt.acquireNode(dc.subCD, parent, defArgs, true)
 					rt.popArgStack(base)
-					frame.transientNodes[frame.transientCount] = inst
-					frame.transientCount++
+					if frame.transientCount < len(frame.transientNodes) {
+						frame.transientNodes[frame.transientCount] = inst
+						frame.transientCount++
+					}
 					frame.setTail(inst)
 					return nil, nil
 				}
@@ -702,41 +689,28 @@ func (rt *Runtime) evalIRTail(expr fastExpr, node *NodeInstance, frame *outputFr
 				}
 				if ref, isRef := calleeVal.(*DefRefVal); isRef {
 					if ref.Compiled != nil && !ref.Compiled.HasDefaults && len(defArgs) == len(ref.Compiled.Params) {
-						if ref.Compiled == node.Compiled && ref.Parent == node.Parent && node.transient && !node.Escaped && !node.Compiled.Decl.IsMemo && !node.Compiled.UsesSelf && node.Compiled.Output != nil {
+						if ref.Parent == node.Parent && node.transient && !node.Escaped && !ref.Compiled.Decl.IsMemo && !ref.Compiled.UsesSelf && ref.Compiled.Output != nil {
 							if okReuse, err := rt.prepareInPlaceReuseO1(node, defArgs); err != nil {
 								rt.popArgStack(base)
 								return nil, err
 							} else if okReuse {
-								if len(node.ArgList) != len(defArgs) {
-									node.ArgList = dupValueSlice(defArgs)
-								} else {
-									copy(node.ArgList, defArgs)
-								}
+								reuseNodeInPlace(node, ref.Compiled, defArgs)
 								rt.popArgStack(base)
-								if len(node.Slots) > 0 {
-									clear(node.Slots)
-								}
-								if len(node.Rules) > 0 {
-									clear(node.Rules)
-								}
-								if len(node.Conds) > 0 {
-									clear(node.Conds)
-								}
-								node.defaultState = stateUnforced
-								node.defaultVal = nil
 								frame.setTail(node)
 								return nil, nil
 							}
 						}
-						if !ref.Compiled.Decl.IsMemo && !ref.Compiled.UsesSelf && len(ref.Compiled.Params) > 0 && ref.Compiled.Output != nil && frame != nil && frame.transientCount < len(frame.transientNodes) {
+						if !ref.Compiled.Decl.IsMemo && !ref.Compiled.UsesSelf && ref.Compiled.Output != nil && frame != nil {
 							if err := rt.resolveArgsInPlace(defArgs); err != nil {
 								rt.popArgStack(base)
 								return nil, err
 							}
 							inst := rt.acquireNode(ref.Compiled, ref.Parent, defArgs, true)
 							rt.popArgStack(base)
-							frame.transientNodes[frame.transientCount] = inst
-							frame.transientCount++
+							if frame.transientCount < len(frame.transientNodes) {
+								frame.transientNodes[frame.transientCount] = inst
+								frame.transientCount++
+							}
 							frame.setTail(inst)
 							return nil, nil
 						}
@@ -797,16 +771,82 @@ func (rt *Runtime) evalIRTail(expr fastExpr, node *NodeInstance, frame *outputFr
 	}
 }
 
-// prepareInPlaceReuseO1 resolves all LazySlot parameter fields before clearing `node.Slots`.
-// Every def guarantees its parameter fields are evaluated to WHNF at construction/reuse time.
+func reuseNodeInPlace(node *NodeInstance, cd *compiledDef, defArgs []Value) {
+	node.Name = cd.Decl.Name
+	node.Compiled = cd
+	oldArgLen := len(node.ArgList)
+	if len(defArgs) > 0 {
+		if cap(node.ArgList) >= len(defArgs) {
+			node.ArgList = node.ArgList[:len(defArgs)]
+			copy(node.ArgList, defArgs)
+			if oldArgLen > len(defArgs) {
+				clear(node.ArgList[len(defArgs):oldArgLen])
+			}
+		} else {
+			node.ArgList = dupValueSlice(defArgs)
+		}
+	} else if oldArgLen > 0 {
+		clear(node.ArgList)
+		node.ArgList = node.ArgList[:0]
+	}
+	if cd.SlotCount > 0 {
+		if cap(node.Slots) >= cd.SlotCount {
+			oldSlotLen := len(node.Slots)
+			if oldSlotLen > cd.SlotCount {
+				clear(node.Slots[cd.SlotCount:oldSlotLen])
+			}
+			node.Slots = node.Slots[:cd.SlotCount]
+			clear(node.Slots)
+		} else {
+			node.Slots = make([]LazyThunk, cd.SlotCount)
+		}
+	} else if len(node.Slots) > 0 {
+		clear(node.Slots)
+		node.Slots = node.Slots[:0]
+	}
+	if len(node.Rules) > 0 {
+		clear(node.Rules)
+		node.Rules = node.Rules[:0]
+	}
+	if len(node.Conds) > 0 {
+		clear(node.Conds)
+		node.Conds = node.Conds[:0]
+	}
+	node.defaultState = stateUnforced
+	node.defaultVal = nil
+}
+
+// prepareInPlaceReuseO1 resolves all LazySlot parameter fields before clearing `node.Slots`,
+// and ensures no escaping closure/node references `node` before reusing it in place.
 func (rt *Runtime) prepareInPlaceReuseO1(node *NodeInstance, defArgs []Value) (bool, error) {
 	for i, a := range defArgs {
-		if _, ok := a.(LazySlot); ok {
+		switch x := a.(type) {
+		case LazySlot:
 			v, err := rt.resolveValue(a)
 			if err != nil {
 				return false, err
 			}
-			defArgs[i] = unwrapOrMarkEscape(v)
+			v = unwrapOrMarkEscape(v)
+			if ni, ok := v.(*NodeInstance); ok {
+				for p := ni; p != nil && !p.Escaped; p = p.Parent {
+					p.Escaped = true
+				}
+			} else if dr, ok := v.(*DefRefVal); ok {
+				for p := dr.Parent; p != nil && !p.Escaped; p = p.Parent {
+					p.Escaped = true
+				}
+			}
+			defArgs[i] = v
+		case *DefRefVal:
+			if x != nil {
+				for p := x.Parent; p != nil && !p.Escaped; p = p.Parent {
+					p.Escaped = true
+				}
+			}
+		case *NodeInstance:
+			for p := x; p != nil && !p.Escaped; p = p.Parent {
+				p.Escaped = true
+			}
 		}
 		if node.Escaped {
 			return false, nil
