@@ -1,43 +1,27 @@
-// Challenge #01: Minimal Streaming Line Numberer (`mininl`)
-// Pure coreio formatting + TCO streaming loop with exact `effect[IO]` boundary.
+// Challenge #01: Pure Streaming Line Numberer (`mininl`)
+// 7-keyword pure Soli: pure Rope chunk formatting + `std/io`.
 import "../lib/coreio.soli"
 
-effect[IO] def mininl(
-    using io;
-    using coreio;
-) {
-    fn stream_chunks(chunk_sz, line_num, at_start) {
-        let chunk = io:read_bytes(chunk_sz):
-        let n = chunk:len()
-        if n == 0 {
-            return io:flush():
-        }
-        let next = self:emit_chunk(chunk, n, 0, line_num, at_start)
-        self:stream_chunks(chunk_sz, next:first(), next:second())
-    }
-
-    fn emit_chunk(chunk, n, pos, line_num, at_start) {
+def mininl_pure {
+    def format_chunk(chunk, n, pos, line_num, at_start, acc) {
+        using at_start ? line_num + 1 : line_num -> ln
+        using at_start ? bytes.concat(acc, bytes.from_str(coreio.format_line_prefix(line_num):):): : acc -> pre
+        using bytes.index_of(chunk, 0x0A, pos): -> nl
         if pos >= n {
-            return (line_num, at_start)
-        }
-        let ln = if at_start {
-            io:print(coreio:format_line_prefix(line_num)):
-            line_num + 1
+            (line_num, at_start, acc)
+        } else if nl >= 0 {
+            format_chunk(chunk, n, nl + 1, ln, true, bytes.concat(pre, bytes.slice(chunk, pos, nl + 1):):):
         } else {
-            line_num
+            (ln, false, bytes.concat(pre, bytes.slice(chunk, pos, n):):)
         }
-        let nl = chunk:index_of(0x0A, pos)
-        if nl >= 0 {
-            io:write_bytes(chunk:slice(pos, nl + 1)):
-            return self:emit_chunk(chunk, n, nl + 1, ln, true)
-        }
-        io:write_bytes(chunk:slice(pos, n)):
-        (ln, false)
-    }
-
-    fn : {
-        self:stream_chunks(coreio:chunk_size(), 1, true)
     }
 }
 
-entry prod mininl(io = io):
+def chunk_step(st, chunk) {
+    using mininl_pure.format_chunk(chunk, bytes.len(chunk):, 0, tuple.first(st):, tuple.second(st):, bytes.empty:): -> res
+    io.write(tuple.get(res, 2):, (tuple.get(res, 0):, tuple.get(res, 1):))
+}
+
+def eof_flush(st) { host.flush(host.done()) }
+
+entry prod io.fold_chunks(nil, io.chunk_size():, (1, true), chunk_step, eof_flush):

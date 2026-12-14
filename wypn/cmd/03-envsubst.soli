@@ -1,134 +1,120 @@
-// Challenge #03: Environment Variable Template Substitutor (`envsubst`)
-// Pure `envx` modifier evaluator + TCO streaming scanner with exact `effect[IO, Env, Sys]` boundary.
-import "../lib/coreio.soli"
+// Challenge #03: Pure Streaming Environment Variable Template Substitutor (`envsubst`)
+// Idiomatic 7-keyword Pure Soli: `def` records + `std/dict` + lazy `using` chains + Dialogue I/O.
 import "../lib/envx.soli"
 
-effect[IO, Env, Sys] def envsubst(
-    using io;
-    using env;
-    using sys;
-    using coreio;
-    using envx;
-) {
-    fn parse_args(args, argc, ai, strict, overrides) {
+def EnvCfg(strict = false, overrides = dict.empty():)
+
+def envsubst_cli {
+    def parse(args, argc, ai, cfg) {
+        using list.get(args, ai): -> a
+        using list.get(args, ai + 1): -> kv
+        using str.index_of(kv, "="): -> eq
         if ai >= argc {
-            return #{ strict = strict, overrides = overrides }
-        }
-        let a = args:get(ai)
-        if a == "--strict" {
-            return self:parse_args(args, argc, ai + 1, true, overrides)
-        }
-        if a == "-e" {
+            result.ok(cfg)
+        } else if a == "--strict" {
+            parse(args, argc, ai + 1, cfg(strict = true)):
+        } else if a == "-e" {
             if ai + 1 >= argc {
-                io:eprintln("envsubst: -e requires KEY=VAL argument"):
-                sys:exit(2):
+                result.err("envsubst: -e requires KEY=VAL argument\n")
+            } else if eq <= 0 {
+                result.err("envsubst: invalid -e argument (expected KEY=VAL): {kv}\n")
+            } else {
+                parse(args, argc, ai + 2, cfg(overrides = dict.set(cfg.overrides, str.slice(kv, 0, eq):, str.slice(kv, eq + 1, str.len(kv):):):)):
             }
-            let kv = args:get(ai + 1)
-            let eq = kv:index_of("=")
-            if eq <= 0 {
-                io:eprintln("envsubst: invalid -e argument (expected KEY=VAL): {kv}"):
-                sys:exit(2):
-            }
-            let k = kv:slice(0, eq)
-            let v = kv:slice(eq + 1, kv:len())
-            return self:parse_args(args, argc, ai + 2, strict, overrides:set(k, v))
+        } else {
+            result.err("envsubst: unexpected argument or unknown flag: {a}\n")
         }
-        io:eprintln("envsubst: unexpected argument or unknown flag: {a}"):
-        sys:exit(2):
-    }
-
-    fn lookup_var(name, overrides) {
-        if overrides:has(name) {
-            return (true, overrides:get(name))
-        }
-        let ev = env:get(name):
-        if !ev:is_nil() {
-            return (true, ev)
-        }
-        (false, "")
-    }
-
-    fn stream_chunks(chunk_sz, dollar_byte, expr_buf, strict, overrides, mode) {
-        let chunk = io:read_bytes(chunk_sz):
-        let n = chunk:len()
-        if n == 0 {
-            return mode
-        }
-        let next_mode = self:scan_chunk(chunk, n, 0, dollar_byte, expr_buf, strict, overrides, mode)
-        self:stream_chunks(chunk_sz, dollar_byte, expr_buf, strict, overrides, next_mode)
-    }
-
-    fn scan_chunk(chunk, n, pos, dollar_byte, expr_buf, strict, overrides, mode) {
-        if pos >= n {
-            return mode
-        }
-        if mode == 0 {
-            let d = chunk:index_of(0x24, pos)
-            if d < 0 {
-                io:write_bytes(chunk:slice(pos, n)):
-                return 0
-            }
-            if d > pos {
-                io:write_bytes(chunk:slice(pos, d)):
-            }
-            return self:scan_chunk(chunk, n, d + 1, dollar_byte, expr_buf, strict, overrides, 1)
-        }
-        if mode == 1 {
-            let b = chunk:get(pos)
-            if b == 0x24 {
-                io:write_bytes(dollar_byte):
-                return self:scan_chunk(chunk, n, pos + 1, dollar_byte, expr_buf, strict, overrides, 0)
-            }
-            if b == 0x7B {
-                expr_buf:clear()
-                return self:scan_chunk(chunk, n, pos + 1, dollar_byte, expr_buf, strict, overrides, 2)
-            }
-            io:write_bytes(dollar_byte):
-            return self:scan_chunk(chunk, n, pos, dollar_byte, expr_buf, strict, overrides, 0)
-        }
-        // mode == 2: scan for closing '}' (0x7D)
-        let close = chunk:index_of(0x7D, pos)
-        if close < 0 {
-            expr_buf:push_bytes(chunk:slice(pos, n))
-            return 2
-        }
-        if close > pos {
-            expr_buf:push_bytes(chunk:slice(pos, close))
-        }
-        let expr = expr_buf:to_bytes()
-        let id_len = envx:scan_ident_len(expr)
-        if id_len == 0 {
-            io:eprintln("envsubst: invalid variable name in $\{{expr:to_str()}\}"):
-            sys:exit(1):
-        }
-        let name = expr:slice(0, id_len):to_str()
-        let rest = expr:slice(id_len, expr:len())
-        let kv = self:lookup_var(name, overrides)
-        let res = envx:eval_modifier(name, rest, kv:first(), kv:second(), strict)
-        if res.tag == "err" {
-            io:eprintln("envsubst: {res.error}"):
-            sys:exit(1):
-        }
-        io:write_bytes(res.value):
-        self:scan_chunk(chunk, n, close + 1, dollar_byte, expr_buf, strict, overrides, 0)
-    }
-
-    fn : {
-        let args = env:args():
-        let cfg = self:parse_args(args, args:len(), 0, false, #{})
-        let dollar_byte = bytes_from_list:([0x24])
-        let final_mode = run_st {
-            let expr_buf = st:bytes(128):
-            self:stream_chunks(coreio:chunk_size(), dollar_byte, expr_buf, cfg.strict, cfg.overrides, 0)
-        }
-        if final_mode == 1 {
-            io:write_bytes(dollar_byte):
-        } else if final_mode == 2 {
-            io:eprintln("envsubst: unclosed $\{ expression"):
-            sys:exit(1):
-        }
-        io:flush():
     }
 }
 
-entry prod envsubst(io = io, env = env, sys = sys):
+def run_envsubst(cfg) {
+    using bytes.from_list([0x24]): -> dollar_byte
+    using bytes.empty: -> empty
+
+    def read_loop(mode, expr_buf, env_cache) {
+        def on_chunk(chunk) {
+            if bytes.len(chunk): == 0 {
+                if mode == 1 {
+                    host.write_stdout(dollar_byte, host.flush(host.done()))
+                } else if mode == 2 {
+                    io.fail(1, "envsubst: unclosed $\{ expression\n"):
+                } else {
+                    host.flush(host.done())
+                }
+            } else {
+                scan_chunk(chunk, bytes.len(chunk):, 0, mode, expr_buf, empty, env_cache):
+            }
+        }
+
+        host.read_stdin(io.chunk_size():, on_chunk)
+    }
+
+    def scan_chunk(chunk, n, pos, mode, expr_buf, out_acc, env_cache) {
+        using bytes.index_of(chunk, 0x24, pos): -> d
+        using bytes.get(chunk, pos): -> b
+        using bytes.index_of(chunk, 0x7D, pos): -> close
+        using close > pos ? bytes.concat(expr_buf, bytes.slice(chunk, pos, close):): : expr_buf -> expr
+        using envx.scan_ident_len(expr): -> id_len
+        using expr |> bytes.slice(0, id_len) |> bytes.to_str -> name
+        using bytes.slice(expr, id_len, bytes.len(expr):): -> rest
+
+        def emit_and_continue(exists, val, next_cache) {
+            using envx.eval_modifier(name, rest, exists, val, cfg.strict): -> res
+            is(res, result.err):
+                ? io.fail(1, "envsubst: {res.error}\n"):
+                : scan_chunk(chunk, n, close + 1, 0, empty, bytes.concat(out_acc, res.value):, next_cache):
+        }
+
+        def after_env_get(ev) {
+            emit_and_continue(
+                !is_nil(ev):,
+                is_nil(ev): ? "" : ev,
+                dict.len(env_cache): < 256 ? dict.set(env_cache, name, ev): : env_cache
+            ):
+        }
+
+        if pos >= n {
+            bytes.is_empty(out_acc):
+                ? read_loop(mode, expr_buf, env_cache):
+                : host.write_stdout(out_acc, read_loop(mode, expr_buf, env_cache))
+        } else if mode == 0 {
+            if d < 0 {
+                host.write_stdout(bytes.concat(out_acc, bytes.slice(chunk, pos, n):):, read_loop(0, empty, env_cache))
+            } else {
+                scan_chunk(chunk, n, d + 1, 1, empty, d > pos ? bytes.concat(out_acc, bytes.slice(chunk, pos, d):): : out_acc, env_cache):
+            }
+        } else if mode == 1 {
+            if b == 0x24 {
+                scan_chunk(chunk, n, pos + 1, 0, empty, bytes.concat(out_acc, dollar_byte):, env_cache):
+            } else if b == 0x7B {
+                scan_chunk(chunk, n, pos + 1, 2, empty, out_acc, env_cache):
+            } else {
+                scan_chunk(chunk, n, pos, 0, empty, bytes.concat(out_acc, dollar_byte):, env_cache):
+            }
+        } else {
+            // mode == 2: scanning inside `${...}`
+            if close < 0 {
+                bytes.is_empty(out_acc):
+                    ? read_loop(2, bytes.concat(expr_buf, bytes.slice(chunk, pos, n):):, env_cache):
+                    : host.write_stdout(out_acc, read_loop(2, bytes.concat(expr_buf, bytes.slice(chunk, pos, n):):, env_cache))
+            } else if id_len == 0 {
+                io.fail(1, "envsubst: invalid variable name in $\{{bytes.to_str(expr):}\}\n"):
+            } else if dict.has(cfg.overrides, name): {
+                emit_and_continue(true, dict.get(cfg.overrides, name):, env_cache):
+            } else if dict.has(env_cache, name): {
+                after_env_get(dict.get(env_cache, name):):
+            } else {
+                host.env_get(name, after_env_get)
+            }
+        }
+    }
+
+    read_loop(0, empty, dict.empty():):
+}
+
+def on_args(args) {
+    using envsubst_cli.parse(args, list.len(args):, 0, EnvCfg()): -> res
+    is(res, result.err): ? io.fail(2, res.error): : run_envsubst(res.value):
+}
+
+entry prod io.with_args(on_args):

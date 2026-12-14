@@ -1,123 +1,64 @@
-// tapx_emit — TAP v14 assertion emitter & summary/JSON report formatter (#10, module 3/3).
-// Typed effects: `tap_report` requires only `IO`; `tap_emitter` requires `IO` + `State`.
+// tapx_emit — Pure TAP v14 summary/JSON report formatters & pure TAP line builders (#10, module 3/3).
+// 100% pure functions returning Str/Bytes (zero mutable state or side-effect handles!).
 
-effect[IO] def tap_report(
-    using io;
-) {
-    fn write_summary(s) {
-        let f = s.files
-        let tot = s.total
-        let p = s.passed
-        let fl = s.failed
-        let sk = s.skipped
-        let tf = s.todo_fail
-        let tp = s.todo_pass
-        let st = s.subtests
-        let pok = s.plan_ok
-        let bo = s.bailed_out
-        let status = s.status
-        io:print("files={f}\n"):
-        io:print("total={tot}\n"):
-        io:print("passed={p}\n"):
-        io:print("failed={fl}\n"):
-        io:print("skipped={sk}\n"):
-        io:print("todo_fail={tf}\n"):
-        io:print("todo_pass={tp}\n"):
-        io:print("subtests={st}\n"):
-        io:print("plan_ok={pok}\n"):
-        io:print("bailed_out={bo}\n"):
-        io:print("status={status}\n"):
+def tap_report {
+    def format_summary(s) {
+        "files={s.files}\ntotal={s.total}\npassed={s.passed}\nfailed={s.failed}\nskipped={s.skipped}\ntodo_fail={s.todo_fail}\ntodo_pass={s.todo_pass}\nsubtests={s.subtests}\nplan_ok={s.plan_ok}\nbailed_out={s.bailed_out}\nstatus={s.status}\n"
     }
 
-    fn write_json(s) {
-        let f = s.files
-        let tot = s.total
-        let p = s.passed
-        let fl = s.failed
-        let sk = s.skipped
-        let tf = s.todo_fail
-        let tp = s.todo_pass
-        let st = s.subtests
-        let pok = s.plan_ok
-        let bo = s.bailed_out
-        let status = s.status
-        io:print("\{\"files\":{f},\"total\":{tot},\"passed\":{p},\"failed\":{fl},\"skipped\":{sk},\"todo_fail\":{tf},\"todo_pass\":{tp},\"subtests\":{st},\"plan_ok\":{pok},\"bailed_out\":{bo},\"status\":\"{status}\"}\n"):
+    def format_json(s) {
+        "\{\"files\":{s.files},\"total\":{s.total},\"passed\":{s.passed},\"failed\":{s.failed},\"skipped\":{s.skipped},\"todo_fail\":{s.todo_fail},\"todo_pass\":{s.todo_pass},\"subtests\":{s.subtests},\"plan_ok\":{s.plan_ok},\"bailed_out\":{s.bailed_out},\"status\":\"{s.status}\"}\n"
     }
 }
 
-// Reusable TAP Version 14 self-test assertion emitter (for #11..#100 stdlib tests).
-effect[IO, State] def tap_emitter(
-    using io;
-) {
-    state depth = 0
-    state seq = 0
+// Reusable pure TAP v14 assertion builder (for later challenges' self-test suites).
+def tap_emitter {
+    def Builder(depth = 0, seq = 0, out = bytes.empty:)
 
-    fn init(indent_depth) {
-        depth = indent_depth
-        seq = 0
+    def indent(depth) { str.repeat("    ", depth): }
+
+    def append_line(b, line) {
+        b(out = bytes.concat(b.out, bytes.from_str("{line}\n"):):)
     }
 
-    fn indent() { "    ":repeat(depth) }
-
-    fn version14() {
-        if depth == 0 { io:print("TAP version 14\n"): }
+    def version14(b) {
+        b.depth == 0 ? append_line(b, "TAP version 14"): : b
     }
 
-    fn plan(n) {
-        let ind = self:indent()
-        io:print("{ind}1..{n}\n"):
+    def plan(b, n) {
+        append_line(b, "{indent(b.depth):}1..{n}"):
     }
 
-    fn plan_skip(reason) {
-        let ind = self:indent()
-        io:print("{ind}1..0 # SKIP {reason}\n"):
+    def plan_skip(b, reason) {
+        append_line(b, "{indent(b.depth):}1..0 # SKIP {reason}"):
     }
 
-    fn ok(desc) {
-        seq = seq + 1
-        let ind = self:indent()
-        io:print("{ind}ok {seq} - {desc}\n"):
+    def ok(b, desc) {
+        append_line(b(seq = b.seq + 1), "{indent(b.depth):}ok {b.seq + 1} - {desc}"):
     }
 
-    fn not_ok(desc) {
-        seq = seq + 1
-        let ind = self:indent()
-        io:print("{ind}not ok {seq} - {desc}\n"):
+    def not_ok(b, desc) {
+        append_line(b(seq = b.seq + 1), "{indent(b.depth):}not ok {b.seq + 1} - {desc}"):
     }
 
-    fn skip(desc, reason) {
-        seq = seq + 1
-        let ind = self:indent()
-        io:print("{ind}ok {seq} - {desc} # SKIP {reason}\n"):
+    def skip(b, desc, reason) {
+        append_line(b(seq = b.seq + 1), "{indent(b.depth):}ok {b.seq + 1} - {desc} # SKIP {reason}"):
     }
 
-    fn todo(passed_flag, desc, reason) {
-        seq = seq + 1
-        let ind = self:indent()
-        let prefix = if passed_flag { "ok" } else { "not ok" }
-        io:print("{ind}{prefix} {seq} - {desc} # TODO {reason}\n"):
+    def todo(b, passed_flag, desc, reason) {
+        append_line(
+            b(seq = b.seq + 1),
+            passed_flag
+                ? "{indent(b.depth):}ok {b.seq + 1} - {desc} # TODO {reason}"
+                : "{indent(b.depth):}not ok {b.seq + 1} - {desc} # TODO {reason}"
+        ):
     }
 
-    fn diag_yaml_lines(ind, lines, i, n) {
-        if i >= n { return nil }
-        let ln = lines:get(i)
-        io:print("{ind}  {ln}\n"):
-        self:diag_yaml_lines(ind, lines, i + 1, n)
+    def subtest_comment(b, name) {
+        append_line(b, "{indent(b.depth):}# Subtest: {name}"):
     }
 
-    fn diag_yaml(lines) {
-        let ind = self:indent()
-        io:print("{ind}  ---\n"):
-        self:diag_yaml_lines(ind, lines, 0, lines:len())
-        io:print("{ind}  ...\n"):
-    }
-
-    fn subtest_comment(name) {
-        let ind = self:indent()
-        io:print("{ind}# Subtest: {name}\n"):
-    }
-
-    fn bail_out(reason) {
-        io:print("Bail out! {reason}\n"):
+    def bail_out(b, reason) {
+        append_line(b, "Bail out! {reason}"):
     }
 }

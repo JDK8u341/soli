@@ -1,139 +1,79 @@
-// Challenge #07: Semantic Path Normalizer & RFC 3986 URL Parser (`pathutil`)
-// Pure `pathurl` library + thin `effect[IO, Env, Sys]` CLI.
+// Challenge #07: Pure Semantic Path Normalizer & RFC 3986 URL Parser (`pathutil`)
+// Idiomatic 7-keyword Pure Soli: pure `pathurl` + `def` + `using` + `std/io`.
 import "../lib/pathurl.soli"
 
-effect[IO, Env, Sys] def pathutil(
-    using io;
-    using env;
-    using sys;
-    using pathurl;
-) {
-    fn emit_pairs(pairs, i, n, tab, lf) {
-        if i >= n { return nil }
-        let p = pairs:get(i)
-        io:write_bytes(p:first()):
-        io:write_bytes(tab):
-        io:write_bytes(p:second()):
-        io:write_bytes(lf):
-        self:emit_pairs(pairs, i + 1, n, tab, lf)
+def pathutil_out {
+    def format_pairs(pairs, i, n, tab, lf, acc) {
+        using list.get(pairs, i): -> p
+        i >= n
+            ? acc
+            : format_pairs(pairs, i + 1, n, tab, lf, bytes.concat(acc, tuple.first(p):, tab, tuple.second(p):, lf):):
     }
 
-    fn : {
-        let args = env:args():
-        let argc = args:len()
-        if argc == 0 {
-            io:eprintln("pathutil: missing subcommand"):
-            sys:exit(2):
-        }
+    def format_url_fields(u, lf) {
+        bytes.concat(
+            bytes.from_str("scheme="):, u.scheme, lf,
+            bytes.from_str("userinfo="):, u.userinfo, lf,
+            bytes.from_str("host="):, u.host, lf,
+            bytes.from_str("port="):, u.port, lf,
+            bytes.from_str("path="):, u.path, lf,
+            bytes.from_str("query="):, u.query, lf,
+            bytes.from_str("fragment="):, u.fragment, lf
+        ):
+    }
 
-        let sub = args:get(0)
-        let lf = bytes_from_list:([0x0A])
-        let tab = bytes_from_list:([0x09])
-
-        if sub == "norm" {
-            if argc != 2 {
-                io:eprintln("pathutil: usage: pathutil norm <PATH>"):
-                sys:exit(2):
-            }
-            let res = pathurl:norm_posix(bytes_from_str:(args:get(1)))
-            if res.tag == "err" {
-                io:eprintln("pathutil: {res.error}"):
-                sys:exit(1):
-            }
-            io:write_bytes(res.value):
-            io:write_bytes(lf):
-            io:flush():
-            return nil
-        }
-
-        if sub == "rel" {
-            if argc != 3 {
-                io:eprintln("pathutil: usage: pathutil rel <BASE> <TARGET>"):
-                sys:exit(2):
-            }
-            let res = pathurl:rel_posix(bytes_from_str:(args:get(1)), bytes_from_str:(args:get(2)))
-            if res.tag == "err" {
-                io:eprintln("pathutil: {res.error}"):
-                sys:exit(1):
-            }
-            io:write_bytes(res.value):
-            io:write_bytes(lf):
-            io:flush():
-            return nil
-        }
-
-        if sub == "jail" {
-            if argc != 3 {
-                io:eprintln("pathutil: usage: pathutil jail <ROOT> <REL>"):
-                sys:exit(2):
-            }
-            let res = pathurl:jail_resolve(bytes_from_str:(args:get(1)), bytes_from_str:(args:get(2)))
-            if res.tag == "err" {
-                io:eprintln("pathutil: {res.error}"):
-                sys:exit(1):
-            }
-            io:write_bytes(res.value):
-            io:write_bytes(lf):
-            io:flush():
-            return nil
-        }
-
-        if sub == "url-parse" {
-            if argc != 2 {
-                io:eprintln("pathutil: usage: pathutil url-parse <URL>"):
-                sys:exit(2):
-            }
-            let u = pathurl:parse_url(bytes_from_str:(args:get(1)))
-            if u.tag == "err" {
-                io:eprintln("pathutil: {u.error}"):
-                sys:exit(1):
-            }
-            io:print("scheme="):; io:write_bytes(u.scheme):; io:write_bytes(lf):
-            io:print("userinfo="):; io:write_bytes(u.userinfo):; io:write_bytes(lf):
-            io:print("host="):; io:write_bytes(u.host):; io:write_bytes(lf):
-            io:print("port="):; io:write_bytes(u.port):; io:write_bytes(lf):
-            io:print("path="):; io:write_bytes(u.path):; io:write_bytes(lf):
-            io:print("query="):; io:write_bytes(u.query):; io:write_bytes(lf):
-            io:print("fragment="):; io:write_bytes(u.fragment):; io:write_bytes(lf):
-            io:flush():
-            return nil
-        }
-
-        if sub == "url-resolve" {
-            if argc != 3 {
-                io:eprintln("pathutil: usage: pathutil url-resolve <BASE> <REF>"):
-                sys:exit(2):
-            }
-            let res = pathurl:resolve_url(bytes_from_str:(args:get(1)), bytes_from_str:(args:get(2)))
-            if res.tag == "err" {
-                io:eprintln("pathutil: {res.error}"):
-                sys:exit(1):
-            }
-            io:write_bytes(res.value):
-            io:write_bytes(lf):
-            io:flush():
-            return nil
-        }
-
-        if sub == "query-parse" {
-            if argc != 2 {
-                io:eprintln("pathutil: usage: pathutil query-parse <QUERY>"):
-                sys:exit(2):
-            }
-            let res = pathurl:parse_query(bytes_from_str:(args:get(1)))
-            if res.tag == "err" {
-                io:eprintln("pathutil: {res.error}"):
-                sys:exit(1):
-            }
-            let pairs = res.value
-            self:emit_pairs(pairs, 0, pairs:len(), tab, lf)
-            io:flush():
-            return nil
-        }
-
-        io:eprintln("pathutil: unknown subcommand: {sub}"):
-        sys:exit(2):
+    def emit_bytes_result(res, lf) {
+        !is(res, result.ok):
+            ? io.fail(1, "pathutil: {res.error}\n"):
+            : host.write_stdout(bytes.concat(res.value, lf):, host.flush(host.done()))
     }
 }
 
-entry prod pathutil(io = io, env = env, sys = sys):
+def on_args(args) {
+    using list.len(args): -> argc
+    using list.get(args, 0): -> sub
+    using bytes.from_list([0x0A]): -> lf
+    using bytes.from_list([0x09]): -> tab
+    using pathurl.parse_url(bytes.from_str(list.get(args, 1):):): -> ures
+    using pathurl.parse_query(bytes.from_str(list.get(args, 1):):): -> qres
+
+    if argc == 0 {
+        io.fail(2, "pathutil: missing subcommand\n"):
+    } else if sub == "norm" {
+        argc != 2
+            ? io.fail(2, "pathutil: usage: pathutil norm <PATH>\n"):
+            : pathutil_out.emit_bytes_result(pathurl.norm_posix(bytes.from_str(list.get(args, 1):):):, lf):
+    } else if sub == "rel" {
+        argc != 3
+            ? io.fail(2, "pathutil: usage: pathutil rel <BASE> <TARGET>\n"):
+            : pathutil_out.emit_bytes_result(pathurl.rel_posix(bytes.from_str(list.get(args, 1):):, bytes.from_str(list.get(args, 2):):):, lf):
+    } else if sub == "jail" {
+        argc != 3
+            ? io.fail(2, "pathutil: usage: pathutil jail <ROOT> <REL>\n"):
+            : pathutil_out.emit_bytes_result(pathurl.jail_resolve(bytes.from_str(list.get(args, 1):):, bytes.from_str(list.get(args, 2):):):, lf):
+    } else if sub == "url-parse" {
+        if argc != 2 {
+            io.fail(2, "pathutil: usage: pathutil url-parse <URL>\n"):
+        } else if !is(ures, result.ok): {
+            io.fail(1, "pathutil: {ures.error}\n"):
+        } else {
+            host.write_stdout(pathutil_out.format_url_fields(ures.value, lf):, host.flush(host.done()))
+        }
+    } else if sub == "url-resolve" {
+        argc != 3
+            ? io.fail(2, "pathutil: usage: pathutil url-resolve <BASE> <REF>\n"):
+            : pathutil_out.emit_bytes_result(pathurl.resolve_url(bytes.from_str(list.get(args, 1):):, bytes.from_str(list.get(args, 2):):):, lf):
+    } else if sub == "query-parse" {
+        if argc != 2 {
+            io.fail(2, "pathutil: usage: pathutil query-parse <QUERY>\n"):
+        } else if !is(qres, result.ok): {
+            io.fail(1, "pathutil: {qres.error}\n"):
+        } else {
+            host.write_stdout(pathutil_out.format_pairs(qres.value, 0, list.len(qres.value):, tab, lf, bytes.empty:):, host.flush(host.done()))
+        }
+    } else {
+        io.fail(2, "pathutil: unknown subcommand: {sub}\n"):
+    }
+}
+
+entry prod io.with_args(on_args):

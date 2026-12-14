@@ -1,397 +1,380 @@
-// Challenge #09: Numerically Stable Stats & 64-Bit Fixed-Decimal Ledger (`statcalc`).
-// Pure `numx` + pure `sortx` + `csv_reader` + algebraic `Fail` effect!
+// Challenge #09: Pure Numerically Stable Stats & 64-Bit Fixed-Decimal Ledger (`statcalc`).
+// Idiomatic 7-keyword Pure Soli: `def` records + lazy `using` chains + `numx` + `sortx` + `csvx` + `std/io`.
 import "../lib/coreio.soli"
 import "../lib/sortx.soli"
 import "../lib/csvx.soli"
 import "../lib/numx.soli"
 
-effect Fail {
-    fn fail(code, msg)
-}
+def StatCfg(
+    sub = "", use_csv = false, col_name = nil, skip_nan = false,
+    scale = -1, rate_bps = 0, file_arg = nil, end_opts = false
+)
+
+def CliErr(code, msg)
 
 def statcalc_pure {
-    fn trim_ascii_bytes(bs) {
-        let n = bs:len()
-        let s = numx:trim_left(bs, 0, n)
-        let e = numx:trim_right(bs, s, n)
-        if s == 0 && e == n { return bs }
-        bs:slice(s, e)
+    def trim_ascii_bytes(bs) {
+        using bytes.len(bs): -> n
+        using numx.trim_left(bs, 0, n): -> s
+        using numx.trim_right(bs, s, n): -> e
+        s == 0 && e == n ? bs : bytes.slice(bs, s, e):
     }
 
-    fn find_col(fields, target, i, nf) {
-        if i >= nf { return -1 }
-        if fields:get(i) == target { return i }
-        self:find_col(fields, target, i + 1, nf)
-    }
-}
-
-effect[IO, FS, ST, Fail] def statcalc_st(
-    using io;
-    using fs;
-    using st;
-    using coreio;
-    using sortx_st;
-    using csv_reader;
-    using numx;
-    using statcalc_pure;
-) {
-    fn read_chunk(fh, sz) {
-        if fh:is_nil() { return io:read_bytes(sz): }
-        fh:read_bytes(sz)
+    def find_col(fields, target, i, nf) {
+        if i >= nf { -1 }
+        else if list.get(fields, i): == target { i }
+        else { find_col(fields, target, i + 1, nf): }
     }
 
-    fn find_csv_column(r, col_name) {
-        let hdr = csv_reader:next_record(r)
-        if hdr.tag == "eof" { perform Fail:fail(1, "empty CSV input (missing header)") }
-        if hdr.tag == "err" { perform Fail:fail(1, "CSV header error: {hdr.error}") }
-        let idx = statcalc_pure:find_col(hdr.fields, bytes_from_str:(col_name), 0, hdr.fields:len())
-        if idx < 0 { perform Fail:fail(1, "CSV column not found: {col_name}") }
-        idx
-    }
+    def parse_args(args, i, n, cfg) {
+        using list.get(args, i): -> a
+        using !cfg.end_opts -> opts_on
+        using i + 1 < n -> has_next
+        using list.get(args, i + 1): -> nxt
+        using parse_int(a == "--scale" ? nxt : str.slice(a, 8, str.len(a):):): -> sc_r
+        using parse_int(a == "--rate-bps" ? nxt : str.slice(a, 11, str.len(a):):): -> bps_r
 
-    // Fast ST accumulator avoiding 200k intermediate Record allocations on stress_stats_200k.
-    fn make_acc() {
-        #{
-            n = st:ref(0):, skipped = st:ref(0):,
-            sum = st:ref(0.0):, comp = st:ref(0.0):,
-            origin = st:ref(0.0):, mean_shift = st:ref(0.0):, m2 = st:ref(0.0):,
-            minv = st:ref(0.0):, maxv = st:ref(0.0):,
-            vals = st:list(1024):
-        }
-    }
-
-    fn feed_stat_token(tok, skip_nan, acc) {
-        let r = parse_float:(tok)
-        if r.tag == "err" { perform Fail:fail(1, "invalid float: {tok:to_str()}") }
-        let x = r.value
-        if x:is_nan() {
-            if skip_nan {
-                acc.skipped:set(acc.skipped:get() + 1)
-                return nil
-            }
-            perform Fail:fail(1, "NaN encountered (pass --skip-nan to skip)")
-        }
-        if x:is_inf() { perform Fail:fail(1, "infinite value encountered") }
-        let xn = numx:norm_zero(x)
-        let n1 = acc.n:get() + 1
-        acc.n:set(n1)
-        let s0 = acc.sum:get()
-        let t = s0 + xn
-        let c0 = acc.comp:get()
-        acc.comp:set(if s0:abs() >= xn:abs() { c0 + ((s0 - t) + xn) } else { c0 + ((xn - t) + s0) })
-        acc.sum:set(t)
-        if n1 == 1 {
-            acc.origin:set(xn)
-            acc.mean_shift:set(0.0)
-            acc.m2:set(0.0)
-            acc.minv:set(xn)
-            acc.maxv:set(xn)
+        if i >= n {
+            result.ok(cfg)
+        } else if opts_on && a == "--" {
+            parse_args(args, i + 1, n, cfg(end_opts = true)):
+        } else if opts_on && a == "--csv" {
+            parse_args(args, i + 1, n, cfg(use_csv = true)):
+        } else if opts_on && a == "--skip-nan" && cfg.sub == "stats" {
+            parse_args(args, i + 1, n, cfg(skip_nan = true)):
+        } else if opts_on && a == "--col" {
+            !has_next
+                ? CliErr(2, "--col requires a value")
+                : parse_args(args, i + 2, n, cfg(col_name = nxt)):
+        } else if opts_on && str.starts_with(a, "--col="): {
+            parse_args(args, i + 1, n, cfg(col_name = str.slice(a, 6, str.len(a):):)):
+        } else if opts_on && a == "--scale" && cfg.sub == "ledger" {
+            if !has_next { CliErr(2, "--scale requires a value") }
+            else if !is(sc_r, result.ok): { CliErr(2, "invalid integer for --scale: {nxt}") }
+            else { parse_args(args, i + 2, n, cfg(scale = sc_r.value)): }
+        } else if opts_on && str.starts_with(a, "--scale="): && cfg.sub == "ledger" {
+            !is(sc_r, result.ok):
+                ? CliErr(2, "invalid integer for --scale: {str.slice(a, 8, str.len(a):):}")
+                : parse_args(args, i + 1, n, cfg(scale = sc_r.value)):
+        } else if opts_on && a == "--rate-bps" && cfg.sub == "ledger" {
+            if !has_next { CliErr(2, "--rate-bps requires a value") }
+            else if !is(bps_r, result.ok): { CliErr(2, "invalid integer for --rate-bps: {nxt}") }
+            else { parse_args(args, i + 2, n, cfg(rate_bps = bps_r.value)): }
+        } else if opts_on && str.starts_with(a, "--rate-bps="): && cfg.sub == "ledger" {
+            !is(bps_r, result.ok):
+                ? CliErr(2, "invalid integer for --rate-bps: {str.slice(a, 11, str.len(a):):}")
+                : parse_args(args, i + 1, n, cfg(rate_bps = bps_r.value)):
+        } else if opts_on && str.starts_with(a, "-"): && a != "-" {
+            CliErr(2, "unknown flag for {cfg.sub}: {a}")
+        } else if !is_nil(cfg.file_arg): {
+            CliErr(2, "unexpected extra file argument: {a}")
         } else {
-            let dx = xn - acc.origin:get()
-            let ms0 = acc.mean_shift:get()
-            let delta = dx - ms0
-            let ms1 = ms0 + delta / n1:to_float()
-            acc.mean_shift:set(ms1)
-            acc.m2:set(acc.m2:get() + delta * (dx - ms1))
-            if xn < acc.minv:get() { acc.minv:set(xn) }
-            if xn > acc.maxv:get() { acc.maxv:set(xn) }
+            parse_args(args, i + 1, n, cfg(file_arg = a)):
         }
-        acc.vals:push(xn)
     }
 
-    fn stats_csv_loop(r, col_idx, col_name, skip_nan, acc) {
-        let rec = csv_reader:next_record(r)
-        if rec.tag == "eof" { return nil }
-        if rec.tag == "err" { perform Fail:fail(1, "CSV parse error: {rec.error}") }
-        let fields = rec.fields
-        if col_idx >= fields:len() { perform Fail:fail(1, "CSV row missing column {col_name}") }
-        self:feed_stat_token(statcalc_pure:trim_ascii_bytes(fields:get(col_idx)), skip_nan, acc)
-        self:stats_csv_loop(r, col_idx, col_name, skip_nan, acc)
-    }
-
-    fn stats_raw_lines(chunk, cn, pos, carry, skip_nan, acc) {
-        if pos >= cn { return nil }
-        let nl = chunk:index_of(0x0A, pos)
-        if nl < 0 {
-            carry:push_bytes(chunk:slice(pos, cn))
-            return nil
-        }
-        let line = if carry:len() > 0 {
-            if nl > pos { carry:push_bytes(chunk:slice(pos, nl)) }
-            carry:take_bytes()
+    // --- Stats chunk/row pure state transitions (zero per-line Stats allocs!) ---
+    def feed_stat_value(tok, skip_nan, s, vals) {
+        using parse_float(tok): -> r
+        using r.value -> x
+        using numx.norm_zero(x): -> xn
+        if !is(r, result.ok): {
+            result.err("invalid float: {bytes.to_str(tok):}")
+        } else if float.is_nan(x): {
+            skip_nan
+                ? result.ok((numx.stats_skip(s):, vals))
+                : result.err("NaN encountered (pass --skip-nan to skip)")
+        } else if float.is_inf(x): {
+            result.err("infinite value encountered")
         } else {
-            chunk:slice(pos, nl)
+            result.ok((numx.stats_update(s, xn):, list.push(vals, xn):))
         }
-        let trimmed = statcalc_pure:trim_ascii_bytes(line)
-        if trimmed:len() > 0 {
-            self:feed_stat_token(trimmed, skip_nan, acc)
-        }
-        self:stats_raw_lines(chunk, cn, nl + 1, carry, skip_nan, acc)
     }
 
-    fn stats_raw_chunks(fh, csz, carry, skip_nan, acc) {
-        let chunk = self:read_chunk(fh, csz)
-        let cn = chunk:len()
-        if cn == 0 { return nil }
-        self:stats_raw_lines(chunk, cn, 0, carry, skip_nan, acc)
-        self:stats_raw_chunks(fh, csz, carry, skip_nan, acc)
-    }
+    // Fast chunk scanner for raw stats lines: keeps Welford accumulators unboxed across lines in a chunk!
+    def scan_stats_chunk(chunk, carry, skip_nan, s0, vals0) {
+        using bytes.len(chunk): -> cn
 
-    fn compute_stats(fh, use_csv, col_name, skip_nan) {
-        let acc = self:make_acc()
-        if use_csv {
-            let r = csv_reader:make(fh, 0x2C)
-            let col_idx = self:find_csv_column(r, col_name)
-            self:stats_csv_loop(r, col_idx, col_name, skip_nan, acc)
-        } else {
-            let carry = st:bytes(256):
-            self:stats_raw_chunks(fh, coreio:chunk_size(), carry, skip_nan, acc)
-            if carry:len() > 0 {
-                let trimmed = statcalc_pure:trim_ascii_bytes(carry:take_bytes())
-                if trimmed:len() > 0 {
-                    self:feed_stat_token(trimmed, skip_nan, acc)
-                }
+        def loop(pos, cur_carry, n, skipped, sum, comp, origin, ms, m2, minv, maxv, vals) {
+            using bytes.index_of(chunk, 0x0A, pos): -> nl
+            using bytes.is_empty(cur_carry):
+                ? bytes.slice(chunk, pos, nl):
+                : (nl > pos ? bytes.concat(cur_carry, bytes.slice(chunk, pos, nl):): : cur_carry) -> raw_line
+            using statcalc_pure.trim_ascii_bytes(raw_line): -> tok
+            using parse_float(tok): -> pr
+            using pr.value -> x
+            using numx.norm_zero(x): -> xn
+            using n + 1 -> n1
+            using sum + xn -> t
+            using float.abs(sum): >= float.abs(xn): ? comp + ((sum - t) + xn) : comp + ((xn - t) + sum) -> comp1
+            using xn - origin -> dx
+            using dx - ms -> delta
+            using ms + delta / to_float(n1): -> ms1
+            using dx - ms1 -> delta2
+
+            if pos >= cn {
+                result.ok((cur_carry, numx.Stats(n, skipped, sum, comp, origin, ms, m2, minv, maxv), vals))
+            } else if nl < 0 {
+                result.ok((bytes.concat(cur_carry, bytes.slice(chunk, pos, cn):):, numx.Stats(n, skipped, sum, comp, origin, ms, m2, minv, maxv), vals))
+            } else if bytes.is_empty(tok): {
+                loop(nl + 1, bytes.empty:, n, skipped, sum, comp, origin, ms, m2, minv, maxv, vals):
+            } else if !is(pr, result.ok): {
+                result.err("invalid float: {bytes.to_str(tok):}")
+            } else if float.is_nan(x): {
+                skip_nan
+                    ? loop(nl + 1, bytes.empty:, n, skipped + 1, sum, comp, origin, ms, m2, minv, maxv, vals):
+                    : result.err("NaN encountered (pass --skip-nan to skip)")
+            } else if float.is_inf(x): {
+                result.err("infinite value encountered")
+            } else if n1 == 1 {
+                loop(nl + 1, bytes.empty:, 1, skipped, t, comp1, xn, 0.0, 0.0, xn, xn, list.push(vals, xn):):
+            } else {
+                loop(
+                    nl + 1, bytes.empty:, n1, skipped, t, comp1, origin, ms1, m2 + delta * delta2,
+                    xn < minv ? xn : minv, xn > maxv ? xn : maxv, list.push(vals, xn):
+                ):
             }
         }
-        if acc.n:get() == 0 { perform Fail:fail(1, "empty numeric sequence") }
-        let sorted = sortx_st:merge_sort_values_mut(acc.vals)
-        let summary = numx:stats_finalize(#{
-            n = acc.n:get(), skipped = acc.skipped:get(),
-            sum = acc.sum:get(), comp = acc.comp:get(),
-            origin = acc.origin:get(), mean_shift = acc.mean_shift:get(), m2 = acc.m2:get(),
-            minv = acc.minv:get(), maxv = acc.maxv:get()
-        })
-        summary#{
-            median = numx:norm_zero(numx:quantile_sorted(sorted, 0.50)),
-            p95 = numx:norm_zero(numx:quantile_sorted(sorted, 0.95)),
-            p99 = numx:norm_zero(numx:quantile_sorted(sorted, 0.99))
-        }
+
+        loop(0, carry, s0.n, s0.skipped, s0.sum, s0.comp, s0.origin, s0.mean_shift, s0.m2, s0.minv, s0.maxv, vals0):
     }
 
-    // --- Ledger streaming ---
-    fn add_ledger_token(tok, scale, count_ref, total_ref) {
-        let pr = numx:parse_dec64_bytes(tok, scale)
-        if pr.tag == "err" { perform Fail:fail(1, pr.error) }
-        let sr = numx:checked_add(total_ref:get(), pr.value)
-        if sr.tag == "err" { perform Fail:fail(1, sr.error) }
-        total_ref:set(sr.value)
-        count_ref:set(count_ref:get() + 1)
-    }
-
-    fn ledger_csv_loop(r, col_idx, col_name, scale, count_ref, total_ref) {
-        let rec = csv_reader:next_record(r)
-        if rec.tag == "eof" { return nil }
-        if rec.tag == "err" { perform Fail:fail(1, "CSV parse error: {rec.error}") }
-        let fields = rec.fields
-        if col_idx >= fields:len() { perform Fail:fail(1, "CSV row missing column {col_name}") }
-        self:add_ledger_token(fields:get(col_idx), scale, count_ref, total_ref)
-        self:ledger_csv_loop(r, col_idx, col_name, scale, count_ref, total_ref)
-    }
-
-    fn ledger_raw_lines(chunk, cn, pos, carry, scale, count_ref, total_ref) {
-        if pos >= cn { return nil }
-        let nl = chunk:index_of(0x0A, pos)
-        if nl < 0 {
-            carry:push_bytes(chunk:slice(pos, cn))
-            return nil
-        }
-        let line = if carry:len() > 0 {
-            if nl > pos { carry:push_bytes(chunk:slice(pos, nl)) }
-            carry:take_bytes()
+    def stats_csv_rows(rows, i, nr, col_idx, col_bytes, col_name, skip_nan, s, vals) {
+        using list.get(rows, i): -> row
+        using find_col(row, col_bytes, 0, list.len(row):): -> found
+        using feed_stat_value(statcalc_pure.trim_ascii_bytes(list.get(row, col_idx):):, skip_nan, s, vals): -> fres
+        if i >= nr {
+            result.ok((col_idx, s, vals))
+        } else if col_idx < 0 {
+            found < 0
+                ? result.err("CSV column not found: {col_name}")
+                : stats_csv_rows(rows, i + 1, nr, found, col_bytes, col_name, skip_nan, s, vals):
+        } else if col_idx >= list.len(row): {
+            result.err("CSV row missing column {col_name}")
+        } else if !is(fres, result.ok): {
+            fres
         } else {
-            chunk:slice(pos, nl)
+            stats_csv_rows(rows, i + 1, nr, col_idx, col_bytes, col_name, skip_nan, tuple.first(fres.value):, tuple.second(fres.value):):
         }
-        let trimmed = statcalc_pure:trim_ascii_bytes(line)
-        if trimmed:len() > 0 {
-            self:add_ledger_token(trimmed, scale, count_ref, total_ref)
-        }
-        self:ledger_raw_lines(chunk, cn, nl + 1, carry, scale, count_ref, total_ref)
     }
 
-    fn ledger_raw_chunks(fh, csz, carry, scale, count_ref, total_ref) {
-        let chunk = self:read_chunk(fh, csz)
-        let cn = chunk:len()
-        if cn == 0 { return nil }
-        self:ledger_raw_lines(chunk, cn, 0, carry, scale, count_ref, total_ref)
-        self:ledger_raw_chunks(fh, csz, carry, scale, count_ref, total_ref)
+    // --- Ledger pure state transitions ---
+    def add_ledger_token(tok, scale, cnt, total) {
+        using numx.parse_dec64_bytes(tok, scale): -> pr
+        using numx.checked_add(total, pr.value): -> sr
+        if !is(pr, result.ok): { pr }
+        else if !is(sr, result.ok): { sr }
+        else { result.ok((cnt + 1, sr.value)) }
     }
 
-    fn compute_ledger(fh, use_csv, col_name, scale) {
-        let count_ref = st:ref(0):
-        let total_ref = st:ref(0):
-        if use_csv {
-            let r = csv_reader:make(fh, 0x2C)
-            let col_idx = self:find_csv_column(r, col_name)
-            self:ledger_csv_loop(r, col_idx, col_name, scale, count_ref, total_ref)
+    def scan_ledger_chunk(chunk, n, pos, carry, scale, cnt, total) {
+        using bytes.index_of(chunk, 0x0A, pos): -> nl
+        using bytes.is_empty(carry):
+            ? bytes.slice(chunk, pos, nl):
+            : (nl > pos ? bytes.concat(carry, bytes.slice(chunk, pos, nl):): : carry) -> raw_line
+        using statcalc_pure.trim_ascii_bytes(raw_line): -> tok
+        using add_ledger_token(tok, scale, cnt, total): -> ar
+        if pos >= n {
+            result.ok((carry, cnt, total))
+        } else if nl < 0 {
+            result.ok((bytes.concat(carry, bytes.slice(chunk, pos, n):):, cnt, total))
+        } else if bytes.is_empty(tok): {
+            scan_ledger_chunk(chunk, n, nl + 1, bytes.empty:, scale, cnt, total):
+        } else if !is(ar, result.ok): {
+            ar
         } else {
-            let carry = st:bytes(256):
-            self:ledger_raw_chunks(fh, coreio:chunk_size(), carry, scale, count_ref, total_ref)
-            if carry:len() > 0 {
-                let trimmed = statcalc_pure:trim_ascii_bytes(carry:take_bytes())
-                if trimmed:len() > 0 {
-                    self:add_ledger_token(trimmed, scale, count_ref, total_ref)
-                }
-            }
+            scan_ledger_chunk(chunk, n, nl + 1, bytes.empty:, scale, tuple.first(ar.value):, tuple.second(ar.value):):
         }
-        (count_ref:get(), total_ref:get())
-    }
-}
-
-effect[IO, Env, FS, Fail] def statcalc_app(
-    using io;
-    using env;
-    using fs;
-    using numx;
-) {
-    fn open_input(file_arg) {
-        if file_arg:is_nil() || file_arg == "-" { return nil }
-        let r = fs:open_read(file_arg):
-        if r.tag == "err" { perform Fail:fail(1, r.error) }
-        r.value
     }
 
-    fn parse_cli_int(s, flag_name) {
-        let r = parse_int:(s)
-        if r.tag == "err" { perform Fail:fail(2, "invalid integer for {flag_name}: {s}") }
-        r.value
-    }
-
-    fn parse_stats_args(args, i, n, cfg) {
-        if i >= n { return cfg }
-        let a = args:get(i)
-        if !cfg.end_opts && a == "--" {
-            return self:parse_stats_args(args, i + 1, n, cfg#{ end_opts = true })
-        }
-        if !cfg.end_opts && a == "--csv" {
-            return self:parse_stats_args(args, i + 1, n, cfg#{ use_csv = true })
-        }
-        if !cfg.end_opts && a == "--skip-nan" {
-            return self:parse_stats_args(args, i + 1, n, cfg#{ skip_nan = true })
-        }
-        if !cfg.end_opts && a == "--col" {
-            if i + 1 >= n { perform Fail:fail(2, "--col requires a value") }
-            return self:parse_stats_args(args, i + 2, n, cfg#{ col_name = args:get(i + 1) })
-        }
-        if !cfg.end_opts && a:starts_with("--col=") {
-            return self:parse_stats_args(args, i + 1, n, cfg#{ col_name = a:slice(6, a:len()) })
-        }
-        if !cfg.end_opts && a:starts_with("-") && a != "-" {
-            perform Fail:fail(2, "unknown flag for stats: {a}")
-        }
-        if !cfg.file_arg:is_nil() { perform Fail:fail(2, "unexpected extra file argument: {a}") }
-        self:parse_stats_args(args, i + 1, n, cfg#{ file_arg = a })
-    }
-
-    fn parse_ledger_args(args, i, n, cfg) {
-        if i >= n { return cfg }
-        let a = args:get(i)
-        if !cfg.end_opts && a == "--" {
-            return self:parse_ledger_args(args, i + 1, n, cfg#{ end_opts = true })
-        }
-        if !cfg.end_opts && a == "--csv" {
-            return self:parse_ledger_args(args, i + 1, n, cfg#{ use_csv = true })
-        }
-        if !cfg.end_opts && a == "--scale" {
-            if i + 1 >= n { perform Fail:fail(2, "--scale requires a value") }
-            let sc = self:parse_cli_int(args:get(i + 1), "--scale")
-            return self:parse_ledger_args(args, i + 2, n, cfg#{ scale = sc })
-        }
-        if !cfg.end_opts && a:starts_with("--scale=") {
-            let sc = self:parse_cli_int(a:slice(8, a:len()), "--scale")
-            return self:parse_ledger_args(args, i + 1, n, cfg#{ scale = sc })
-        }
-        if !cfg.end_opts && a == "--rate-bps" {
-            if i + 1 >= n { perform Fail:fail(2, "--rate-bps requires a value") }
-            let bps = self:parse_cli_int(args:get(i + 1), "--rate-bps")
-            return self:parse_ledger_args(args, i + 2, n, cfg#{ rate_bps = bps })
-        }
-        if !cfg.end_opts && a:starts_with("--rate-bps=") {
-            let bps = self:parse_cli_int(a:slice(11, a:len()), "--rate-bps")
-            return self:parse_ledger_args(args, i + 1, n, cfg#{ rate_bps = bps })
-        }
-        if !cfg.end_opts && a == "--col" {
-            if i + 1 >= n { perform Fail:fail(2, "--col requires a value") }
-            return self:parse_ledger_args(args, i + 2, n, cfg#{ col_name = args:get(i + 1) })
-        }
-        if !cfg.end_opts && a:starts_with("--col=") {
-            return self:parse_ledger_args(args, i + 1, n, cfg#{ col_name = a:slice(6, a:len()) })
-        }
-        if !cfg.end_opts && a:starts_with("-") && a != "-" {
-            perform Fail:fail(2, "unknown flag for ledger: {a}")
-        }
-        if !cfg.file_arg:is_nil() { perform Fail:fail(2, "unexpected extra file argument: {a}") }
-        self:parse_ledger_args(args, i + 1, n, cfg#{ file_arg = a })
-    }
-
-    fn : {
-        let args = env:args():
-        let n = args:len()
-        if n == 0 { perform Fail:fail(2, "missing subcommand (expected stats or ledger)") }
-        let sub = args:get(0)
-
-        if sub == "stats" {
-            let cfg = self:parse_stats_args(args, 1, n, #{ use_csv = false, col_name = nil, skip_nan = false, file_arg = nil, end_opts = false })
-            if cfg.use_csv && cfg.col_name:is_nil() { perform Fail:fail(2, "--col is required when --csv is set") }
-            let fh = self:open_input(cfg.file_arg)
-            let res = run_st { statcalc_st:compute_stats(fh, cfg.use_csv, cfg.col_name, cfg.skip_nan) }
-            if !fh:is_nil() { fh:close() }
-            io:print("count={res.count}\n"):
-            io:print("skipped={res.skipped}\n"):
-            io:print("sum={res.sum}\n"):
-            io:print("mean={res.mean}\n"):
-            io:print("variance={res.variance}\n"):
-            io:print("stddev={res.stddev}\n"):
-            io:print("min={res.min}\n"):
-            io:print("max={res.max}\n"):
-            io:print("median={res.median}\n"):
-            io:print("p95={res.p95}\n"):
-            io:print("p99={res.p99}\n"):
-            return io:flush():
-        }
-
-        if sub == "ledger" {
-            let cfg = self:parse_ledger_args(args, 1, n, #{ scale = -1, rate_bps = 0, use_csv = false, col_name = nil, file_arg = nil, end_opts = false })
-            if cfg.scale < 0 || cfg.scale > 6 { perform Fail:fail(2, "--scale must be an integer in 0..6") }
-            if cfg.rate_bps < 0 || cfg.rate_bps > 100000 { perform Fail:fail(2, "--rate-bps must be an integer in 0..100000") }
-            if cfg.use_csv && cfg.col_name:is_nil() { perform Fail:fail(2, "--col is required when --csv is set") }
-            let fh = self:open_input(cfg.file_arg)
-            let pair = run_st { statcalc_st:compute_ledger(fh, cfg.use_csv, cfg.col_name, cfg.scale) }
-            if !fh:is_nil() { fh:close() }
-            let count = pair:first()
-            let total = pair:second()
-            let tr = numx:mul_div_half_even(total, cfg.rate_bps, 10000)
-            if tr.tag == "err" { perform Fail:fail(1, tr.error) }
-            let tax = tr.value
-            let gr = numx:checked_add(total, tax)
-            if gr.tag == "err" { perform Fail:fail(1, gr.error) }
-            let grand = gr.value
-            io:print("count={count}\n"):
-            io:print("total={numx:format_dec64(total, cfg.scale)}\n"):
-            io:print("tax={numx:format_dec64(tax, cfg.scale)}\n"):
-            io:print("grand_total={numx:format_dec64(grand, cfg.scale)}\n"):
-            return io:flush():
-        }
-
-        perform Fail:fail(2, "unknown subcommand: {sub}")
-    }
-}
-
-effect[IO, Env, FS, Sys] def main(
-    using io;
-    using env;
-    using fs;
-    using sys;
-) {
-    fn : {
-        handle {
-            statcalc_app:
-        } with {
-            Fail:fail(code, msg) -> {
-                io:eprint("statcalc: {msg}\n"):
-                sys:exit(code):
-            }
+    def ledger_csv_rows(rows, i, nr, col_idx, col_bytes, col_name, scale, cnt, total) {
+        using list.get(rows, i): -> row
+        using find_col(row, col_bytes, 0, list.len(row):): -> found
+        using add_ledger_token(list.get(row, col_idx):, scale, cnt, total): -> ar
+        if i >= nr {
+            result.ok((col_idx, cnt, total))
+        } else if col_idx < 0 {
+            found < 0
+                ? result.err("CSV column not found: {col_name}")
+                : ledger_csv_rows(rows, i + 1, nr, found, col_bytes, col_name, scale, cnt, total):
+        } else if col_idx >= list.len(row): {
+            result.err("CSV row missing column {col_name}")
+        } else if !is(ar, result.ok): {
+            ar
+        } else {
+            ledger_csv_rows(rows, i + 1, nr, col_idx, col_bytes, col_name, scale, tuple.first(ar.value):, tuple.second(ar.value):):
         }
     }
 }
 
-entry main:
+def stat_open_err(err) {
+    io.fail(1, "statcalc: {err}\n"):
+}
+
+def emit_stats_summary(s, vals) {
+    using sortx.merge_sort_values(vals): -> sorted
+    using numx.stats_finalize(s): -> base
+    using numx.norm_zero(numx.quantile_sorted(sorted, 0.50):): -> med
+    using numx.norm_zero(numx.quantile_sorted(sorted, 0.95):): -> p95
+    using numx.norm_zero(numx.quantile_sorted(sorted, 0.99):): -> p99
+    if s.n == 0 {
+        io.fail(1, "statcalc: empty numeric sequence\n"):
+    } else {
+        host.write_stdout(
+            "count={base.count}\nskipped={base.skipped}\nsum={base.sum}\nmean={base.mean}\nvariance={base.variance}\nstddev={base.stddev}\nmin={base.min}\nmax={base.max}\nmedian={med}\np95={p95}\np99={p99}\n",
+            host.flush(host.done())
+        )
+    }
+}
+
+def run_stats(cfg) {
+    using is_nil(cfg.file_arg): ? "-" : cfg.file_arg -> input_path
+
+    def run_raw {
+        def on_chunk(st, chunk) {
+            using statcalc_pure.scan_stats_chunk(chunk, tuple.get(st, 0):, cfg.skip_nan, tuple.get(st, 1):, tuple.get(st, 2):): -> r
+            !is(r, result.ok): ? io.err(1, "statcalc: {r.error}\n") : io.next(r.value)
+        }
+        def on_eof(st) {
+            using statcalc_pure.trim_ascii_bytes(tuple.get(st, 0):): -> tok
+            using statcalc_pure.feed_stat_value(tok, cfg.skip_nan, tuple.get(st, 1):, tuple.get(st, 2):): -> fr
+            if bytes.is_empty(tok): {
+                emit_stats_summary(tuple.get(st, 1):, tuple.get(st, 2):):
+            } else if !is(fr, result.ok): {
+                io.fail(1, "statcalc: {fr.error}\n"):
+            } else {
+                emit_stats_summary(tuple.first(fr.value):, tuple.second(fr.value):):
+            }
+        }
+        io.stream_file(input_path, io.chunk_size:, (bytes.empty:, numx.stats_init:, []), on_chunk, on_eof, stat_open_err):
+    }
+
+    def run_csv {
+        using bytes.from_str(cfg.col_name): -> col_bytes
+        def on_chunk(st, chunk) {
+            using csv_parser.feed(tuple.get(st, 0):, chunk): -> fr
+            using statcalc_pure.stats_csv_rows(fr.rows, 0, list.len(fr.rows):, tuple.get(st, 1):, col_bytes, cfg.col_name, cfg.skip_nan, tuple.get(st, 2):, tuple.get(st, 3):): -> rr
+            if !is(fr, csv_parser.Ok): {
+                io.err(1, "statcalc: CSV parse error: {fr.error}\n")
+            } else if !is(rr, result.ok): {
+                io.err(1, "statcalc: {rr.error}\n")
+            } else {
+                io.next((fr.state, tuple.get(rr.value, 0):, tuple.get(rr.value, 1):, tuple.get(rr.value, 2):))
+            }
+        }
+        def on_eof(st) {
+            using csv_parser.finish(tuple.get(st, 0):): -> fr
+            using statcalc_pure.stats_csv_rows(fr.value, 0, list.len(fr.value):, tuple.get(st, 1):, col_bytes, cfg.col_name, cfg.skip_nan, tuple.get(st, 2):, tuple.get(st, 3):): -> rr
+            if !is(fr, result.ok): {
+                io.fail(1, "statcalc: CSV parse error: {fr.error}\n"):
+            } else if !is(rr, result.ok): {
+                io.fail(1, "statcalc: {rr.error}\n"):
+            } else if tuple.get(rr.value, 0): < 0 {
+                io.fail(1, "statcalc: empty CSV input (missing header)\n"):
+            } else {
+                emit_stats_summary(tuple.get(rr.value, 1):, tuple.get(rr.value, 2):):
+            }
+        }
+        io.stream_file(input_path, io.chunk_size:, (csv_parser.make(0x2C):, -1, numx.stats_init:, []), on_chunk, on_eof, stat_open_err):
+    }
+
+    cfg.use_csv && is_nil(cfg.col_name):
+        ? io.fail(2, "statcalc: --col is required when --csv is set\n"):
+        : (cfg.use_csv ? run_csv: : run_raw:)
+}
+
+def emit_ledger_summary(count, total, scale, rate_bps) {
+    using numx.mul_div_half_even(total, rate_bps, 10000): -> tr
+    using numx.checked_add(total, tr.value): -> gr
+    if !is(tr, result.ok): {
+        io.fail(1, "statcalc: {tr.error}\n"):
+    } else if !is(gr, result.ok): {
+        io.fail(1, "statcalc: {gr.error}\n"):
+    } else {
+        host.write_stdout(
+            "count={count}\ntotal={numx.format_dec64(total, scale):}\ntax={numx.format_dec64(tr.value, scale):}\ngrand_total={numx.format_dec64(gr.value, scale):}\n",
+            host.flush(host.done())
+        )
+    }
+}
+
+def run_ledger(cfg) {
+    using is_nil(cfg.file_arg): ? "-" : cfg.file_arg -> input_path
+
+    def run_raw {
+        def on_chunk(st, chunk) {
+            using statcalc_pure.scan_ledger_chunk(chunk, bytes.len(chunk):, 0, tuple.get(st, 0):, cfg.scale, tuple.get(st, 1):, tuple.get(st, 2):): -> r
+            !is(r, result.ok): ? io.err(1, "statcalc: {r.error}\n") : io.next(r.value)
+        }
+        def on_eof(st) {
+            using statcalc_pure.trim_ascii_bytes(tuple.get(st, 0):): -> tok
+            using statcalc_pure.add_ledger_token(tok, cfg.scale, tuple.get(st, 1):, tuple.get(st, 2):): -> ar
+            if bytes.is_empty(tok): {
+                emit_ledger_summary(tuple.get(st, 1):, tuple.get(st, 2):, cfg.scale, cfg.rate_bps):
+            } else if !is(ar, result.ok): {
+                io.fail(1, "statcalc: {ar.error}\n"):
+            } else {
+                emit_ledger_summary(tuple.first(ar.value):, tuple.second(ar.value):, cfg.scale, cfg.rate_bps):
+            }
+        }
+        io.stream_file(input_path, io.chunk_size:, (bytes.empty:, 0, 0), on_chunk, on_eof, stat_open_err):
+    }
+
+    def run_csv {
+        using bytes.from_str(cfg.col_name): -> col_bytes
+        def on_chunk(st, chunk) {
+            using csv_parser.feed(tuple.get(st, 0):, chunk): -> fr
+            using statcalc_pure.ledger_csv_rows(fr.rows, 0, list.len(fr.rows):, tuple.get(st, 1):, col_bytes, cfg.col_name, cfg.scale, tuple.get(st, 2):, tuple.get(st, 3):): -> rr
+            if !is(fr, csv_parser.Ok): {
+                io.err(1, "statcalc: CSV parse error: {fr.error}\n")
+            } else if !is(rr, result.ok): {
+                io.err(1, "statcalc: {rr.error}\n")
+            } else {
+                io.next((fr.state, tuple.get(rr.value, 0):, tuple.get(rr.value, 1):, tuple.get(rr.value, 2):))
+            }
+        }
+        def on_eof(st) {
+            using csv_parser.finish(tuple.get(st, 0):): -> fr
+            using statcalc_pure.ledger_csv_rows(fr.value, 0, list.len(fr.value):, tuple.get(st, 1):, col_bytes, cfg.col_name, cfg.scale, tuple.get(st, 2):, tuple.get(st, 3):): -> rr
+            if !is(fr, result.ok): {
+                io.fail(1, "statcalc: CSV parse error: {fr.error}\n"):
+            } else if !is(rr, result.ok): {
+                io.fail(1, "statcalc: {rr.error}\n"):
+            } else if tuple.get(rr.value, 0): < 0 {
+                io.fail(1, "statcalc: empty CSV input (missing header)\n"):
+            } else {
+                emit_ledger_summary(tuple.get(rr.value, 1):, tuple.get(rr.value, 2):, cfg.scale, cfg.rate_bps):
+            }
+        }
+        io.stream_file(input_path, io.chunk_size:, (csv_parser.make(0x2C):, -1, 0, 0), on_chunk, on_eof, stat_open_err):
+    }
+
+    if cfg.scale < 0 || cfg.scale > 6 {
+        io.fail(2, "statcalc: --scale must be an integer in 0..6\n"):
+    } else if cfg.rate_bps < 0 || cfg.rate_bps > 100000 {
+        io.fail(2, "statcalc: --rate-bps must be an integer in 0..100000\n"):
+    } else if cfg.use_csv && is_nil(cfg.col_name): {
+        io.fail(2, "statcalc: --col is required when --csv is set\n"):
+    } else {
+        cfg.use_csv ? run_csv: : run_raw:
+    }
+}
+
+def on_args(args) {
+    using list.len(args): -> n
+    using list.get(args, 0): -> sub
+    using statcalc_pure.parse_args(args, 1, n, StatCfg(sub = sub)): -> res
+    if n == 0 {
+        io.fail(2, "statcalc: missing subcommand (expected stats or ledger)\n"):
+    } else if sub != "stats" && sub != "ledger" {
+        io.fail(2, "statcalc: unknown subcommand: {sub}\n"):
+    } else if is(res, CliErr): {
+        io.fail(res.code, "statcalc: {res.msg}\n"):
+    } else if sub == "stats" {
+        run_stats(res.value):
+    } else {
+        run_ledger(res.value):
+    }
+}
+
+entry prod io.with_args(on_args):

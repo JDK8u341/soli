@@ -1,194 +1,143 @@
-// tapx_lex — TAP v14 line lexer, prefix matcher, and directive parser (#10, module 1/3).
-// 100% PURE `def tapx_lex` (zero effects!) using native TCO on zero-copy Bytes slices.
+// tapx_lex — Pure TAP v14 line lexer, prefix matcher, and directive parser (#10, module 1/3).
+// Idiomatic 7-keyword Pure Soli: `def` + lazy `using` chains on zero-copy Bytes slices.
 
 def tapx_lex {
-    fn count_leading_spaces(line, n) {
-        self:count_sp(line, 0, n)
+    def count_sp(line, i, n) {
+        i >= n || bytes.get(line, i): != 0x20 ? i : count_sp(line, i + 1, n):
     }
 
-    fn count_sp(line, i, n) {
-        if i >= n || line:get(i) != 0x20 { return i }
-        self:count_sp(line, i + 1, n)
+    def count_leading_spaces(line, n) { count_sp(line, 0, n): }
+
+    def is_blank_from(line, i, n) {
+        using bytes.get(line, i): -> b
+        if i >= n { true }
+        else if b != 0x20 && b != 0x09 { false }
+        else { is_blank_from(line, i + 1, n): }
     }
 
-    fn is_blank_from(line, i, n) {
-        if i >= n { return true }
-        let b = line:get(i)
-        if b != 0x20 && b != 0x09 { return false }
-        self:is_blank_from(line, i + 1, n)
+    def trim_right_ws(line, start, e) {
+        using bytes.get(line, e - 1): -> b
+        e > start && (b == 0x20 || b == 0x09) ? trim_right_ws(line, start, e - 1): : e
     }
 
-    fn trim_right_ws(line, start, e) {
-        if e <= start { return e }
-        let b = line:get(e - 1)
-        if b == 0x20 || b == 0x09 {
-            return self:trim_right_ws(line, start, e - 1)
-        }
-        e
+    def is_triple_char(line, start, n, ch) {
+        using tapx_lex.trim_right_ws(line, start, n): -> e
+        e - start == 3 && bytes.get(line, start): == ch && bytes.get(line, start + 1): == ch && bytes.get(line, start + 2): == ch
     }
 
-    fn is_triple_char(line, start, n, ch) {
-        let e = self:trim_right_ws(line, start, n)
-        if e - start != 3 { return false }
-        line:get(start) == ch && line:get(start + 1) == ch && line:get(start + 2) == ch
+    def is_bail_out(line, start, n) {
+        n - start >= 9 &&
+        bytes.get(line, start): == 0x42 &&
+        bytes.get(line, start + 1): == 0x61 &&
+        bytes.get(line, start + 2): == 0x69 &&
+        bytes.get(line, start + 3): == 0x6C &&
+        bytes.get(line, start + 4): == 0x20 &&
+        bytes.get(line, start + 5): == 0x6F &&
+        bytes.get(line, start + 6): == 0x75 &&
+        bytes.get(line, start + 7): == 0x74 &&
+        bytes.get(line, start + 8): == 0x21
     }
 
-    fn is_bail_out(line, start, n) {
-        if n - start < 9 { return false }
-        line:get(start) == 0x42 &&
-        line:get(start + 1) == 0x61 &&
-        line:get(start + 2) == 0x69 &&
-        line:get(start + 3) == 0x6C &&
-        line:get(start + 4) == 0x20 &&
-        line:get(start + 5) == 0x6F &&
-        line:get(start + 6) == 0x75 &&
-        line:get(start + 7) == 0x74 &&
-        line:get(start + 8) == 0x21
+    def match_directive_kw(line, p, n) {
+        using bytes.get(line, p): | 0x20 -> b0
+        using bytes.get(line, p + 1): | 0x20 -> b1
+        using bytes.get(line, p + 2): | 0x20 -> b2
+        using bytes.get(line, p + 3): | 0x20 -> b3
+        using b0 == 0x73 && b1 == 0x6B && b2 == 0x69 && b3 == 0x70
+            ? 1
+            : (b0 == 0x74 && b1 == 0x6F && b2 == 0x64 && b3 == 0x6F ? 2 : 0) -> dir
+        using bytes.get(line, p + 4): -> nxt
+        if n - p < 4 || dir == 0 { 0 }
+        else if p + 4 == n || nxt == 0x20 || nxt == 0x09 || nxt == 0x3A { dir }
+        else { 0 }
     }
 
-    fn match_directive_kw(line, p, n) {
-        if n - p < 4 { return 0 }
-        let b0 = line:get(p) | 0x20
-        let b1 = line:get(p + 1) | 0x20
-        let b2 = line:get(p + 2) | 0x20
-        let b3 = line:get(p + 3) | 0x20
-        let dir = if b0 == 0x73 && b1 == 0x6B && b2 == 0x69 && b3 == 0x70 {
-            1
-        } else if b0 == 0x74 && b1 == 0x6F && b2 == 0x64 && b3 == 0x6F {
-            2
+    def skip_hws(line, p, n) {
+        using bytes.get(line, p): -> b
+        p < n && (b == 0x20 || b == 0x09) ? skip_hws(line, p + 1, n): : p
+    }
+
+    def parse_directive(line, i, n) {
+        using bytes.get(line, i): -> b
+        if i >= n { 0 }
+        else if b == 0x5C { parse_directive(line, i + 2, n): }
+        else if b == 0x23 { tapx_lex.match_directive_kw(line, tapx_lex.skip_hws(line, i + 1, n):, n): }
+        else { parse_directive(line, i + 1, n): }
+    }
+
+    def scan_plan_digits(line, i, e, acc, digits) {
+        using bytes.get(line, i): -> b
+        if i >= e || b < 0x30 || b > 0x39 { (i, acc, digits) }
+        else if acc > 922337203685477580 { (i, -1, 0) }
+        else { scan_plan_digits(line, i + 1, e, acc * 10 + (b - 0x30), digits + 1): }
+    }
+
+    def parse_plan_tail(line, p, n) {
+        using tapx_lex.trim_right_ws(line, p, n): -> e
+        using scan_plan_digits(line, p, e, 0, 0): -> d
+        using tuple.get(d, 0): -> i
+        using tuple.get(d, 1): -> acc
+        using tuple.get(d, 2): -> digits
+        using tapx_lex.skip_hws(line, i, e): -> i2
+        if p >= e || digits == 0 || acc < 0 || (i2 < e && bytes.get(line, i2): != 0x23) {
+            (2, -1, 0, 0)
         } else {
-            0
+            (2, acc, 0, 0)
         }
-        if dir == 0 { return 0 }
-        if p + 4 == n { return dir }
-        let nxt = line:get(p + 4)
-        if nxt == 0x20 || nxt == 0x09 || nxt == 0x3A { return dir }
-        0
     }
 
-    fn skip_hws(line, p, n) {
-        if p >= n { return p }
-        let b = line:get(p)
-        if b == 0x20 || b == 0x09 { return self:skip_hws(line, p + 1, n) }
-        p
+    def scan_point_num(line, j, n, acc, overflow) {
+        using bytes.get(line, j): -> c
+        if j >= n || c < 0x30 || c > 0x39 { (j, acc, overflow) }
+        else if overflow || acc > 922337203685477580 { scan_point_num(line, j + 1, n, acc, true): }
+        else { scan_point_num(line, j + 1, n, acc * 10 + (c - 0x30), false): }
     }
 
-    fn parse_directive(line, i, n) {
-        if i >= n { return 0 }
-        let b = line:get(i)
-        if b == 0x5C {
-            return self:parse_directive(line, i + 2, n)
+    def parse_point_tail(line, p, n, is_ok) {
+        using tapx_lex.skip_hws(line, p, n): -> i
+        using bytes.get(line, i): -> b
+        using scan_point_num(line, i, n, 0, false): -> d
+        using tuple.get(d, 0): -> j
+        using tuple.get(d, 1): -> acc
+        using tuple.get(d, 2): -> ov
+        using j == n || bytes.get(line, j): == 0x20 || bytes.get(line, j): == 0x09 || bytes.get(line, j): == 0x23 -> num_delim_ok
+        if i < n && b >= 0x30 && b <= 0x39 && num_delim_ok {
+            (3, is_ok, ov || acc <= 0 ? -2 : acc, tapx_lex.parse_directive(line, j, n):)
+        } else {
+            (3, is_ok, -1, tapx_lex.parse_directive(line, i, n):)
         }
-        if b == 0x23 {
-            let p = self:skip_hws(line, i + 1, n)
-            return self:match_directive_kw(line, p, n)
-        }
-        self:parse_directive(line, i + 1, n)
     }
 
-    fn classify(line, start, n) {
-        if start >= n { return (0, 0, 0, 0) }
-        let b0 = line:get(start)
-        if b0 == 0x23 { return (0, 0, 0, 0) }
-
-        // "ok"
-        if b0 == 0x6F && n - start >= 2 && line:get(start + 1) == 0x6B {
-            if n - start == 2 || line:get(start + 2) == 0x20 || line:get(start + 2) == 0x09 {
-                return self:parse_point_tail(line, start + 2, n, 1)
-            }
+    def classify(line, start, n) {
+        using bytes.get(line, start): -> b0
+        using n - start -> rem
+        using tapx_lex.trim_right_ws(line, start + 12, n): -> ve
+        using ve - (start + 12) -> vlen
+        if start >= n || b0 == 0x23 {
+            (0, 0, 0, 0)
+        } else if b0 == 0x6F && rem >= 2 && bytes.get(line, start + 1): == 0x6B &&
+            (rem == 2 || bytes.get(line, start + 2): == 0x20 || bytes.get(line, start + 2): == 0x09) {
+            tapx_lex.parse_point_tail(line, start + 2, n, 1):
+        } else if b0 == 0x6E && rem >= 6 &&
+            bytes.get(line, start + 1): == 0x6F && bytes.get(line, start + 2): == 0x74 &&
+            bytes.get(line, start + 3): == 0x20 && bytes.get(line, start + 4): == 0x6F &&
+            bytes.get(line, start + 5): == 0x6B &&
+            (rem == 6 || bytes.get(line, start + 6): == 0x20 || bytes.get(line, start + 6): == 0x09) {
+            tapx_lex.parse_point_tail(line, start + 6, n, 0):
+        } else if b0 == 0x31 && rem >= 3 && bytes.get(line, start + 1): == 0x2E && bytes.get(line, start + 2): == 0x2E {
+            tapx_lex.parse_plan_tail(line, start + 3, n):
+        } else if b0 == 0x54 && rem >= 12 &&
+            bytes.get(line, start + 1): == 0x41 && bytes.get(line, start + 2): == 0x50 &&
+            bytes.get(line, start + 3): == 0x20 && bytes.get(line, start + 4): == 0x76 &&
+            bytes.get(line, start + 5): == 0x65 && bytes.get(line, start + 6): == 0x72 &&
+            bytes.get(line, start + 7): == 0x73 && bytes.get(line, start + 8): == 0x69 &&
+            bytes.get(line, start + 9): == 0x6F && bytes.get(line, start + 10): == 0x6E &&
+            bytes.get(line, start + 11): == 0x20 {
+            vlen == 2 && bytes.get(line, start + 12): == 0x31 && (bytes.get(line, start + 13): == 0x34 || bytes.get(line, start + 13): == 0x33)
+                ? (1, 1, 0, 0)
+                : (1, 0, 0, 0)
+        } else {
+            (0, 0, 0, 0)
         }
-
-        // "not ok"
-        if b0 == 0x6E && n - start >= 6 &&
-           line:get(start + 1) == 0x6F &&
-           line:get(start + 2) == 0x74 &&
-           line:get(start + 3) == 0x20 &&
-           line:get(start + 4) == 0x6F &&
-           line:get(start + 5) == 0x6B {
-            if n - start == 6 || line:get(start + 6) == 0x20 || line:get(start + 6) == 0x09 {
-                return self:parse_point_tail(line, start + 6, n, 0)
-            }
-        }
-
-        // "1.."
-        if b0 == 0x31 && n - start >= 3 && line:get(start + 1) == 0x2E && line:get(start + 2) == 0x2E {
-            return self:parse_plan_tail(line, start + 3, n)
-        }
-
-        // "TAP version "
-        if b0 == 0x54 && n - start >= 12 &&
-           line:get(start + 1) == 0x41 &&
-           line:get(start + 2) == 0x50 &&
-           line:get(start + 3) == 0x20 &&
-           line:get(start + 4) == 0x76 &&
-           line:get(start + 5) == 0x65 &&
-           line:get(start + 6) == 0x72 &&
-           line:get(start + 7) == 0x73 &&
-           line:get(start + 8) == 0x69 &&
-           line:get(start + 9) == 0x6F &&
-           line:get(start + 10) == 0x6E &&
-           line:get(start + 11) == 0x20 {
-            let e = self:trim_right_ws(line, start + 12, n)
-            let vlen = e - (start + 12)
-            if vlen == 2 && line:get(start + 12) == 0x31 && (line:get(start + 13) == 0x34 || line:get(start + 13) == 0x33) {
-                return (1, 1, 0, 0)
-            }
-            return (1, 0, 0, 0)
-        }
-
-        (0, 0, 0, 0)
-    }
-
-    fn scan_plan_digits(line, i, e, acc, digits) {
-        if i >= e { return (i, acc, digits) }
-        let b = line:get(i)
-        if b >= 0x30 && b <= 0x39 {
-            if acc > 922337203685477580 { return (i, -1, 0) }
-            return self:scan_plan_digits(line, i + 1, e, acc * 10 + (b - 0x30), digits + 1)
-        }
-        (i, acc, digits)
-    }
-
-    fn parse_plan_tail(line, p, n) {
-        let e = self:trim_right_ws(line, p, n)
-        if p >= e { return (2, -1, 0, 0) }
-        let d = self:scan_plan_digits(line, p, e, 0, 0)
-        let i = d:get(0)
-        let acc = d:get(1)
-        let digits = d:get(2)
-        if digits == 0 || acc < 0 { return (2, -1, 0, 0) }
-        let i2 = self:skip_hws(line, i, e)
-        if i2 < e && line:get(i2) != 0x23 { return (2, -1, 0, 0) }
-        (2, acc, 0, 0)
-    }
-
-    fn scan_point_num(line, j, n, acc, overflow) {
-        if j >= n { return (j, acc, overflow) }
-        let c = line:get(j)
-        if c >= 0x30 && c <= 0x39 {
-            if overflow || acc > 922337203685477580 {
-                return self:scan_point_num(line, j + 1, n, acc, true)
-            }
-            return self:scan_point_num(line, j + 1, n, acc * 10 + (c - 0x30), false)
-        }
-        (j, acc, overflow)
-    }
-
-    fn parse_point_tail(line, p, n, is_ok) {
-        let i = self:skip_hws(line, p, n)
-        if i < n {
-            let b = line:get(i)
-            if b >= 0x30 && b <= 0x39 {
-                let d = self:scan_point_num(line, i, n, 0, false)
-                let j = d:get(0)
-                let acc = d:get(1)
-                let ov = d:get(2)
-                if j == n || line:get(j) == 0x20 || line:get(j) == 0x09 || line:get(j) == 0x23 {
-                    let num = if ov || acc <= 0 { -2 } else { acc }
-                    return (3, is_ok, num, self:parse_directive(line, j, n))
-                }
-            }
-        }
-        (3, is_ok, -1, self:parse_directive(line, i, n))
     }
 }

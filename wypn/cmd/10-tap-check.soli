@@ -1,105 +1,77 @@
-// Challenge #10: TAP v14 Test Protocol Parser, Aggregator & Assertion Base (`tap-check`).
-// Multi-module package architecture: pure `coreio` + pure `tapx_lex` + `tapx_parser` + `tapx_emit` + algebraic `Fail`.
+// Challenge #10: Pure TAP v14 Test Protocol Parser, Aggregator & Assertion Base (`tap-check`).
+// Multi-module package architecture: pure `coreio` + `tapx_lex` + `tapx_parser` + `tapx_emit` + `std/io`.
 import "../lib/coreio.soli"
 import "../lib/tapx_lex.soli"
 import "../lib/tapx_parser.soli"
 import "../lib/tapx_emit.soli"
 
-effect Fail {
-    fn fail(code, msg)
-}
+def TapCfg(format = "summary", files = [], end_opts = false)
 
-effect[IO, FS, ST, Fail] def tap_runner(
-    using fs;
-    using tap_parser;
-) {
-    fn parse_files(agg, files, fi, nf) {
-        if fi >= nf { return nil }
-        let path = files:get(fi)
-        if path == "-" {
-            tap_parser:parse_stream(agg, nil)
+def tap_cli {
+    def parse(args, i, n, cfg) {
+        using list.get(args, i): -> a
+        using !cfg.end_opts -> opts_on
+        if i >= n {
+            cfg.format != "summary" && cfg.format != "json"
+                ? result.err("invalid --format value: {cfg.format} (expected summary or json)")
+                : result.ok(cfg)
+        } else if opts_on && a == "--" {
+            parse(args, i + 1, n, cfg(end_opts = true)):
+        } else if opts_on && a == "--format" {
+            i + 1 >= n
+                ? result.err("--format requires a value (summary or json)")
+                : parse(args, i + 2, n, cfg(format = list.get(args, i + 1):)):
+        } else if opts_on && str.starts_with(a, "--format="): {
+            parse(args, i + 1, n, cfg(format = str.slice(a, 9, str.len(a):):)):
+        } else if opts_on && str.starts_with(a, "-"): && a != "-" {
+            result.err("unknown flag: {a}")
         } else {
-            let r = fs:open_read(path):
-            if r.tag == "err" {
-                perform Fail:fail(1, "{path}: {r.error}")
-            }
-            let fh = r.value
-            tap_parser:parse_stream(agg, fh)
-            fh:close()
-        }
-        self:parse_files(agg, files, fi + 1, nf)
-    }
-
-    fn run_all(files) {
-        let agg = tap_parser:make()
-        let nf = files:len()
-        if nf == 0 {
-            tap_parser:parse_stream(agg, nil)
-        } else {
-            self:parse_files(agg, files, 0, nf)
-        }
-        tap_parser:summary(agg)
-    }
-}
-
-effect[IO, Env, FS, Fail] def tap_app(
-    using env;
-    using tap_report;
-) {
-    fn parse_cli(args, i, n, cfg) {
-        if i >= n { return cfg }
-        let a = args:get(i)
-        if !cfg.end_opts && a == "--" {
-            return self:parse_cli(args, i + 1, n, cfg#{ end_opts = true })
-        }
-        if !cfg.end_opts && a == "--format" {
-            if i + 1 >= n { perform Fail:fail(2, "--format requires a value (summary or json)") }
-            return self:parse_cli(args, i + 2, n, cfg#{ format = args:get(i + 1) })
-        }
-        if !cfg.end_opts && a:starts_with("--format=") {
-            return self:parse_cli(args, i + 1, n, cfg#{ format = a:slice(9, a:len()) })
-        }
-        if !cfg.end_opts && a:starts_with("-") && a != "-" {
-            perform Fail:fail(2, "unknown flag: {a}")
-        }
-        self:parse_cli(args, i + 1, n, cfg#{ files = cfg.files:push(a) })
-    }
-
-    fn : {
-        let args = env:args():
-        let cfg = self:parse_cli(args, 0, args:len(), #{ format = "summary", files = [], end_opts = false })
-        if cfg.format != "summary" && cfg.format != "json" {
-            perform Fail:fail(2, "invalid --format value: {cfg.format} (expected summary or json)")
-        }
-        let summary = run_st { tap_runner:run_all(cfg.files) }
-        if cfg.format == "json" {
-            tap_report:write_json(summary)
-        } else {
-            tap_report:write_summary(summary)
-        }
-        summary.ok
-    }
-}
-
-effect[IO, Env, FS, Sys] def main(
-    using io;
-    using env;
-    using fs;
-    using sys;
-) {
-    fn : {
-        let ok = handle {
-            tap_app:
-        } with {
-            Fail:fail(code, msg) -> {
-                io:eprint("tap-check: {msg}\n"):
-                sys:exit(code):
-            }
-        }
-        if !ok {
-            sys:exit(1):
+            parse(args, i + 1, n, cfg(files = list.push(cfg.files, a):)):
         }
     }
 }
 
-entry main:
+def run_tap(cfg) {
+    using list.len(cfg.files): == 0 ? ["-"] : cfg.files -> paths
+    using list.len(paths): -> npaths
+
+    def emit_done(agg) {
+        using tap_parser.summary(agg): -> s
+        using cfg.format == "json" ? tap_report.format_json(s): : tap_report.format_summary(s): -> out
+        host.write_stdout(out, host.flush(s.ok ? host.done() : host.exit(1)))
+    }
+
+    def process_file(fi, agg) {
+        using list.get(paths, fi): -> path
+
+        def on_open_err(err) {
+            io.fail(1, "tap-check: {path}: {err}\n"):
+        }
+
+        def next_file(agg2) {
+            fi + 1 >= npaths ? emit_done(agg2): : process_file(fi + 1, agg2):
+        }
+
+        def on_chunk(fst, chunk) {
+            using tap_parser.feed_chunk(fst, chunk): -> fst2
+            fst2.bailed
+                ? io.stop(next_file(tap_parser.finish_file(fst2):))
+                : io.next(fst2)
+        }
+
+        def on_eof(fst) {
+            next_file(tap_parser.finish_file(fst):):
+        }
+
+        io.stream_file(path, io.chunk_size:, tap_parser.start_file(agg):, on_chunk, on_eof, on_open_err):
+    }
+
+    process_file(0, tap_parser.make:):
+}
+
+def on_args(args) {
+    using tap_cli.parse(args, 0, list.len(args):, TapCfg()): -> res
+    !is(res, result.ok): ? io.fail(2, "tap-check: {res.error}\n"): : run_tap(res.value):
+}
+
+entry prod io.with_args(on_args):

@@ -1,7 +1,7 @@
 [language]
 name = "Soli"
-version = "0.3.0"
-paradigm = "haskell-like-lazy-graph-algebraic-effects"
+version = "0.4.0-pure"
+paradigm = "pure-lazy-graph-dialogue"
 host_runtime = "interpreter"
 
 [lifecycle]

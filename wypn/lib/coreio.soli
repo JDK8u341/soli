@@ -1,47 +1,53 @@
-// coreio — Foundational buffered byte-stream & formatting utilities (#01).
-// Reused across #02..#10.
+// coreio — Pure foundational formatting & ASCII decimal parsing utilities (#01).
 
 def coreio {
-    fn chunk_size() { 32768 }
+    def chunk_size() { 32768 }
 
     // Format a right-aligned 6-column ASCII decimal line number followed by '\t'.
-    fn format_line_prefix(num) {
-        let s = to_str:(num)
-        let n = s:len()
+    def format_line_prefix(num) { pad_prefix(to_str(num):): }
+
+    def pad_prefix(s) { pad_prefix_len(s, str.len(s):): }
+
+    def pad_prefix_len(s, n) {
         if n >= 6 {
-            return "{s}\t"
+            "{s}\t"
+        } else {
+            str.repeat(" ", 6 - n): + s + "\t"
         }
-        let pad = " ":repeat(6 - n)
-        "{pad}{s}\t"
     }
 
     // Parse a non-negative ASCII decimal integer string, returning -1 if invalid.
-    fn parse_uint_ascii(s) {
-        let bs = bytes_from_str:(s)
-        let n = bs:len()
-        if n == 0 {
-            return -1
+    def parse_uint_ascii(s) { parse_uint_bytes_all(bytes.from_str(s):): }
+
+    def parse_uint_bytes_all(bs) {
+        if bytes.len(bs): == 0 {
+            -1
+        } else {
+            parse_uint_rec(bs, 0, bytes.len(bs):, 0):
         }
-        return self:parse_uint_bytes(bs, 0, n)
     }
 
-    fn parse_uint_bytes(bs, start, end) {
+    def parse_uint_bytes(bs, start, end) {
         if start >= end {
-            return -1
+            -1
+        } else {
+            parse_uint_rec(bs, start, end, 0):
         }
-        let acc = 0
-        // Pure helper using digit validation via tail recursion on short decimal strings.
-        return self:parse_uint_rec(bs, start, end, acc)
     }
 
-    fn parse_uint_rec(bs, i, end, acc) {
+    def parse_uint_rec(bs, i, end, acc) {
         if i >= end {
-            return acc
+            acc
+        } else {
+            parse_uint_byte(bs, i, end, acc, bytes.get(bs, i):):
         }
-        let b = bs:get(i)
+    }
+
+    def parse_uint_byte(bs, i, end, acc, b) {
         if b < 0x30 || b > 0x39 {
-            return -1
+            -1
+        } else {
+            parse_uint_rec(bs, i + 1, end, acc * 10 + (b - 0x30)):
         }
-        return self:parse_uint_rec(bs, i + 1, end, acc * 10 + (b - 0x30))
     }
 }

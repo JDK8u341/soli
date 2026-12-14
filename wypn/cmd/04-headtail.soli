@@ -1,312 +1,264 @@
-// Challenge #04: Multi-File Windowing & Ring-Buffer CLI (`headtail`)
-// Pure TCO streaming + `run_st` bounded ring buffers + exact `effect[IO, Env, FS, Sys]` boundary.
+// Challenge #04: Pure Multi-File Windowing & Ring-Buffer CLI (`headtail`)
+// Idiomatic 7-keyword Pure Soli: `def` records + lazy `using` chains + pure `ringbuf` + `std/io`.
 import "../lib/coreio.soli"
 import "../lib/ringbuf.soli"
 
-effect[IO, FS, ST] def headtail_st(
-    using io;
-    using fs;
-    using st;
-    using ringbuf;
-) {
-    fn read_next(fh, sz) {
-        if fh:is_nil() { return io:read_bytes(sz): }
-        fh:read_bytes(sz)
-    }
+def HeadTailCfg(subcmd, mode = "default", k = 10, files = [])
 
-    fn collect_last_lines(fh, chunk_sz, k) {
-        let lring = ringbuf:new_item_ring(k)
-        let lbuf = st:bytes(256):
-        self:tail_lines_chunks(fh, chunk_sz, lring, lbuf)
-        if lbuf:len() > 0 {
-            ringbuf:item_push(lring, lbuf:to_bytes())
-            lbuf:clear()
-        }
-        ringbuf:item_to_list(lring)
-    }
+def headtail_pure {
+    def parse_cli(args, argc, ai, subcmd, mode, k, parsing_flags, files) {
+        using list.get(args, ai): -> a
+        using a == "-n" || a == "-c" -> sep_flag
+        using str.starts_with(a, "-n"): -> attach_n
+        using str.starts_with(a, "-c"): -> attach_c
+        using sep_flag ? a : (attach_n ? "-n" : "-c") -> flag
+        using sep_flag ? list.get(args, ai + 1): : str.slice(a, 2, str.len(a):): -> val_str
+        using sep_flag ? ai + 2 : ai + 1 -> next_ai
+        using str.starts_with(val_str, "+"): -> has_plus
+        using coreio.parse_uint_ascii(has_plus ? str.slice(val_str, 1, str.len(val_str):): : val_str): -> num
 
-    fn tail_lines_chunks(fh, chunk_sz, lring, lbuf) {
-        let chunk = self:read_next(fh, chunk_sz)
-        let n = chunk:len()
-        if n == 0 { return nil }
-        self:tail_lines_in_chunk(chunk, n, 0, lring, lbuf)
-        self:tail_lines_chunks(fh, chunk_sz, lring, lbuf)
-    }
-
-    fn tail_lines_in_chunk(chunk, n, pos, lring, lbuf) {
-        if pos >= n { return nil }
-        let nl = chunk:index_of(0x0A, pos)
-        if nl >= 0 {
-            lbuf:push_bytes(chunk:slice(pos, nl + 1))
-            ringbuf:item_push(lring, lbuf:to_bytes())
-            lbuf:clear()
-            return self:tail_lines_in_chunk(chunk, n, nl + 1, lring, lbuf)
-        }
-        lbuf:push_bytes(chunk:slice(pos, n))
-    }
-
-    fn collect_last_bytes(fh, chunk_sz, k) {
-        let bring = ringbuf:new_byte_ring(k)
-        self:tail_bytes_chunks(fh, chunk_sz, bring)
-        ringbuf:byte_to_chunks(bring)
-    }
-
-    fn tail_bytes_chunks(fh, chunk_sz, bring) {
-        let chunk = self:read_next(fh, chunk_sz)
-        if chunk:len() == 0 { return nil }
-        ringbuf:byte_push_chunk(bring, chunk)
-        self:tail_bytes_chunks(fh, chunk_sz, bring)
-    }
-}
-
-effect[IO, Env, FS, Sys] def headtail(
-    using io;
-    using env;
-    using fs;
-    using sys;
-    using coreio;
-) {
-    fn read_next(fh, sz) {
-        if fh:is_nil() { return io:read_bytes(sz): }
-        fh:read_bytes(sz)
-    }
-
-    fn drain_stdin(chunk_sz) {
-        let c = io:read_bytes(chunk_sz):
-        if c:len() == 0 { return nil }
-        self:drain_stdin(chunk_sz)
-    }
-
-    fn head_lines_chunks(fh, chunk_sz, rem) {
-        if rem <= 0 { return nil }
-        let chunk = self:read_next(fh, chunk_sz)
-        let n = chunk:len()
-        if n == 0 { return nil }
-        let rem2 = self:head_lines_in_chunk(chunk, n, 0, rem)
-        self:head_lines_chunks(fh, chunk_sz, rem2)
-    }
-
-    fn head_lines_in_chunk(chunk, n, pos, rem) {
-        if pos >= n || rem <= 0 { return rem }
-        let nl = chunk:index_of(0x0A, pos)
-        if nl >= 0 {
-            io:write_bytes(chunk:slice(pos, nl + 1)):
-            return self:head_lines_in_chunk(chunk, n, nl + 1, rem - 1)
-        }
-        io:write_bytes(chunk:slice(pos, n)):
-        rem
-    }
-
-    fn head_bytes_loop(fh, chunk_sz, rem) {
-        if rem <= 0 { return nil }
-        let want = if rem < chunk_sz { rem } else { chunk_sz }
-        let chunk = self:read_next(fh, want)
-        let n = chunk:len()
-        if n == 0 { return nil }
-        if n <= rem {
-            io:write_bytes(chunk):
-            return self:head_bytes_loop(fh, chunk_sz, rem - n)
-        }
-        io:write_bytes(chunk:slice(0, rem)):
-    }
-
-    fn tail_lines_from_loop(fh, chunk_sz, skip) {
-        let chunk = self:read_next(fh, chunk_sz)
-        let n = chunk:len()
-        if n == 0 { return nil }
-        if skip == 0 {
-            io:write_bytes(chunk):
-            return self:tail_lines_from_loop(fh, chunk_sz, 0)
-        }
-        let stp = self:skip_lines_in_chunk(chunk, n, 0, skip)
-        let pos = stp:first()
-        let skip2 = stp:second()
-        if skip2 == 0 && pos < n {
-            io:write_bytes(chunk:slice(pos, n)):
-        }
-        self:tail_lines_from_loop(fh, chunk_sz, skip2)
-    }
-
-    fn skip_lines_in_chunk(chunk, n, pos, skip) {
-        if pos >= n || skip <= 0 { return (pos, skip) }
-        let nl = chunk:index_of(0x0A, pos)
-        if nl >= 0 {
-            return self:skip_lines_in_chunk(chunk, n, nl + 1, skip - 1)
-        }
-        (n, skip)
-    }
-
-    fn tail_lines_last(fh, k) {
-        let chunk_sz = coreio:chunk_size()
-        if k == 0 {
-            if fh:is_nil() { self:drain_stdin(chunk_sz) }
-            return nil
-        }
-        let saved = run_st {
-            headtail_st:collect_last_lines(fh, chunk_sz, k)
-        }
-        self:write_bytes_list(saved, 0, saved:len())
-    }
-
-    fn tail_bytes(fh, k) {
-        let chunk_sz = coreio:chunk_size()
-        if k == 0 {
-            if fh:is_nil() { self:drain_stdin(chunk_sz) }
-            return nil
-        }
-        let chunks = run_st {
-            headtail_st:collect_last_bytes(fh, chunk_sz, k)
-        }
-        self:write_bytes_list(chunks, 0, chunks:len())
-    }
-
-    fn write_bytes_list(xs, i, n) {
-        if i >= n { return nil }
-        io:write_bytes(xs:get(i)):
-        self:write_bytes_list(xs, i + 1, n)
-    }
-
-    fn process_stream(fh, subcmd, mode, k) {
-        if subcmd == "head" {
-            if mode == "bytes" {
-                self:head_bytes_loop(fh, coreio:chunk_size(), k)
+        if ai >= argc {
+            result.ok(HeadTailCfg(subcmd, mode, k, files))
+        } else if parsing_flags && a == "--" {
+            parse_cli(args, argc, ai + 1, subcmd, mode, k, false, files):
+        } else if parsing_flags && str.len(a): > 1 && str.starts_with(a, "-"): {
+            if !sep_flag && !attach_n && !attach_c {
+                result.err("headtail: unknown flag: {a}\n")
+            } else if sep_flag && ai + 1 >= argc {
+                result.err("headtail: {a} requires an integer value\n")
+            } else if flag == "-n" {
+                if mode == "bytes" {
+                    result.err("headtail: cannot specify both -n and -c\n")
+                } else if has_plus && subcmd == "head" {
+                    result.err("headtail: head does not support -n +K\n")
+                } else if num < 0 {
+                    result.err("headtail: invalid line count: {val_str}\n")
+                } else {
+                    parse_cli(args, argc, next_ai, subcmd, has_plus ? "lines_from" : "lines", num, true, files):
+                }
             } else {
-                self:head_lines_chunks(fh, coreio:chunk_size(), k)
+                if mode == "lines" || mode == "lines_from" {
+                    result.err("headtail: cannot specify both -n and -c\n")
+                } else if num < 0 {
+                    result.err("headtail: invalid byte count: {val_str}\n")
+                } else {
+                    parse_cli(args, argc, next_ai, subcmd, "bytes", num, true, files):
+                }
             }
         } else {
-            if mode == "bytes" {
-                self:tail_bytes(fh, k)
-            } else if mode == "lines_from" {
-                let skip = if k > 1 { k - 1 } else { 0 }
-                self:tail_lines_from_loop(fh, coreio:chunk_size(), skip)
-            } else {
-                self:tail_lines_last(fh, k)
-            }
+            parse_cli(args, argc, ai + 1, subcmd, mode, k, false, list.push(files, a):):
         }
     }
 
-    fn parse_cli(args, argc, ai, subcmd, mode, k, parsing_flags, files) {
-        if ai >= argc {
-            return #{ mode = mode, k = k, files = files:to_list() }
+    def head_lines_chunk(chunk, n, pos, rem, acc) {
+        using bytes.index_of(chunk, 0x0A, pos): -> nl
+        if pos >= n || rem <= 0 {
+            (rem, acc)
+        } else if nl >= 0 {
+            head_lines_chunk(chunk, n, nl + 1, rem - 1, bytes.concat(acc, bytes.slice(chunk, pos, nl + 1):):):
+        } else {
+            (rem, bytes.concat(acc, bytes.slice(chunk, pos, n):):)
         }
-        let a = args:get(ai)
-        if parsing_flags && a == "--" {
-            return self:parse_cli(args, argc, ai + 1, subcmd, mode, k, false, files)
-        }
-        if parsing_flags && a:len() > 1 && a:starts_with("-") {
-            let parsed_flag = if a == "-n" || a == "-c" {
-                if ai + 1 >= argc {
-                    io:eprintln("headtail: {a} requires an integer value"):
-                    sys:exit(2):
-                }
-                (a, args:get(ai + 1), ai + 2)
-            } else if a:starts_with("-n") {
-                ("-n", a:slice(2, a:len()), ai + 1)
-            } else if a:starts_with("-c") {
-                ("-c", a:slice(2, a:len()), ai + 1)
-            } else {
-                io:eprintln("headtail: unknown flag: {a}"):
-                sys:exit(2):
-            }
-            let flag = parsed_flag:get(0)
-            let val_str = parsed_flag:get(1)
-            let next_ai = parsed_flag:get(2)
-            if flag == "-n" {
-                if mode == "bytes" {
-                    io:eprintln("headtail: cannot specify both -n and -c"):
-                    sys:exit(2):
-                }
-                if val_str:starts_with("+") {
-                    if subcmd == "head" {
-                        io:eprintln("headtail: head does not support -n +K"):
-                        sys:exit(2):
-                    }
-                    let v = coreio:parse_uint_ascii(val_str:slice(1, val_str:len()))
-                    if v < 0 {
-                        io:eprintln("headtail: invalid line count: {val_str}"):
-                        sys:exit(2):
-                    }
-                    return self:parse_cli(args, argc, next_ai, subcmd, "lines_from", v, true, files)
-                }
-                let v = coreio:parse_uint_ascii(val_str)
-                if v < 0 {
-                    io:eprintln("headtail: invalid line count: {val_str}"):
-                    sys:exit(2):
-                }
-                return self:parse_cli(args, argc, next_ai, subcmd, "lines", v, true, files)
-            }
-            if mode == "lines" || mode == "lines_from" {
-                io:eprintln("headtail: cannot specify both -n and -c"):
-                sys:exit(2):
-            }
-            let v = coreio:parse_uint_ascii(val_str)
-            if v < 0 {
-                io:eprintln("headtail: invalid byte count: {val_str}"):
-                sys:exit(2):
-            }
-            return self:parse_cli(args, argc, next_ai, subcmd, "bytes", v, true, files)
-        }
-        files:push(a)
-        self:parse_cli(args, argc, ai + 1, subcmd, mode, k, false, files)
     }
 
-    fn process_files(files, fi, nfiles, multi, subcmd, mode, k, printed_any, had_error) {
-        if fi >= nfiles {
-            return had_error
+    def skip_lines_chunk(chunk, n, pos, skip) {
+        using bytes.index_of(chunk, 0x0A, pos): -> nl
+        if pos >= n || skip <= 0 {
+            (pos, skip)
+        } else if nl >= 0 {
+            skip_lines_chunk(chunk, n, nl + 1, skip - 1):
+        } else {
+            (n, skip)
         }
-        let arg = files:get(fi)
-        if arg == "-" {
-            if multi {
-                if printed_any { io:print("\n"): }
-                io:println("==> standard input <=="):
-            }
-            self:process_stream(nil, subcmd, mode, k)
-            return self:process_files(files, fi + 1, nfiles, multi, subcmd, mode, k, true, had_error)
-        }
-        let res = fs:open_read(arg):
-        if res.tag == "err" {
-            io:eprintln("headtail: {arg}: {res.error}"):
-            return self:process_files(files, fi + 1, nfiles, multi, subcmd, mode, k, printed_any, true)
-        }
-        let fh = res.value
-        if multi {
-            if printed_any { io:print("\n"): }
-            io:println("==> {arg} <=="):
-        }
-        self:process_stream(fh, subcmd, mode, k)
-        fh:close()
-        self:process_files(files, fi + 1, nfiles, multi, subcmd, mode, k, true, had_error)
     }
 
-    fn : {
-        let args = env:args():
-        let argc = args:len()
-        if argc == 0 {
-            io:eprintln("headtail: missing subcommand (expected `head` or `tail`)"):
-            sys:exit(2):
+    def tail_lines_chunk(chunk, n, pos, lring, lbuf) {
+        using bytes.index_of(chunk, 0x0A, pos): -> nl
+        using nl >= 0 ? bytes.concat(lbuf, bytes.slice(chunk, pos, nl + 1):): : lbuf -> line
+        if pos >= n {
+            (lring, lbuf)
+        } else if nl >= 0 {
+            tail_lines_chunk(chunk, n, nl + 1, ringbuf.item_push(lring, line):, bytes.empty:):
+        } else {
+            (lring, bytes.concat(lbuf, bytes.slice(chunk, pos, n):):)
         }
-        let subcmd = args:get(0)
-        if subcmd != "head" && subcmd != "tail" {
-            io:eprintln("headtail: unknown subcommand: {subcmd}"):
-            sys:exit(2):
-        }
-        let cfg = run_st {
-            let fl = st:list(8):
-            self:parse_cli(args, argc, 1, subcmd, "default", 10, true, fl)
-        }
-        let files = cfg.files
-        let nfiles = files:len()
-        if nfiles == 0 {
-            self:process_stream(nil, subcmd, cfg.mode, cfg.k)
-            io:flush():
-            return nil
-        }
-        let had_error = self:process_files(files, 0, nfiles, nfiles >= 2, subcmd, cfg.mode, cfg.k, false, false)
-        io:flush():
-        if had_error {
-            sys:exit(1):
-        }
+    }
+
+    def concat_range(xs, i, end, acc) {
+        i >= end ? acc : concat_range(xs, i + 1, end, bytes.concat(acc, list.get(xs, i):):):
     }
 }
 
-entry prod headtail(io = io, env = env, fs = fs, sys = sys):
+def run_stream(fd, subcmd, mode, k, on_done) {
+    using io.chunk_size(): -> csz
+    using bytes.empty: -> empty
+
+    def close_and_done { io.close_if_open(fd, on_done): }
+
+    def drain_stdin {
+        def on_chunk(chunk) {
+            bytes.len(chunk): == 0 ? on_done: : drain_stdin:
+        }
+        host.read_stdin(csz, on_chunk)
+    }
+
+    // 1) head -n K
+    def head_lines(rem) {
+        def on_chunk(chunk) {
+            using headtail_pure.head_lines_chunk(chunk, bytes.len(chunk):, 0, rem, empty): -> res
+            using tuple.first(res): -> rem2
+            using tuple.second(res): -> out
+            using rem2 <= 0 ? close_and_done : head_lines(rem2) -> next_node
+            if bytes.len(chunk): == 0 {
+                close_and_done:
+            } else {
+                bytes.is_empty(out): ? io.run_next(next_node): : host.write_stdout(out, next_node)
+            }
+        }
+        rem <= 0 ? close_and_done: : host.read_source(fd, csz, on_chunk):
+    }
+
+    // 2) head -c K
+    def head_bytes(rem) {
+        using rem < csz ? rem : csz -> want
+        def on_chunk(chunk) {
+            using bytes.len(chunk): -> cn
+            if cn == 0 {
+                close_and_done:
+            } else if cn <= rem {
+                host.write_stdout(chunk, rem - cn <= 0 ? close_and_done : head_bytes(rem - cn))
+            } else {
+                host.write_stdout(bytes.slice(chunk, 0, rem):, close_and_done)
+            }
+        }
+        rem <= 0 ? close_and_done: : host.read_source(fd, want, on_chunk):
+    }
+
+    // 3) tail -n +K
+    def tail_from(skip) {
+        def on_chunk(chunk) {
+            using bytes.len(chunk): -> n
+            using headtail_pure.skip_lines_chunk(chunk, n, 0, skip): -> stp
+            using tuple.first(stp): -> pos
+            using tuple.second(stp): -> skip2
+            if n == 0 {
+                close_and_done:
+            } else if skip == 0 {
+                host.write_stdout(chunk, tail_from(0))
+            } else if skip2 == 0 && pos < n {
+                host.write_stdout(bytes.slice(chunk, pos, n):, tail_from(0))
+            } else {
+                tail_from(skip2):
+            }
+        }
+        host.read_source(fd, csz, on_chunk):
+    }
+
+    // 4) tail -n K
+    def tail_lines {
+        def on_chunk(st, chunk) {
+            io.next(headtail_pure.tail_lines_chunk(chunk, bytes.len(chunk):, 0, tuple.first(st):, tuple.second(st):):)
+        }
+        def on_eof(st) {
+            using tuple.first(st): -> lring
+            using tuple.second(st): -> lbuf
+            using bytes.len(lbuf): > 0 ? ringbuf.item_push(lring, lbuf): : lring -> fin_ring
+            using ringbuf.item_to_list(fin_ring): -> saved
+            def fmt_batch(s, e) {
+                headtail_pure.concat_range(saved, s, e, empty):
+            }
+            io.write_batches(list.len(saved):, 512, fmt_batch, on_done):
+        }
+        if k == 0 {
+            is_nil(fd): ? drain_stdin: : close_and_done:
+        } else {
+            io.fold_chunks(fd, csz, (ringbuf.new_item_ring(k):, empty), on_chunk, on_eof):
+        }
+    }
+
+    // 5) tail -c K
+    def tail_bytes {
+        def on_chunk(bring, chunk) {
+            io.next(ringbuf.byte_push_chunk(bring, chunk):)
+        }
+        def on_eof(bring) {
+            using ringbuf.byte_to_bytes(bring): -> out
+            bytes.is_empty(out): ? on_done: : host.write_stdout(out, on_done)
+        }
+        if k == 0 {
+            is_nil(fd): ? drain_stdin: : close_and_done:
+        } else {
+            io.fold_chunks(fd, csz, ringbuf.new_byte_ring(k):, on_chunk, on_eof):
+        }
+    }
+
+    if subcmd == "head" {
+        mode == "bytes" ? head_bytes(k): : head_lines(k):
+    } else if mode == "bytes" {
+        tail_bytes:
+    } else if mode == "lines_from" {
+        tail_from(k > 1 ? k - 1 : 0):
+    } else {
+        tail_lines:
+    }
+}
+
+def run_headtail(cfg) {
+    using cfg.files -> files
+    using list.len(files): -> nfiles
+    using nfiles >= 2 -> multi
+
+    def finish_all(had_error) {
+        host.flush(had_error ? host.exit(1) : host.done())
+    }
+
+    def process_files(fi, printed_any, had_error) {
+        using list.get(files, fi): -> arg
+        using printed_any ? "\n" : "" -> sep
+
+        def next_ok { process_files(fi + 1, true, had_error): }
+        def next_err { process_files(fi + 1, printed_any, true): }
+
+        def start_fd(fd, label) {
+            using run_stream(fd, cfg.subcmd, cfg.mode, cfg.k, next_ok) -> stream_node
+            multi
+                ? host.write_stdout("{sep}==> {label} <==\n", stream_node)
+                : stream_node:
+        }
+
+        def on_opened(res) {
+            is(res, result.err):
+                ? host.write_stderr("headtail: {arg}: {res.error}\n", next_err)
+                : start_fd(res.value, arg):
+        }
+
+        if fi >= nfiles {
+            finish_all(had_error):
+        } else if arg == "-" {
+            start_fd(nil, "standard input"):
+        } else {
+            host.open_read(arg, on_opened)
+        }
+    }
+
+    nfiles == 0
+        ? run_stream(nil, cfg.subcmd, cfg.mode, cfg.k, finish_all(false)):
+        : process_files(0, false, false):
+}
+
+def on_args(args) {
+    using list.len(args): -> argc
+    using list.get(args, 0): -> subcmd
+    using headtail_pure.parse_cli(args, argc, 1, subcmd, "default", 10, true, []): -> res
+    if argc == 0 {
+        io.fail(2, "headtail: missing subcommand (expected `head` or `tail`)\n"):
+    } else if subcmd != "head" && subcmd != "tail" {
+        io.fail(2, "headtail: unknown subcommand: {subcmd}\n"):
+    } else if is(res, result.err): {
+        io.fail(2, res.error):
+    } else {
+        run_headtail(res.value):
+    }
+}
+
+entry prod io.with_args(on_args):

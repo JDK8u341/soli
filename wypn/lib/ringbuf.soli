@@ -1,98 +1,60 @@
-// ringbuf — Bounded circular queues for items and raw bytes (#04).
-// First-class `effect[ST]` data structures (zero global singletons, zero IO/State effects!).
+// ringbuf — Pure persistent circular queues for items and raw bytes (#04).
+// ItemRing uses persistent 16-way Vector Trie; ByteRing uses O(1) two-generation Rope Bytes (<= 2*cap RSS).
 
-effect[ST] def ringbuf(
-    using st;
-) {
-    // --- Item Ring ---
-    fn new_item_ring(k) {
-        let slots = if k > 0 { st:list_filled(k, nil): } else { nil }
-        #{
-            cap = k,
-            slots = slots,
-            head = st:ref(0):,
-            count = st:ref(0):
-        }
-    }
+def ringbuf {
+    // --- Persistent Item Ring ---
+    def ItemRing(cap, slots = cap > 0 ? list.filled(cap, nil): : [], head = 0, count = 0)
 
-    fn item_push(r, item) {
-        let cap_n = r.cap
-        if cap_n <= 0 { return nil }
-        let h = r.head:get()
-        let c = r.count:get()
-        if c < cap_n {
-            r.slots:set((h + c) % cap_n, item)
-            r.count:set(c + 1)
+    def new_item_ring(k) { ItemRing(k) }
+
+    def item_push(r, item) {
+        if r.cap <= 0 {
+            r
+        } else if r.count < r.cap {
+            r(slots = list.set(r.slots, (r.head + r.count) % r.cap, item):, count = r.count + 1)
         } else {
-            r.slots:set(h, item)
-            r.head:set((h + 1) % cap_n)
+            r(slots = list.set(r.slots, r.head, item):, head = (r.head + 1) % r.cap)
         }
     }
 
-    fn item_to_list(r) {
-        let total = r.count:get()
-        let out = st:list(total):
-        self:collect_items(r, r.head:get(), r.cap, 0, total, out)
+    def collect_items(slots, head_i, cap_n, i, total, out) {
+        i >= total
+            ? out
+            : collect_items(slots, head_i, cap_n, i + 1, total, list.push(out, list.get(slots, (head_i + i) % cap_n):):):
     }
 
-    fn collect_items(r, head_i, cap_n, i, total, out) {
-        if i >= total { return out:to_list() }
-        out:push(r.slots:get((head_i + i) % cap_n))
-        self:collect_items(r, head_i, cap_n, i + 1, total, out)
+    def item_to_list(r) {
+        r.count == 0 ? [] : collect_items(r.slots, r.head, r.cap, 0, r.count, []):
     }
 
-    // --- Byte Ring ---
-    fn new_byte_ring(k) {
-        let data = if k > 0 {
-            let b = st:bytes(k):
-            b:fill(0, k)
-            b
+    // --- Pure O(1)-per-chunk Two-Generation Byte Ring (bounded <= 2*cap bytes in memory) ---
+    def ByteRing(cap, prev = bytes.empty:, cur = bytes.empty:)
+
+    def new_byte_ring(k) { ByteRing(k) }
+
+    def byte_push_chunk(r, chunk) {
+        using bytes.len(chunk): -> n
+        using r.cap -> cap_n
+        if n == 0 || cap_n <= 0 {
+            r
+        } else if n >= cap_n {
+            ByteRing(cap_n, bytes.empty:, bytes.slice(chunk, n - cap_n, n):)
+        } else if bytes.len(r.cur): + n <= cap_n {
+            ByteRing(cap_n, r.prev, bytes.concat(r.cur, chunk):)
         } else {
-            nil
-        }
-        #{
-            cap = k,
-            data = data,
-            wpos = st:ref(0):,
-            seen = st:ref(0):
+            ByteRing(cap_n, r.cur, chunk)
         }
     }
 
-    fn byte_push_chunk(r, chunk) {
-        let n = chunk:len()
-        let cap_n = r.cap
-        if n == 0 || cap_n <= 0 { return nil }
-        r.seen:set(r.seen:get() + n)
-        if n >= cap_n {
-            r.data:copy_from(0, chunk, n - cap_n, cap_n)
-            r.wpos:set(0)
-            return nil
+    def byte_to_bytes(r) {
+        using bytes.concat(r.prev, r.cur): -> all
+        using bytes.len(all): -> total
+        if r.cap <= 0 || total == 0 {
+            bytes.empty:
+        } else if total <= r.cap {
+            all
+        } else {
+            bytes.slice(all, total - r.cap, total):
         }
-        let wp = r.wpos:get()
-        let space = cap_n - wp
-        let first = if n < space { n } else { space }
-        r.data:copy_from(wp, chunk, 0, first)
-        let rem = n - first
-        if rem > 0 {
-            r.data:copy_from(0, chunk, first, rem)
-        }
-        r.wpos:set((wp + n) % cap_n)
-    }
-
-    // Freeze byte ring contents into an immutable List of 0..2 Bytes chunks in chronological order.
-    fn byte_to_chunks(r) {
-        let cap_n = r.cap
-        let seen = r.seen:get()
-        if cap_n <= 0 || seen == 0 {
-            return []
-        }
-        if seen < cap_n {
-            return [r.data:slice(0, seen)]
-        }
-        let wp = r.wpos:get()
-        if wp == 0 {
-            return [r.data:slice(0, cap_n)]
-        }
-        [r.data:slice(wp, cap_n), r.data:slice(0, wp)]
     }
 }

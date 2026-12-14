@@ -1,41 +1,23 @@
 // Challenge #02: Strict RFC 3629 UTF-8 Validator & Sanitizer (`utf8check`)
-// Pure `utf8x` DFA state transitions driven by thin `effect[IO, Sys]` TCO streaming loop.
-import "../lib/coreio.soli"
+// Idiomatic 7-keyword Pure Soli: pure `utf8x` DFA + `std/io.fold_chunks`.
 import "../lib/utf8x.soli"
 
-effect[IO, Sys] def utf8check(
-    using io;
-    using sys;
-    using coreio;
-    using utf8x;
-) {
-    fn loop(chunk_sz, s) {
-        let chunk = io:read_bytes(chunk_sz):
-        if chunk:len() == 0 {
-            return s
-        }
-        let step = utf8x:feed_chunk(s, chunk)
-        let out = step:second()
-        if out:len() > 0 {
-            io:write_bytes(out):
-        }
-        self:loop(chunk_sz, step:first())
-    }
-
-    fn : {
-        let s1 = self:loop(coreio:chunk_size(), utf8x:init_state())
-        let fin = utf8x:finish(s1)
-        let s_end = fin:first()
-        let tail = fin:second()
-        if tail:len() > 0 {
-            io:write_bytes(tail):
-        }
-        io:flush():
-        io:eprintln("bytes={s_end.bytes} chars={s_end.chars} lines={s_end.lines} invalid={s_end.invalid}"):
-        if s_end.invalid > 0 {
-            sys:exit(1):
-        }
-    }
+def on_chunk(s, chunk) {
+    using utf8x.feed_chunk(s, chunk): -> res
+    io.write(tuple.second(res):, tuple.first(res):)
 }
 
-entry prod utf8check(io = io, sys = sys):
+def on_eof(s) {
+    using utf8x.finish(s): -> fin
+    using tuple.first(fin): -> s_end
+    using tuple.second(fin): -> tail
+    using host.write_stderr(
+        "bytes={s_end.bytes} chars={s_end.chars} lines={s_end.lines} invalid={s_end.invalid}\n",
+        s_end.invalid > 0 ? host.exit(1) : host.done()
+    ) -> report_cmd
+    bytes.is_empty(tail):
+        ? host.flush(report_cmd)
+        : host.write_stdout(tail, host.flush(report_cmd))
+}
+
+entry prod io.fold_chunks(nil, io.chunk_size():, utf8x.init_state():, on_chunk, on_eof):

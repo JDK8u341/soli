@@ -1,265 +1,200 @@
-// sortx — Clean-room worst-case O(n log n) bottom-up iterative stable Merge Sort (#06).
-// 100% PURE public API (`def sortx`) backed by locally discharged `run_st` + native TCO!
+// sortx — Clean-room worst-case O(n log n) pure bottom-up iterative stable Merge Sort (#06 & #09).
+// Uses sequential `list.push` on persistent 16-way Vector Trie (amortized O(1) per write, zero mutation).
 
-effect[ST] def sortx_st(
-    using st;
-) {
-    fn cmp_multi(a, b, dirs, nkeys, d) {
-        if d >= nkeys { return 0 }
-        let av = a:get(d)
-        let bv = b:get(d)
-        if av != bv {
-            if dirs:get(d) {
-                if av > bv { return -1 }
-                return 1
-            }
-            if av < bv { return -1 }
-            return 1
-        }
-        self:cmp_multi(a, b, dirs, nkeys, d + 1)
-    }
-
-    // --- Single-key merge helpers ---
-    fn merge1_asc(sk, sv, dk, dv, i, mid, j, right, k) {
-        if i < mid && j < right {
-            let ak = sk:get(i)
-            let bk = sk:get(j)
-            if ak <= bk {
-                dk:set(k, ak)
-                dv:set(k, sv:get(i))
-                return self:merge1_asc(sk, sv, dk, dv, i + 1, mid, j, right, k + 1)
-            }
-            dk:set(k, bk)
-            dv:set(k, sv:get(j))
-            return self:merge1_asc(sk, sv, dk, dv, i, mid, j + 1, right, k + 1)
-        }
-        self:copy_tail_pairs(sk, sv, dk, dv, i, mid, j, right, k)
-    }
-
-    fn merge1_desc(sk, sv, dk, dv, i, mid, j, right, k) {
-        if i < mid && j < right {
-            let ak = sk:get(i)
-            let bk = sk:get(j)
-            if ak >= bk {
-                dk:set(k, ak)
-                dv:set(k, sv:get(i))
-                return self:merge1_desc(sk, sv, dk, dv, i + 1, mid, j, right, k + 1)
-            }
-            dk:set(k, bk)
-            dv:set(k, sv:get(j))
-            return self:merge1_desc(sk, sv, dk, dv, i, mid, j + 1, right, k + 1)
-        }
-        self:copy_tail_pairs(sk, sv, dk, dv, i, mid, j, right, k)
-    }
-
-    // --- 2-key merge helper ---
-    fn merge2(sk, sv, dk, dv, i, mid, j, right, k, rev0, rev1) {
-        if i < mid && j < right {
-            let ak = sk:get(i)
-            let bk = sk:get(j)
-            let a0 = ak:first()
-            let b0 = bk:first()
-            let take_left = if a0 != b0 {
-                if rev0 { a0 > b0 } else { a0 < b0 }
-            } else {
-                let a1 = ak:second()
-                let b1 = bk:second()
-                if rev1 { a1 >= b1 } else { a1 <= b1 }
-            }
-            if take_left {
-                dk:set(k, ak)
-                dv:set(k, sv:get(i))
-                return self:merge2(sk, sv, dk, dv, i + 1, mid, j, right, k + 1, rev0, rev1)
-            }
-            dk:set(k, bk)
-            dv:set(k, sv:get(j))
-            return self:merge2(sk, sv, dk, dv, i, mid, j + 1, right, k + 1, rev0, rev1)
-        }
-        self:copy_tail_pairs(sk, sv, dk, dv, i, mid, j, right, k)
-    }
-
-    // --- General N-key merge helper ---
-    fn mergeN(sk, sv, dk, dv, i, mid, j, right, k, dirs, nkeys) {
-        if i < mid && j < right {
-            let ak = sk:get(i)
-            let bk = sk:get(j)
-            if self:cmp_multi(ak, bk, dirs, nkeys, 0) <= 0 {
-                dk:set(k, ak)
-                dv:set(k, sv:get(i))
-                return self:mergeN(sk, sv, dk, dv, i + 1, mid, j, right, k + 1, dirs, nkeys)
-            }
-            dk:set(k, bk)
-            dv:set(k, sv:get(j))
-            return self:mergeN(sk, sv, dk, dv, i, mid, j + 1, right, k + 1, dirs, nkeys)
-        }
-        self:copy_tail_pairs(sk, sv, dk, dv, i, mid, j, right, k)
-    }
-
-    fn copy_tail_pairs(sk, sv, dk, dv, i, mid, j, right, k) {
-        if i < mid {
-            dk:set(k, sk:get(i))
-            dv:set(k, sv:get(i))
-            return self:copy_tail_pairs(sk, sv, dk, dv, i + 1, mid, j, right, k + 1)
-        }
-        if j < right {
-            dk:set(k, sk:get(j))
-            dv:set(k, sv:get(j))
-            return self:copy_tail_pairs(sk, sv, dk, dv, i, mid, j + 1, right, k + 1)
-        }
-        nil
-    }
-
-    fn pass_pairs(sk, sv, dk, dv, n, width, left, nkeys, dirs, rev0, rev1) {
-        if left >= n { return nil }
-        let m0 = left + width
-        let mid = if m0 > n { n } else { m0 }
-        let r0 = left + width + width
-        let right = if r0 > n { n } else { r0 }
-        if nkeys == 1 {
-            if !rev0 {
-                self:merge1_asc(sk, sv, dk, dv, left, mid, mid, right, left)
-            } else {
-                self:merge1_desc(sk, sv, dk, dv, left, mid, mid, right, left)
-            }
-        } else if nkeys == 2 {
-            self:merge2(sk, sv, dk, dv, left, mid, mid, right, left, rev0, rev1)
-        } else {
-            self:mergeN(sk, sv, dk, dv, left, mid, mid, right, left, dirs, nkeys)
-        }
-        self:pass_pairs(sk, sv, dk, dv, n, width, right, nkeys, dirs, rev0, rev1)
-    }
-
-    fn outer_pairs(sk, sv, dk, dv, n, width, nkeys, dirs, rev0, rev1) {
-        if width >= n { return (sk, sv) }
-        self:pass_pairs(sk, sv, dk, dv, n, width, 0, nkeys, dirs, rev0, rev1)
-        self:outer_pairs(dk, dv, sk, sv, n, width << 1, nkeys, dirs, rev0, rev1)
-    }
-
-    fn merge_sort_pairs_mut(keys, vals, dirs) {
-        let n = keys:len()
-        if n <= 1 { return (keys, vals) }
-        let nkeys = dirs:len()
-        let rev0 = dirs:get(0)
-        let rev1 = if nkeys >= 2 { dirs:get(1) } else { false }
-        let dk = st:list_filled(n, nil):
-        let dv = st:list_filled(n, nil):
-        self:outer_pairs(keys, vals, dk, dv, n, 1, nkeys, dirs, rev0, rev1)
-    }
-
-    // --- Single-array ascending merge sort (for #09 statcalc quantiles) ---
-    fn merge_vals(src, dst, i, mid, j, right, k) {
-        if i < mid && j < right {
-            let a = src:get(i)
-            let b = src:get(j)
-            if a <= b {
-                dst:set(k, a)
-                return self:merge_vals(src, dst, i + 1, mid, j, right, k + 1)
-            }
-            dst:set(k, b)
-            return self:merge_vals(src, dst, i, mid, j + 1, right, k + 1)
-        }
-        self:copy_tail_vals(src, dst, i, mid, j, right, k)
-    }
-
-    fn copy_tail_vals(src, dst, i, mid, j, right, k) {
-        if i < mid {
-            dst:set(k, src:get(i))
-            return self:copy_tail_vals(src, dst, i + 1, mid, j, right, k + 1)
-        }
-        if j < right {
-            dst:set(k, src:get(j))
-            return self:copy_tail_vals(src, dst, i, mid, j + 1, right, k + 1)
-        }
-        nil
-    }
-
-    fn pass_vals(src, dst, n, width, left) {
-        if left >= n { return nil }
-        let m0 = left + width
-        let mid = if m0 > n { n } else { m0 }
-        let r0 = left + width + width
-        let right = if r0 > n { n } else { r0 }
-        self:merge_vals(src, dst, left, mid, mid, right, left)
-        self:pass_vals(src, dst, n, width, right)
-    }
-
-    fn outer_vals(src, dst, n, width) {
-        if width >= n { return src }
-        self:pass_vals(src, dst, n, width, 0)
-        self:outer_vals(dst, src, n, width << 1)
-    }
-
-    fn merge_sort_values_mut(items) {
-        let n = items:len()
-        if n <= 1 { return items }
-        let dst = st:list_filled(n, nil):
-        self:outer_vals(items, dst, n, 1)
-    }
-}
-
-// 100% PURE public sortx interface (zero effects!)
 def sortx {
-    fn cmp_multi(a, b, dirs, nkeys, d) {
-        if d >= nkeys { return 0 }
-        let av = a:get(d)
-        let bv = b:get(d)
-        if av != bv {
-            if dirs:get(d) {
-                if av > bv { return -1 }
-                return 1
-            }
-            if av < bv { return -1 }
-            return 1
-        }
-        self:cmp_multi(a, b, dirs, nkeys, d + 1)
-    }
-
-    // Pure sortedness checker over any List or MutList-compatible sequence.
-    // Returns 0 if sorted, or 1-based line number of first disorder.
-    fn check_sorted(keys, dirs, strict_unique) {
-        let n = keys:len()
-        if n <= 1 { return 0 }
-        let nkeys = dirs:len()
-        let single = nkeys == 1
-        let rev0 = if single { dirs:get(0) } else { false }
-        self:check_step(keys, 1, n, dirs, nkeys, single, rev0, strict_unique)
-    }
-
-    fn check_step(keys, i, n, dirs, nkeys, single, rev0, strict_unique) {
-        if i >= n { return 0 }
-        let prev = keys:get(i - 1)
-        let cur = keys:get(i)
-        let bad = if single {
-            if strict_unique {
-                if rev0 { !(prev > cur) } else { !(prev < cur) }
-            } else {
-                if rev0 { !(prev >= cur) } else { !(prev <= cur) }
-            }
+    def cmp_multi(a, b, dirs, nkeys, d) {
+        using list.get(a, d): -> av
+        using list.get(b, d): -> bv
+        if d >= nkeys {
+            0
+        } else if av != bv {
+            list.get(dirs, d): ? (av > bv ? -1 : 1) : (av < bv ? -1 : 1)
         } else {
-            let c = self:cmp_multi(prev, cur, dirs, nkeys, 0)
-            if strict_unique { !(c < 0) } else { !(c <= 0) }
-        }
-        if bad { return i + 1 }
-        self:check_step(keys, i + 1, n, dirs, nkeys, single, rev0, strict_unique)
-    }
-
-    // Pure stable merge sort over immutable List -> returns sorted immutable List.
-    fn merge_sort_values(items) {
-        if items:len() <= 1 { return items }
-        run_st {
-            let ml = st:list_from(items):
-            sortx_st:merge_sort_values_mut(ml):to_list()
+            cmp_multi(a, b, dirs, nkeys, d + 1):
         }
     }
 
-    // Pure stable merge sort over parallel immutable Lists -> returns `(sorted_keys, sorted_vals)`.
-    fn merge_sort_pairs(keys, vals, dirs) {
-        if keys:len() <= 1 { return (keys, vals) }
-        run_st {
-            let mk = st:list_from(keys):
-            let mv = st:list_from(vals):
-            let res = sortx_st:merge_sort_pairs_mut(mk, mv, dirs)
-            (res:first():to_list(), res:second():to_list())
+    def pair_ordered2(prev, cur, rev0, rev1, strict_unique) {
+        using tuple.first(prev): -> a0
+        using tuple.first(cur): -> b0
+        using tuple.second(prev): -> a1
+        using tuple.second(cur): -> b1
+        if a0 != b0 {
+            rev0 ? a0 > b0 : a0 < b0
+        } else {
+            strict_unique ? (rev1 ? a1 > b1 : a1 < b1) : (rev1 ? a1 >= b1 : a1 <= b1)
         }
+    }
+
+    // Compare two keys for streaming online disorder check (`pair_ordered(prev, cur, ...)`).
+    def pair_ordered(prev, cur, dirs, nkeys, single, rev0, strict_unique) {
+        if single {
+            strict_unique ? (rev0 ? prev > cur : prev < cur) : (rev0 ? prev >= cur : prev <= cur)
+        } else if nkeys == 2 {
+            pair_ordered2(prev, cur, rev0, list.get(dirs, 1):, strict_unique):
+        } else {
+            strict_unique
+                ? cmp_multi(prev, cur, dirs, nkeys, 0): < 0
+                : cmp_multi(prev, cur, dirs, nkeys, 0): <= 0
+        }
+    }
+
+    // Check sortedness over a persistent List of keys. Returns 0 if sorted, else 1-based disorder line.
+    def check_step(keys, i, n, dirs, nkeys, single, rev0, strict_unique) {
+        using list.get(keys, i - 1): -> prev
+        using list.get(keys, i): -> cur
+        using !pair_ordered(prev, cur, dirs, nkeys, single, rev0, strict_unique): -> bad
+        if i >= n { 0 }
+        else if bad { i + 1 }
+        else { check_step(keys, i + 1, n, dirs, nkeys, single, rev0, strict_unique): }
+    }
+
+    def check_sorted(keys, dirs, strict_unique) {
+        list.len(keys): <= 1
+            ? 0
+            : check_step(keys, 1, list.len(keys):, dirs, list.len(dirs):, list.len(dirs): == 1, list.get(dirs, 0):, strict_unique):
+    }
+
+    // --- Pure stable merge sort over parallel Lists `(keys, vals)` ---
+    // Keep `(n, dirs)` context separate from `(keys, vals)` so `outer` never pins unsorted inputs.
+    def sort_pairs_ctx(n, dirs) {
+        using list.len(dirs): -> nkeys
+        using list.get(dirs, 0): -> rev0
+        using nkeys >= 2 ? list.get(dirs, 1): : false -> rev1
+
+        def copy_tail(sk, sv, dk, dv, i, mid, j, right) {
+            if i < mid {
+                copy_tail(sk, sv, list.push(dk, list.get(sk, i):):, list.push(dv, list.get(sv, i):):, i + 1, mid, j, right):
+            } else if j < right {
+                copy_tail(sk, sv, list.push(dk, list.get(sk, j):):, list.push(dv, list.get(sv, j):):, i, mid, j + 1, right):
+            } else {
+                (dk, dv)
+            }
+        }
+
+        def merge1_asc(sk, sv, dk, dv, i, mid, j, right) {
+            using list.get(sk, i): -> ak
+            using list.get(sk, j): -> bk
+            if i < mid && j < right {
+                ak <= bk
+                    ? merge1_asc(sk, sv, list.push(dk, ak):, list.push(dv, list.get(sv, i):):, i + 1, mid, j, right):
+                    : merge1_asc(sk, sv, list.push(dk, bk):, list.push(dv, list.get(sv, j):):, i, mid, j + 1, right):
+            } else {
+                copy_tail(sk, sv, dk, dv, i, mid, j, right):
+            }
+        }
+
+        def merge1_desc(sk, sv, dk, dv, i, mid, j, right) {
+            using list.get(sk, i): -> ak
+            using list.get(sk, j): -> bk
+            if i < mid && j < right {
+                ak >= bk
+                    ? merge1_desc(sk, sv, list.push(dk, ak):, list.push(dv, list.get(sv, i):):, i + 1, mid, j, right):
+                    : merge1_desc(sk, sv, list.push(dk, bk):, list.push(dv, list.get(sv, j):):, i, mid, j + 1, right):
+            } else {
+                copy_tail(sk, sv, dk, dv, i, mid, j, right):
+            }
+        }
+
+        def merge2(sk, sv, dk, dv, i, mid, j, right) {
+            using list.get(sk, i): -> ak
+            using list.get(sk, j): -> bk
+            using tuple.first(ak): -> a0
+            using tuple.first(bk): -> b0
+            using a0 != b0
+                ? (rev0 ? a0 > b0 : a0 < b0)
+                : (rev1 ? tuple.second(ak): >= tuple.second(bk): : tuple.second(ak): <= tuple.second(bk):) -> take_left
+            if i < mid && j < right {
+                take_left
+                    ? merge2(sk, sv, list.push(dk, ak):, list.push(dv, list.get(sv, i):):, i + 1, mid, j, right):
+                    : merge2(sk, sv, list.push(dk, bk):, list.push(dv, list.get(sv, j):):, i, mid, j + 1, right):
+            } else {
+                copy_tail(sk, sv, dk, dv, i, mid, j, right):
+            }
+        }
+
+        def mergeN(sk, sv, dk, dv, i, mid, j, right) {
+            using list.get(sk, i): -> ak
+            using list.get(sk, j): -> bk
+            if i < mid && j < right {
+                sortx.cmp_multi(ak, bk, dirs, nkeys, 0): <= 0
+                    ? mergeN(sk, sv, list.push(dk, ak):, list.push(dv, list.get(sv, i):):, i + 1, mid, j, right):
+                    : mergeN(sk, sv, list.push(dk, bk):, list.push(dv, list.get(sv, j):):, i, mid, j + 1, right):
+            } else {
+                copy_tail(sk, sv, dk, dv, i, mid, j, right):
+            }
+        }
+
+        def pass(sk, sv, dk, dv, width, left) {
+            using left + width > n ? n : left + width -> mid
+            using left + width + width > n ? n : left + width + width -> right
+            using nkeys == 1
+                ? (!rev0 ? merge1_asc(sk, sv, dk, dv, left, mid, mid, right): : merge1_desc(sk, sv, dk, dv, left, mid, mid, right):)
+                : (nkeys == 2
+                    ? merge2(sk, sv, dk, dv, left, mid, mid, right):
+                    : mergeN(sk, sv, dk, dv, left, mid, mid, right):) -> next_pair
+            left >= n
+                ? (dk, dv)
+                : pass(sk, sv, tuple.first(next_pair):, tuple.second(next_pair):, width, right):
+        }
+
+        def outer(sk, sv, width) {
+            using pass(sk, sv, [], [], width, 0): -> next_pair
+            width >= n ? (sk, sv) : outer(tuple.first(next_pair):, tuple.second(next_pair):, width << 1):
+        }
+
+        def outer_then(sk, sv, width, on_done) {
+            using pass(sk, sv, [], [], width, 0): -> next_pair
+            width >= n ? on_done(sk, sv): : outer_then(tuple.first(next_pair):, tuple.second(next_pair):, width << 1, on_done):
+        }
+    }
+
+    def merge_sort_pairs(keys, vals, dirs) {
+        list.len(keys): <= 1 ? (keys, vals) : sort_pairs_ctx(list.len(keys):, dirs).outer(keys, vals, 1):
+    }
+
+    def sort_pairs_then(keys, vals, dirs, on_done) {
+        list.len(keys): <= 1 ? on_done(keys, vals): : sort_pairs_ctx(list.len(keys):, dirs).outer_then(keys, vals, 1, on_done):
+    }
+
+    // --- Pure ascending merge sort over a single List (reused by #09 statcalc) ---
+    def merge_sort_values(items) {
+        using list.len(items): -> n
+
+        def copy_tail(src, dst, i, mid, j, right) {
+            if i < mid {
+                copy_tail(src, list.push(dst, list.get(src, i):):, i + 1, mid, j, right):
+            } else if j < right {
+                copy_tail(src, list.push(dst, list.get(src, j):):, i, mid, j + 1, right):
+            } else {
+                dst
+            }
+        }
+
+        def merge_vals(src, dst, i, mid, j, right) {
+            using list.get(src, i): -> a
+            using list.get(src, j): -> b
+            if i < mid && j < right {
+                a <= b
+                    ? merge_vals(src, list.push(dst, a):, i + 1, mid, j, right):
+                    : merge_vals(src, list.push(dst, b):, i, mid, j + 1, right):
+            } else {
+                copy_tail(src, dst, i, mid, j, right):
+            }
+        }
+
+        def pass(src, dst, width, left) {
+            using left + width > n ? n : left + width -> mid
+            using left + width + width > n ? n : left + width + width -> right
+            left >= n
+                ? dst
+                : pass(src, merge_vals(src, dst, left, mid, mid, right):, width, right):
+        }
+
+        def outer(src, width) {
+            width >= n ? src : outer(pass(src, [], width, 0):, width << 1):
+        }
+
+        n <= 1 ? items : outer(items, 1):
     }
 }
