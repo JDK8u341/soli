@@ -284,17 +284,16 @@ func TestStringInterpolationPreserved(t *testing.T) {
 	}
 }
 
-func TestNestedNamedCallAndBracesInInterpolation(t *testing.T) {
-	src := `"val={if true { pt(x = 1e2).x } else { 0 }}"`
+func TestNestedNamedCallAndTernaryInInterpolation(t *testing.T) {
+	src := `"val={true ? pt(x = 1e2).x : 0}"`
 	toks, err := lexer.Tokenize(src)
 	if err != nil {
 		t.Fatalf("Tokenize error: %v", err)
 	}
 	wantTypes := []token.Type{
 		token.STR_HEAD,
-		token.IF,
 		token.TRUE,
-		token.LBRACE,
+		token.QUESTION,
 		token.IDENT,
 		token.LPAREN,
 		token.IDENT,
@@ -303,11 +302,8 @@ func TestNestedNamedCallAndBracesInInterpolation(t *testing.T) {
 		token.RPAREN,
 		token.DOT,
 		token.IDENT,
-		token.RBRACE,
-		token.ELSE,
-		token.LBRACE,
+		token.COLON,
 		token.INT,
-		token.RBRACE,
 		token.STR_TAIL,
 		token.EOF,
 	}

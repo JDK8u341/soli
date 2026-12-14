@@ -1,5 +1,5 @@
 // tapx_parser — Pure streaming indentation-stack hierarchical TAP v14 parser & aggregator (#10, module 2/3).
-// Idiomatic 7-keyword Pure Soli: `def Agg` + `def Frame` + `def FileState` (zero mutation, zero DOM retention!).
+// Idiomatic 5-keyword Pure Soli: `def Agg` + `def Frame` + `def FileState` (zero mutation, zero DOM retention!).
 
 def tap_parser {
     def Agg(
@@ -58,17 +58,15 @@ def tap_parser {
     }
 
     def apply_point(agg, is_ok, dir) {
-        if dir == 1 {
-            agg(total = agg.total + 1, skipped = agg.skipped + 1)
-        } else if dir == 2 {
+        dir == 1 ? agg(total = agg.total + 1, skipped = agg.skipped + 1) :
+        dir == 2 ? (
             is_ok
                 ? agg(total = agg.total + 1, todo_pass = agg.todo_pass + 1)
                 : agg(total = agg.total + 1, todo_fail = agg.todo_fail + 1)
-        } else {
-            is_ok
-                ? agg(total = agg.total + 1, passed = agg.passed + 1)
-                : agg(total = agg.total + 1, failed = agg.failed + 1)
-        }
+        ) :
+        is_ok
+            ? agg(total = agg.total + 1, passed = agg.passed + 1)
+            : agg(total = agg.total + 1, failed = agg.failed + 1)
     }
 
     def process_line_after_yaml(agg, frames, seen_top, line, indent, n) {
@@ -97,23 +95,23 @@ def tap_parser {
         using top_f.seen + 1 -> next_seen
         using top_f.valid && !top_f.plan_at_end && (p2 == -1 || p2 == next_seen) -> pt_valid
 
-        if indent == top_f0.depth * 4 + 2 && tapx_lex.is_triple_char(line, indent, n, 0x2D): {
-            (agg, list.set(frames, top_idx0, top_f0(in_yaml = true, valid = top_f0.seen == 0 ? false : top_f0.valid)):, seen_top, false)
-        } else if (indent % 4) != 0 {
+        indent == top_f0.depth * 4 + 2 && tapx_lex.is_triple_char(line, indent, n, 0x2D): ? (agg, list.set(frames, top_idx0, top_f0(in_yaml = true, valid = top_f0.seen == 0 ? false : top_f0.valid)):, seen_top, false) :
+        (indent % 4) != 0 ? (
             (
                 agg,
                 bytes.get(line, indent): != 0x23 ? list.set(frames, top_idx0, top_f0(valid = false)): : frames,
                 seen_top, false
             )
-        } else if target_d > top_f1.depth + 1 {
-            (agg1, list.set(frames1, top_idx1, top_f1(valid = false)):, seen_top, false)
-        } else if kind == 1 {
+        ) :
+        target_d > top_f1.depth + 1 ? (agg1, list.set(frames1, top_idx1, top_f1(valid = false)):, seen_top, false) :
+        kind == 1 ? (
             (
                 agg2,
                 !is_top || seen_top || p1 != 1 ? list.set(frames2, top_idx, top_f(valid = false)): : frames2,
                 next_seen_top, false
             )
-        } else if kind == 2 {
+        ) :
+        kind == 2 ? (
             (
                 agg2,
                 p1 < 0 || top_f.has_plan
@@ -121,15 +119,15 @@ def tap_parser {
                     : list.set(frames2, top_idx, top_f(has_plan = true, planned = p1, plan_at_end = top_f.seen > 0 ? true : top_f.plan_at_end)):,
                 next_seen_top, false
             )
-        } else if kind == 3 {
+        ) :
+        kind == 3 ? (
             (
                 is_top ? apply_point(agg2, p1 == 1, p3): : agg2,
                 list.set(frames2, top_idx, top_f(seen = next_seen, valid = pt_valid)):,
                 next_seen_top, false
             )
-        } else {
-            (agg2, frames2, next_seen_top, false)
-        }
+        ) :
+        (agg2, frames2, next_seen_top, false)
     }
 
     def process_line_op(agg, frames, seen_top, line) {
@@ -140,21 +138,14 @@ def tap_parser {
         using list.get(frames, top_idx0): -> top_f0
         using top_f0.depth * 4 + 2 -> yaml_indent
 
-        if tapx_lex.is_blank_from(line, indent, n): {
-            (agg, frames, seen_top, false)
-        } else if tapx_lex.is_bail_out(line, indent, n): {
-            (agg(bailed_out = true), frames, seen_top, true)
-        } else if top_f0.in_yaml {
-            if indent == yaml_indent && tapx_lex.is_triple_char(line, indent, n, 0x2E): {
-                (agg, list.set(frames, top_idx0, top_f0(in_yaml = false)):, seen_top, false)
-            } else if indent >= yaml_indent {
-                (agg, frames, seen_top, false)
-            } else {
-                process_line_after_yaml(agg, list.set(frames, top_idx0, top_f0(in_yaml = false, valid = false)):, seen_top, line, indent, n):
-            }
-        } else {
-            process_line_after_yaml(agg, frames, seen_top, line, indent, n):
-        }
+        tapx_lex.is_blank_from(line, indent, n): ? (agg, frames, seen_top, false) :
+        tapx_lex.is_bail_out(line, indent, n): ? (agg(bailed_out = true), frames, seen_top, true) :
+        top_f0.in_yaml ? (
+            indent == yaml_indent && tapx_lex.is_triple_char(line, indent, n, 0x2E): ? (agg, list.set(frames, top_idx0, top_f0(in_yaml = false)):, seen_top, false) :
+            indent >= yaml_indent ? (agg, frames, seen_top, false) :
+            process_line_after_yaml(agg, list.set(frames, top_idx0, top_f0(in_yaml = false, valid = false)):, seen_top, line, indent, n):
+        ) :
+        process_line_after_yaml(agg, frames, seen_top, line, indent, n):
     }
 
     def feed_chunk_loop(chunk, cn, pos, carry, agg, frames, seen_top) {
@@ -163,15 +154,10 @@ def tap_parser {
             ? bytes.slice(chunk, pos, nl):
             : (nl > pos ? bytes.concat(carry, bytes.slice(chunk, pos, nl):): : carry) -> line
         using process_line_op(agg, frames, seen_top, line): -> res
-        if pos >= cn {
-            FileState(agg, frames, seen_top, false, carry)
-        } else if nl < 0 {
-            FileState(agg, frames, seen_top, false, bytes.concat(carry, bytes.slice(chunk, pos, cn):):)
-        } else if tuple.get(res, 3): {
-            FileState(tuple.get(res, 0):, tuple.get(res, 1):, tuple.get(res, 2):, true, bytes.empty:)
-        } else {
-            feed_chunk_loop(chunk, cn, nl + 1, bytes.empty:, tuple.get(res, 0):, tuple.get(res, 1):, tuple.get(res, 2):):
-        }
+        pos >= cn ? FileState(agg, frames, seen_top, false, carry) :
+        nl < 0 ? FileState(agg, frames, seen_top, false, bytes.concat(carry, bytes.slice(chunk, pos, cn):):) :
+        tuple.get(res, 3): ? FileState(tuple.get(res, 0):, tuple.get(res, 1):, tuple.get(res, 2):, true, bytes.empty:) :
+        feed_chunk_loop(chunk, cn, nl + 1, bytes.empty:, tuple.get(res, 0):, tuple.get(res, 1):, tuple.get(res, 2):):
     }
 
     def feed_chunk(fst, chunk) {

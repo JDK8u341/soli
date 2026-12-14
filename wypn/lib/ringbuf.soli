@@ -8,13 +8,9 @@ def ringbuf {
     def new_item_ring(k) { ItemRing(k) }
 
     def item_push(r, item) {
-        if r.cap <= 0 {
-            r
-        } else if r.count < r.cap {
-            r(slots = list.set(r.slots, (r.head + r.count) % r.cap, item):, count = r.count + 1)
-        } else {
-            r(slots = list.set(r.slots, r.head, item):, head = (r.head + 1) % r.cap)
-        }
+        r.cap <= 0 ? r :
+        r.count < r.cap ? r(slots = list.set(r.slots, (r.head + r.count) % r.cap, item):, count = r.count + 1) :
+        r(slots = list.set(r.slots, r.head, item):, head = (r.head + 1) % r.cap)
     }
 
     def collect_items(slots, head_i, cap_n, i, total, out) {
@@ -35,26 +31,17 @@ def ringbuf {
     def byte_push_chunk(r, chunk) {
         using bytes.len(chunk): -> n
         using r.cap -> cap_n
-        if n == 0 || cap_n <= 0 {
-            r
-        } else if n >= cap_n {
-            ByteRing(cap_n, bytes.empty:, bytes.slice(chunk, n - cap_n, n):)
-        } else if bytes.len(r.cur): + n <= cap_n {
-            ByteRing(cap_n, r.prev, bytes.concat(r.cur, chunk):)
-        } else {
-            ByteRing(cap_n, r.cur, chunk)
-        }
+        n == 0 || cap_n <= 0 ? r :
+        n >= cap_n ? ByteRing(cap_n, bytes.empty:, bytes.slice(chunk, n - cap_n, n):) :
+        bytes.len(r.cur): + n <= cap_n ? ByteRing(cap_n, r.prev, bytes.concat(r.cur, chunk):) :
+        ByteRing(cap_n, r.cur, chunk)
     }
 
     def byte_to_bytes(r) {
         using bytes.concat(r.prev, r.cur): -> all
         using bytes.len(all): -> total
-        if r.cap <= 0 || total == 0 {
-            bytes.empty:
-        } else if total <= r.cap {
-            all
-        } else {
-            bytes.slice(all, total - r.cap, total):
-        }
+        r.cap <= 0 || total == 0 ? bytes.empty: :
+        total <= r.cap ? all :
+        bytes.slice(all, total - r.cap, total):
     }
 }

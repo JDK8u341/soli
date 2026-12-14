@@ -1,5 +1,5 @@
 // pathurl — Pure lexical POSIX path normalizer/jail + strict RFC 3986 URL parser/resolver & query codec (#07).
-// Idiomatic 7-keyword Pure Soli: `def Url(...)` data record with defaults + copy-update + lazy `using` chains.
+// Idiomatic 5-keyword Pure Soli: `def Url(...)` data record with defaults + copy-update + lazy `using` chains.
 
 def pathurl {
     def Url(
@@ -11,10 +11,10 @@ def pathurl {
     )
 
     def hex_val(b) {
-        if b >= 0x30 && b <= 0x39 { b - 0x30 }
-        else if b >= 0x41 && b <= 0x46 { b - 0x41 + 10 }
-        else if b >= 0x61 && b <= 0x66 { b - 0x61 + 10 }
-        else { -1 }
+        b >= 0x30 && b <= 0x39 ? b - 0x30 :
+        b >= 0x41 && b <= 0x46 ? b - 0x41 + 10 :
+        b >= 0x61 && b <= 0x66 ? b - 0x61 + 10 :
+        -1
     }
 
     def lower_loop(bs, i, n, acc) {
@@ -48,9 +48,9 @@ def pathurl {
             : (seg == dotdot
                 ? (sc > 0 && list.get(stack, sc - 1): != dotdot ? list.pop(stack): : (!is_abs ? list.push(stack, dotdot): : stack))
                 : list.push(stack, seg):) -> next_stack
-        if pos >= n { stack }
-        else if slash < 0 { next_stack }
-        else { norm_scan(path_bs, slash + 1, n, is_abs, dot, dotdot, next_stack): }
+        pos >= n ? stack :
+        slash < 0 ? next_stack :
+        norm_scan(path_bs, slash + 1, n, is_abs, dot, dotdot, next_stack):
     }
 
     def emit_stack_path(stack, i, sc, is_abs, acc) {
@@ -65,22 +65,18 @@ def pathurl {
         using bytes.from_str("."): -> dot
         using bytes.from_str(".."): -> dotdot
         using norm_scan(path_bs, 0, n, is_abs, dot, dotdot, []): -> stack
-        if bytes.index_of(path_bs, 0x00, 0): >= 0 {
-            result.err("path contains NUL byte")
-        } else if list.len(stack): == 0 {
-            result.ok(is_abs ? bytes.from_str("/"): : dot)
-        } else {
-            result.ok(emit_stack_path(stack, 0, list.len(stack):, is_abs, bytes.empty:):)
-        }
+        bytes.index_of(path_bs, 0x00, 0): >= 0 ? result.err("path contains NUL byte") :
+        list.len(stack): == 0 ? result.ok(is_abs ? bytes.from_str("/"): : dot) :
+        result.ok(emit_stack_path(stack, 0, list.len(stack):, is_abs, bytes.empty:):)
     }
 
     def split_slash_loop(bs, pos, n, acc) {
         using bytes.index_of(bs, 0x2F, pos): -> slash
         using slash >= 0 ? slash : n -> end
         using end > pos ? list.push(acc, bytes.slice(bs, pos, end):): : acc -> next_acc
-        if pos >= n { acc }
-        else if slash < 0 { next_acc }
-        else { split_slash_loop(bs, slash + 1, n, next_acc): }
+        pos >= n ? acc :
+        slash < 0 ? next_acc :
+        split_slash_loop(bs, slash + 1, n, next_acc):
     }
 
     def split_nonempty_slash(bs) {
@@ -121,19 +117,12 @@ def pathurl {
         using tl - common -> downs
         using emit_ups(0, ups, true, dotdot, bytes.empty:): -> up_res
 
-        if !is(nb, result.ok): {
-            nb
-        } else if !is(nt, result.ok): {
-            nt
-        } else if b_abs != t_abs {
-            result.err("cannot compute relative path between absolute and relative paths")
-        } else if common < bl && list.get(bsegs, common): == dotdot {
-            result.err("cannot make target relative to base with leading '..'")
-        } else if ups == 0 && downs == 0 {
-            result.ok(bytes.from_str("."):)
-        } else {
-            result.ok(emit_downs(tsegs, common, tl, tuple.first(up_res):, tuple.second(up_res):):)
-        }
+        !is(nb, result.ok): ? nb :
+        !is(nt, result.ok): ? nt :
+        b_abs != t_abs ? result.err("cannot compute relative path between absolute and relative paths") :
+        common < bl && list.get(bsegs, common): == dotdot ? result.err("cannot make target relative to base with leading '..'") :
+        ups == 0 && downs == 0 ? result.ok(bytes.from_str("."):) :
+        result.ok(emit_downs(tsegs, common, tl, tuple.first(up_res):, tuple.second(up_res):):)
     }
 
     // 3. Step-by-step lexical path jail confinement.
@@ -145,10 +134,10 @@ def pathurl {
         using end <= pos || seg == dot
             ? stack
             : (seg == dotdot ? list.pop(stack): : list.push(stack, seg):) -> next_stack
-        if pos >= rn { result.ok(stack) }
-        else if escaped { result.err("path traversal escapes jail root") }
-        else if slash < 0 { result.ok(next_stack) }
-        else { jail_scan(rel_bs, slash + 1, rn, dot, dotdot, next_stack): }
+        pos >= rn ? result.ok(stack) :
+        escaped ? result.err("path traversal escapes jail root") :
+        slash < 0 ? result.ok(next_stack) :
+        jail_scan(rel_bs, slash + 1, rn, dot, dotdot, next_stack):
     }
 
     def emit_prefixed_segs(segs, i, n, acc) {
@@ -160,46 +149,35 @@ def pathurl {
         using pathurl.split_nonempty_slash(nr.value): -> base_segs
         using jail_scan(rel_bs, 0, bytes.len(rel_bs):, bytes.from_str("."):, bytes.from_str(".."):, []): -> jres
         using jres.value -> rel_stack
-        if bytes.len(root_bs): == 0 || bytes.get(root_bs, 0): != 0x2F || bytes.index_of(root_bs, 0x00, 0): >= 0 {
-            result.err("jail root must be an absolute POSIX path without NUL")
-        } else if bytes.index_of(rel_bs, 0x00, 0): >= 0 || bytes.index_of(rel_bs, 0x5C, 0): >= 0 {
-            result.err("relative path contains forbidden NUL or backslash")
-        } else if bytes.len(rel_bs): > 0 && bytes.get(rel_bs, 0): == 0x2F {
-            result.err("relative path must not start with '/'")
-        } else if !is(nr, result.ok): {
-            nr
-        } else if !is(jres, result.ok): {
-            jres
-        } else if list.len(base_segs): + list.len(rel_stack): == 0 {
-            result.ok(bytes.from_str("/"):)
-        } else {
-            result.ok(emit_prefixed_segs(rel_stack, 0, list.len(rel_stack):, emit_prefixed_segs(base_segs, 0, list.len(base_segs):, bytes.empty:):):)
-        }
+        bytes.len(root_bs): == 0 || bytes.get(root_bs, 0): != 0x2F || bytes.index_of(root_bs, 0x00, 0): >= 0 ? result.err("jail root must be an absolute POSIX path without NUL") :
+        bytes.index_of(rel_bs, 0x00, 0): >= 0 || bytes.index_of(rel_bs, 0x5C, 0): >= 0 ? result.err("relative path contains forbidden NUL or backslash") :
+        bytes.len(rel_bs): > 0 && bytes.get(rel_bs, 0): == 0x2F ? result.err("relative path must not start with '/'") :
+        !is(nr, result.ok): ? nr :
+        !is(jres, result.ok): ? jres :
+        list.len(base_segs): + list.len(rel_stack): == 0 ? result.ok(bytes.from_str("/"):) :
+        result.ok(emit_prefixed_segs(rel_stack, 0, list.len(rel_stack):, emit_prefixed_segs(base_segs, 0, list.len(base_segs):, bytes.empty:):):)
     }
 
     // 4. Strict RFC 3986 URL parser.
     def validate_url_bytes(bs, i, n) {
         using bytes.get(bs, i): -> b
-        if i >= n {
-            ""
-        } else if b <= 0x20 || b == 0x7F {
-            "URL contains forbidden control character or space"
-        } else if b == 0x25 {
+        i >= n ? "" :
+        b <= 0x20 || b == 0x7F ? "URL contains forbidden control character or space" :
+        b == 0x25 ? (
             i + 2 >= n || pathurl.hex_val(bytes.get(bs, i + 1):): < 0 || pathurl.hex_val(bytes.get(bs, i + 2):): < 0
                 ? "malformed percent-encoding in URL"
                 : validate_url_bytes(bs, i + 3, n):
-        } else {
-            validate_url_bytes(bs, i + 1, n):
-        }
+        ) :
+        validate_url_bytes(bs, i + 1, n):
     }
 
     def validate_port(port, pi, n, acc) {
         using bytes.get(port, pi): -> db
         using acc * 10 + (db - 0x30) -> pnum
-        if pi >= n { "" }
-        else if db < 0x30 || db > 0x39 { "non-numeric port in URL" }
-        else if pnum > 65535 { "port out of range (> 65535)" }
-        else { validate_port(port, pi + 1, n, pnum): }
+        pi >= n ? "" :
+        db < 0x30 || db > 0x39 ? "non-numeric port in URL" :
+        pnum > 65535 ? "port out of range (> 65535)" :
+        validate_port(port, pi + 1, n, pnum):
     }
 
     def parse_authority(hier, hlen, pos, has_scheme, scheme, has_query, query, has_fragment, fragment) {
@@ -226,23 +204,17 @@ def pathurl {
             : (pcolon >= 0 ? bytes.slice(hostport, pcolon + 1, hplen): : empty) -> port_v
         using has_port && bytes.len(port_v): > 0 ? validate_port(port_v, 0, bytes.len(port_v):, 0): : "" -> perr
 
-        if is_ipv6 && rb < 0 {
-            result.err("unclosed '[' in IPv6 host literal")
-        } else if is_ipv6 && rb + 1 < hplen && bytes.get(hostport, rb + 1): != 0x3A {
-            result.err("unexpected character after ']' in authority")
-        } else if !is_ipv6 && (bytes.index_of(hostport, 0x5B, 0): >= 0 || bytes.index_of(hostport, 0x5D, 0): >= 0) {
-            result.err("invalid bracket in host")
-        } else if perr != "" {
-            result.err(perr)
-        } else {
-            result.ok(Url(
-                has_scheme = has_scheme, scheme = scheme,
-                has_authority = true, has_userinfo = has_userinfo, userinfo = userinfo,
-                host = host_v, has_port = has_port, port = port_v,
-                path = path, has_query = has_query, query = query,
-                has_fragment = has_fragment, fragment = fragment
-            ))
-        }
+        is_ipv6 && rb < 0 ? result.err("unclosed '[' in IPv6 host literal") :
+        is_ipv6 && rb + 1 < hplen && bytes.get(hostport, rb + 1): != 0x3A ? result.err("unexpected character after ']' in authority") :
+        !is_ipv6 && (bytes.index_of(hostport, 0x5B, 0): >= 0 || bytes.index_of(hostport, 0x5D, 0): >= 0) ? result.err("invalid bracket in host") :
+        perr != "" ? result.err(perr) :
+        result.ok(Url(
+            has_scheme = has_scheme, scheme = scheme,
+            has_authority = true, has_userinfo = has_userinfo, userinfo = userinfo,
+            host = host_v, has_port = has_port, port = port_v,
+            path = path, has_query = has_query, query = query,
+            has_fragment = has_fragment, fragment = fragment
+        ))
     }
 
     def parse_url(raw_bs) {
@@ -266,20 +238,15 @@ def pathurl {
         using has_scheme ? pathurl.lower_ascii(cand_scheme): : empty -> scheme
         using has_scheme ? colon + 1 : 0 -> pos
 
-        if verr != "" {
-            result.err(verr)
-        } else if has_scheme && !pathurl.is_valid_scheme(cand_scheme): {
-            result.err("invalid URI scheme")
-        } else if pos + 1 < hlen && bytes.get(hier, pos): == 0x2F && bytes.get(hier, pos + 1): == 0x2F {
-            parse_authority(hier, hlen, pos, has_scheme, scheme, has_query, query, has_fragment, fragment):
-        } else {
-            result.ok(Url(
-                has_scheme = has_scheme, scheme = scheme,
-                path = bytes.slice(hier, pos, hlen):,
-                has_query = has_query, query = query,
-                has_fragment = has_fragment, fragment = fragment
-            ))
-        }
+        verr != "" ? result.err(verr) :
+        has_scheme && !pathurl.is_valid_scheme(cand_scheme): ? result.err("invalid URI scheme") :
+        pos + 1 < hlen && bytes.get(hier, pos): == 0x2F && bytes.get(hier, pos + 1): == 0x2F ? parse_authority(hier, hlen, pos, has_scheme, scheme, has_query, query, has_fragment, fragment): :
+        result.ok(Url(
+            has_scheme = has_scheme, scheme = scheme,
+            path = bytes.slice(hier, pos, hlen):,
+            has_query = has_query, query = query,
+            has_fragment = has_fragment, fragment = fragment
+        ))
     }
 
     // 5. O(n) exact RFC 3986 §5.2.4 `remove_dot_segments` cursor state machine.
@@ -297,43 +264,25 @@ def pathurl {
         using virt_slash ? pos : (b0 == 0x2F ? pos + 1 : pos) -> search_from
         using bytes.index_of(input, 0x2F, search_from): -> nxt
 
-        if pos >= n && !virt_slash {
-            out_segs
-        } else if !virt_slash && rem >= 3 && b0 == 0x2E && b1 == 0x2E && b2 == 0x2F {
-            rds_step(input, n, pos + 3, false, slash_bytes, out_segs):
-        } else if !virt_slash && rem >= 2 && b0 == 0x2E && b1 == 0x2F {
-            rds_step(input, n, pos + 2, false, slash_bytes, out_segs):
-        } else if virt_slash && rem >= 2 && b0 == 0x2E && b1 == 0x2F {
-            rds_step(input, n, pos + 2, true, slash_bytes, out_segs):
-        } else if virt_slash && rem == 1 && b0 == 0x2E {
-            rds_step(input, n, n, true, slash_bytes, out_segs):
-        } else if !virt_slash && rem >= 3 && b0 == 0x2F && b1 == 0x2E && b2 == 0x2F {
-            rds_step(input, n, pos + 3, true, slash_bytes, out_segs):
-        } else if !virt_slash && rem == 2 && b0 == 0x2F && b1 == 0x2E {
-            rds_step(input, n, n, true, slash_bytes, out_segs):
-        } else if virt_slash && rem >= 3 && b0 == 0x2E && b1 == 0x2E && b2 == 0x2F {
-            rds_step(input, n, pos + 3, true, slash_bytes, popped):
-        } else if virt_slash && rem == 2 && b0 == 0x2E && b1 == 0x2E {
-            rds_step(input, n, n, true, slash_bytes, popped):
-        } else if !virt_slash && rem >= 4 && b0 == 0x2F && b1 == 0x2E && b2 == 0x2E && b3 == 0x2F {
-            rds_step(input, n, pos + 4, true, slash_bytes, popped):
-        } else if !virt_slash && rem == 3 && b0 == 0x2F && b1 == 0x2E && b2 == 0x2E {
-            rds_step(input, n, n, true, slash_bytes, popped):
-        } else if !virt_slash && ((rem == 1 && b0 == 0x2E) || (rem == 2 && b0 == 0x2E && b1 == 0x2E)) {
-            rds_step(input, n, n, false, slash_bytes, out_segs):
-        } else if virt_slash {
-            if pos >= n {
-                rds_step(input, n, n, false, slash_bytes, list.push(out_segs, slash_bytes):):
-            } else if nxt < 0 {
-                rds_step(input, n, n, false, slash_bytes, list.push(out_segs, bytes.concat(slash_bytes, bytes.slice(input, pos, n):):):):
-            } else {
-                rds_step(input, n, nxt, false, slash_bytes, list.push(out_segs, bytes.concat(slash_bytes, bytes.slice(input, pos, nxt):):):):
-            }
-        } else if nxt < 0 {
-            rds_step(input, n, n, false, slash_bytes, list.push(out_segs, bytes.slice(input, pos, n):):):
-        } else {
-            rds_step(input, n, nxt, false, slash_bytes, list.push(out_segs, bytes.slice(input, pos, nxt):):):
-        }
+        pos >= n && !virt_slash ? out_segs :
+        !virt_slash && rem >= 3 && b0 == 0x2E && b1 == 0x2E && b2 == 0x2F ? rds_step(input, n, pos + 3, false, slash_bytes, out_segs): :
+        !virt_slash && rem >= 2 && b0 == 0x2E && b1 == 0x2F ? rds_step(input, n, pos + 2, false, slash_bytes, out_segs): :
+        virt_slash && rem >= 2 && b0 == 0x2E && b1 == 0x2F ? rds_step(input, n, pos + 2, true, slash_bytes, out_segs): :
+        virt_slash && rem == 1 && b0 == 0x2E ? rds_step(input, n, n, true, slash_bytes, out_segs): :
+        !virt_slash && rem >= 3 && b0 == 0x2F && b1 == 0x2E && b2 == 0x2F ? rds_step(input, n, pos + 3, true, slash_bytes, out_segs): :
+        !virt_slash && rem == 2 && b0 == 0x2F && b1 == 0x2E ? rds_step(input, n, n, true, slash_bytes, out_segs): :
+        virt_slash && rem >= 3 && b0 == 0x2E && b1 == 0x2E && b2 == 0x2F ? rds_step(input, n, pos + 3, true, slash_bytes, popped): :
+        virt_slash && rem == 2 && b0 == 0x2E && b1 == 0x2E ? rds_step(input, n, n, true, slash_bytes, popped): :
+        !virt_slash && rem >= 4 && b0 == 0x2F && b1 == 0x2E && b2 == 0x2E && b3 == 0x2F ? rds_step(input, n, pos + 4, true, slash_bytes, popped): :
+        !virt_slash && rem == 3 && b0 == 0x2F && b1 == 0x2E && b2 == 0x2E ? rds_step(input, n, n, true, slash_bytes, popped): :
+        !virt_slash && ((rem == 1 && b0 == 0x2E) || (rem == 2 && b0 == 0x2E && b1 == 0x2E)) ? rds_step(input, n, n, false, slash_bytes, out_segs): :
+        virt_slash ? (
+            pos >= n ? rds_step(input, n, n, false, slash_bytes, list.push(out_segs, slash_bytes):): :
+            nxt < 0 ? rds_step(input, n, n, false, slash_bytes, list.push(out_segs, bytes.concat(slash_bytes, bytes.slice(input, pos, n):):):): :
+            rds_step(input, n, nxt, false, slash_bytes, list.push(out_segs, bytes.concat(slash_bytes, bytes.slice(input, pos, nxt):):):):
+        ) :
+        nxt < 0 ? rds_step(input, n, n, false, slash_bytes, list.push(out_segs, bytes.slice(input, pos, n):):): :
+        rds_step(input, n, nxt, false, slash_bytes, list.push(out_segs, bytes.slice(input, pos, nxt):):):
     }
 
     def remove_dot_segments(input) {
@@ -348,13 +297,9 @@ def pathurl {
 
     def merge_paths(base_has_auth, base_path, ref_path) {
         using find_last_slash(base_path, 0, -1): -> last_slash
-        if base_has_auth && bytes.len(base_path): == 0 {
-            bytes.concat(bytes.from_str("/"):, ref_path):
-        } else if last_slash < 0 {
-            ref_path
-        } else {
-            bytes.concat(bytes.slice(base_path, 0, last_slash + 1):, ref_path):
-        }
+        base_has_auth && bytes.len(base_path): == 0 ? bytes.concat(bytes.from_str("/"):, ref_path): :
+        last_slash < 0 ? ref_path :
+        bytes.concat(bytes.slice(base_path, 0, last_slash + 1):, ref_path):
     }
 
     // RFC 3986 §5.3 Component Recomposition
@@ -397,15 +342,10 @@ def pathurl {
                         fragment = r.fragment
                     ))) -> target
 
-        if !is(bres, result.ok): {
-            bres
-        } else if !b.has_scheme {
-            result.err("base URL must have a scheme")
-        } else if !is(rres, result.ok): {
-            rres
-        } else {
-            result.ok(pathurl.format_url(target):)
-        }
+        !is(bres, result.ok): ? bres :
+        !b.has_scheme ? result.err("base URL must have a scheme") :
+        !is(rres, result.ok): ? rres :
+        result.ok(pathurl.format_url(target):)
     }
 
     // 6. application/x-www-form-urlencoded decoder (+ -> space, %XX -> byte)
@@ -413,21 +353,14 @@ def pathurl {
         using bytes.get(bs, i): -> b
         using pathurl.hex_val(bytes.get(bs, i + 1):): -> hi
         using pathurl.hex_val(bytes.get(bs, i + 2):): -> lo
-        if i >= n {
-            result.ok(acc)
-        } else if b == 0x2B {
-            decode_qp_loop(bs, i + 1, n, bytes.push_byte(acc, 0x20):):
-        } else if b == 0x25 {
-            if i + 2 >= n {
-                result.err("truncated percent escape in query")
-            } else if hi < 0 || lo < 0 {
-                result.err("invalid hex digit in percent escape")
-            } else {
-                decode_qp_loop(bs, i + 3, n, bytes.push_byte(acc, (hi << 4) | lo):):
-            }
-        } else {
-            decode_qp_loop(bs, i + 1, n, bytes.push_byte(acc, b):):
-        }
+        i >= n ? result.ok(acc) :
+        b == 0x2B ? decode_qp_loop(bs, i + 1, n, bytes.push_byte(acc, 0x20):): :
+        b == 0x25 ? (
+            i + 2 >= n ? result.err("truncated percent escape in query") :
+            hi < 0 || lo < 0 ? result.err("invalid hex digit in percent escape") :
+            decode_qp_loop(bs, i + 3, n, bytes.push_byte(acc, (hi << 4) | lo):):
+        ) :
+        decode_qp_loop(bs, i + 1, n, bytes.push_byte(acc, b):):
     }
 
     def decode_query_part(bs) { decode_qp_loop(bs, 0, bytes.len(bs):, bytes.empty:): }
@@ -439,19 +372,14 @@ def pathurl {
         using bytes.index_of(item, 0x3D, 0): -> eq
         using pathurl.decode_query_part(eq >= 0 ? bytes.slice(item, 0, eq): : item): -> dk
         using pathurl.decode_query_part(eq >= 0 ? bytes.slice(item, eq + 1, bytes.len(item):): : bytes.empty:): -> dv
-        if pos >= n {
-            result.ok(pairs)
-        } else if end <= pos {
+        pos >= n ? result.ok(pairs) :
+        end <= pos ? (
             amp < 0 ? result.ok(pairs) : parse_query_loop(s, amp + 1, n, pairs):
-        } else if !is(dk, result.ok): {
-            dk
-        } else if !is(dv, result.ok): {
-            dv
-        } else if amp < 0 {
-            result.ok(list.push(pairs, (dk.value, dv.value)):)
-        } else {
-            parse_query_loop(s, amp + 1, n, list.push(pairs, (dk.value, dv.value)):):
-        }
+        ) :
+        !is(dk, result.ok): ? dk :
+        !is(dv, result.ok): ? dv :
+        amp < 0 ? result.ok(list.push(pairs, (dk.value, dv.value)):) :
+        parse_query_loop(s, amp + 1, n, list.push(pairs, (dk.value, dv.value)):):
     }
 
     def parse_query(raw_bs) {

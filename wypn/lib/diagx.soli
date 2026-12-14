@@ -28,13 +28,9 @@ def diagx {
     def find_line_idx(starts, num_lines, offset) {
         def loop(lo, hi) {
             using (lo + hi + 1) / 2 -> mid
-            if lo >= hi {
-                lo
-            } else if list.get(starts, mid): <= offset {
-                loop(mid, hi):
-            } else {
-                loop(lo, mid - 1):
-            }
+            lo >= hi ? lo :
+            list.get(starts, mid): <= offset ? loop(mid, hi): :
+            loop(lo, mid - 1):
         }
         loop(0, num_lines - 1):
     }
@@ -67,13 +63,9 @@ def diagx {
 
     def parse_exact_int(v) {
         using jsonx.num_to_int(v): -> r
-        if !jsonx.is_num(v): {
-            result.err("expected integer")
-        } else if !jsonx.num_is_int(v): {
-            result.err("expected integer, got non-integer number")
-        } else {
-            r
-        }
+        !jsonx.is_num(v): ? result.err("expected integer") :
+        !jsonx.num_is_int(v): ? result.err("expected integer, got non-integer number") :
+        r
     }
 
     def validate_and_project_spans(src, src_len, starts, num_lines, tab_width, spans_arr, i, n, acc) {
@@ -96,25 +88,15 @@ def diagx {
         //   0:orig_idx, 1:start, 2:end, 3:primary, 4:label,
         //   5:s_line, 6:s_col, 7:s_vcol, 8:e_line, 9:e_col, 10:e_vcol
         using (i, s_off, e_off, pr, lb, tuple.get(p1, 0):, tuple.get(p1, 1):, tuple.get(p1, 2):, tuple.get(p2, 0):, tuple.get(p2, 1):, tuple.get(p2, 2):) -> resolved
-        if i >= n {
-            result.ok(acc)
-        } else if !jsonx.is_obj(sp): {
-            result.err("span must be a JSON object")
-        } else if !tuple.first(r_st): || !tuple.first(r_en): {
-            result.err("span requires integer 'start' and 'end'")
-        } else if !is(ps, result.ok): || !is(pe, result.ok): {
-            result.err("span 'start' and 'end' must be integers")
-        } else if s_off < 0 || e_off < s_off || e_off > src_len {
-            result.err("span [{s_off}, {e_off}) out of source bounds [0, {src_len}]")
-        } else if !is_valid_utf8_boundary(src, src_len, s_off): || !is_valid_utf8_boundary(src, src_len, e_off): {
-            result.err("span offset falls on a UTF-8 continuation byte")
-        } else if has_lb && !jsonx.is_str(tuple.second(r_lb):): {
-            result.err("span 'label' must be a string")
-        } else if has_pr && !jsonx.is_bool(tuple.second(r_pr):): {
-            result.err("span 'primary' must be a boolean")
-        } else {
-            validate_and_project_spans(src, src_len, starts, num_lines, tab_width, spans_arr, i + 1, n, list.push(acc, resolved):):
-        }
+        i >= n ? result.ok(acc) :
+        !jsonx.is_obj(sp): ? result.err("span must be a JSON object") :
+        !tuple.first(r_st): || !tuple.first(r_en): ? result.err("span requires integer 'start' and 'end'") :
+        !is(ps, result.ok): || !is(pe, result.ok): ? result.err("span 'start' and 'end' must be integers") :
+        s_off < 0 || e_off < s_off || e_off > src_len ? result.err("span [{s_off}, {e_off}) out of source bounds [0, {src_len}]") :
+        !is_valid_utf8_boundary(src, src_len, s_off): || !is_valid_utf8_boundary(src, src_len, e_off): ? result.err("span offset falls on a UTF-8 continuation byte") :
+        has_lb && !jsonx.is_str(tuple.second(r_lb):): ? result.err("span 'label' must be a string") :
+        has_pr && !jsonx.is_bool(tuple.second(r_pr):): ? result.err("span 'primary' must be a boolean") :
+        validate_and_project_spans(src, src_len, starts, num_lines, tab_width, spans_arr, i + 1, n, list.push(acc, resolved):):
     }
 
     def validate_and_project_diags(src, src_len, starts, num_lines, tab_width, diags_arr, i, n, acc) {
@@ -131,28 +113,18 @@ def diagx {
         using has_note ? tuple.second(r_note): : "" -> note_s
         using tuple.second(r_sp): -> sp_arr
         using validate_and_project_spans(src, src_len, starts, num_lines, tab_width, sp_arr, 0, list.len(sp_arr):, []): -> sp_res
-        if i >= n {
-            result.ok(acc)
-        } else if !jsonx.is_obj(d): {
-            result.err("diagnostic entry must be a JSON object")
-        } else if !tuple.first(r_sev): || !jsonx.is_str(sev): || (sev != "error" && sev != "warning" && sev != "info") {
-            result.err("diagnostic 'severity' must be 'error', 'warning', or 'info'")
-        } else if has_code && !jsonx.is_str(tuple.second(r_code):): {
-            result.err("diagnostic 'code' must be a string")
-        } else if !tuple.first(r_msg): || !jsonx.is_str(tuple.second(r_msg):): {
-            result.err("diagnostic requires string 'message'")
-        } else if has_note && !jsonx.is_str(tuple.second(r_note):): {
-            result.err("diagnostic 'note' must be a string")
-        } else if !tuple.first(r_sp): || !jsonx.is_arr(sp_arr): || list.len(sp_arr): == 0 {
-            result.err("diagnostic requires non-empty 'spans' array")
-        } else if !is(sp_res, result.ok): {
-            sp_res
-        } else {
-            validate_and_project_diags(
-                src, src_len, starts, num_lines, tab_width, diags_arr, i + 1, n,
-                list.push(acc, (sev, code_s, tuple.second(r_msg):, note_s, sp_res.value)):
-            ):
-        }
+        i >= n ? result.ok(acc) :
+        !jsonx.is_obj(d): ? result.err("diagnostic entry must be a JSON object") :
+        !tuple.first(r_sev): || !jsonx.is_str(sev): || (sev != "error" && sev != "warning" && sev != "info") ? result.err("diagnostic 'severity' must be 'error', 'warning', or 'info'") :
+        has_code && !jsonx.is_str(tuple.second(r_code):): ? result.err("diagnostic 'code' must be a string") :
+        !tuple.first(r_msg): || !jsonx.is_str(tuple.second(r_msg):): ? result.err("diagnostic requires string 'message'") :
+        has_note && !jsonx.is_str(tuple.second(r_note):): ? result.err("diagnostic 'note' must be a string") :
+        !tuple.first(r_sp): || !jsonx.is_arr(sp_arr): || list.len(sp_arr): == 0 ? result.err("diagnostic requires non-empty 'spans' array") :
+        !is(sp_res, result.ok): ? sp_res :
+        validate_and_project_diags(
+            src, src_len, starts, num_lines, tab_width, diags_arr, i + 1, n,
+            list.push(acc, (sev, code_s, tuple.second(r_msg):, note_s, sp_res.value)):
+        ):
     }
 
     // Parse & validate diagnostic JSON against `src`, returning result.ok((file_s, starts, resolved_diags))
@@ -165,32 +137,20 @@ def diagx {
         using jsonx.obj_lookup(root, "file"): -> r_file
         using jsonx.obj_lookup(root, "diagnostics"): -> r_diags
         using validate_and_project_diags(src, src_len, starts, num_lines, tab_width, tuple.second(r_diags):, 0, list.len(tuple.second(r_diags):):, []): -> dr
-        if !bytes.is_valid_utf8(src): {
-            result.err("source file is not valid UTF-8")
-        } else if !is(pr, result.ok): {
-            result.err("invalid diagnostic JSON: {pr.error}")
-        } else if !jsonx.is_obj(root): {
-            result.err("diagnostic input root must be a JSON object")
-        } else if !tuple.first(r_file): || !jsonx.is_str(tuple.second(r_file):): || tuple.second(r_file): == "" {
-            result.err("diagnostic input requires non-empty string 'file'")
-        } else if !tuple.first(r_diags): || !jsonx.is_arr(tuple.second(r_diags):): {
-            result.err("diagnostic input requires array 'diagnostics'")
-        } else if !is(dr, result.ok): {
-            dr
-        } else {
-            result.ok((tuple.second(r_file):, starts, dr.value))
-        }
+        !bytes.is_valid_utf8(src): ? result.err("source file is not valid UTF-8") :
+        !is(pr, result.ok): ? result.err("invalid diagnostic JSON: {pr.error}") :
+        !jsonx.is_obj(root): ? result.err("diagnostic input root must be a JSON object") :
+        !tuple.first(r_file): || !jsonx.is_str(tuple.second(r_file):): || tuple.second(r_file): == "" ? result.err("diagnostic input requires non-empty string 'file'") :
+        !tuple.first(r_diags): || !jsonx.is_arr(tuple.second(r_diags):): ? result.err("diagnostic input requires array 'diagnostics'") :
+        !is(dr, result.ok): ? dr :
+        result.ok((tuple.second(r_file):, starts, dr.value))
     }
 
     // --- Helper: find primary span index ---
     def primary_span_idx(spans, i, n) {
-        if i >= n {
-            0
-        } else if tuple.get(list.get(spans, i):, 3): {
-            i
-        } else {
-            primary_span_idx(spans, i + 1, n):
-        }
+        i >= n ? 0 :
+        tuple.get(list.get(spans, i):, 3): ? i :
+        primary_span_idx(spans, i + 1, n):
     }
 
     // --- Renderer 1: --format json (direct streaming bytes) ---
@@ -246,13 +206,9 @@ def diagx {
             "\{\"id\":{rel_id},\"message\":\{\"text\":", jsonx.encode_string(tuple.get(sp, 4):):,
             "},\"physicalLocation\":", sarif_phys_loc(file_json, sp):, "}"
         ): -> a1
-        if i >= n {
-            acc
-        } else if i == p_idx {
-            emit_sarif_related(file_json, spans, p_idx, i + 1, n, rel_id, acc):
-        } else {
-            emit_sarif_related(file_json, spans, p_idx, i + 1, n, rel_id + 1, a1):
-        }
+        i >= n ? acc :
+        i == p_idx ? emit_sarif_related(file_json, spans, p_idx, i + 1, n, rel_id, acc): :
+        emit_sarif_related(file_json, spans, p_idx, i + 1, n, rel_id + 1, a1):
     }
 
     def emit_sarif_results(file_json, diags, i, n, acc) {
@@ -292,27 +248,20 @@ def diagx {
         using tuple.get(sp, 2): -> en
         using tuple.get(sp, 5): -> s_line
         using tuple.get(sp, 8): -> e_line
-        if st == en || s_line == e_line {
-            s_line
-        } else if en == list.get(starts, e_line - 1): {
-            e_line - 1
-        } else {
-            e_line
-        }
+        st == en || s_line == e_line ? s_line :
+        en == list.get(starts, e_line - 1): ? e_line - 1 :
+        e_line
     }
 
     // Insert unique sorted 1-based line number into ascending `lines` list.
     def insert_unique_int(lst, i, n, val, out, done) {
         using list.get(lst, i): -> cur
-        if i >= n {
+        i >= n ? (
             done ? out : list.push(out, val):
-        } else if !done && val == cur {
-            insert_unique_int(lst, i + 1, n, val, list.push(out, cur):, true):
-        } else if !done && val < cur {
-            insert_unique_int(lst, i + 1, n, val, list.push(list.push(out, val):, cur):, true):
-        } else {
-            insert_unique_int(lst, i + 1, n, val, list.push(out, cur):, done):
-        }
+        ) :
+        !done && val == cur ? insert_unique_int(lst, i + 1, n, val, list.push(out, cur):, true): :
+        !done && val < cur ? insert_unique_int(lst, i + 1, n, val, list.push(list.push(out, val):, cur):, true): :
+        insert_unique_int(lst, i + 1, n, val, list.push(out, cur):, done):
     }
 
     def add_line_range(lines, cur_l, end_l) {
@@ -338,26 +287,19 @@ def diagx {
         using tuple.get(b, 1): -> bp
         using tuple.get(a, 2): -> ae
         using tuple.get(b, 2): -> be
-        if as0 != bs0 {
-            as0 < bs0
-        } else if ap != bp {
-            ap && !bp
-        } else if ae != be {
-            ae < be
-        } else {
-            tuple.get(a, 3): < tuple.get(b, 3):
-        }
+        as0 != bs0 ? as0 < bs0 :
+        ap != bp ? ap && !bp :
+        ae != be ? ae < be :
+        tuple.get(a, 3): < tuple.get(b, 3):
     }
 
     def insert_ann(lst, i, n, item, out, done) {
         using list.get(lst, i): -> cur
-        if i >= n {
+        i >= n ? (
             done ? out : list.push(out, item):
-        } else if !done && ann_less(item, cur): {
-            insert_ann(lst, i + 1, n, item, list.push(list.push(out, item):, cur):, true):
-        } else {
-            insert_ann(lst, i + 1, n, item, list.push(out, cur):, done):
-        }
+        ) :
+        !done && ann_less(item, cur): ? insert_ann(lst, i + 1, n, item, list.push(list.push(out, item):, cur):, true): :
+        insert_ann(lst, i + 1, n, item, list.push(out, cur):, done):
     }
 
     def collect_line_anns(starts, spans, line_num, line_vw, i, n, acc) {
@@ -383,13 +325,9 @@ def diagx {
                         ? (line_vw > 1 ? line_vw : 1)
                         : (e_vcol > 1 ? e_vcol : 1)))) -> ve
         using (vs, primary, ve, orig_idx, line_num == eff_e && label_s != "", label_s) -> ann
-        if i >= n {
-            acc
-        } else if line_num < s_line || line_num > eff_e {
-            collect_line_anns(starts, spans, line_num, line_vw, i + 1, n, acc):
-        } else {
-            collect_line_anns(starts, spans, line_num, line_vw, i + 1, n, insert_ann(acc, 0, list.len(acc):, ann, [], false):):
-        }
+        i >= n ? acc :
+        line_num < s_line || line_num > eff_e ? collect_line_anns(starts, spans, line_num, line_vw, i + 1, n, acc): :
+        collect_line_anns(starts, spans, line_num, line_vw, i + 1, n, insert_ann(acc, 0, list.len(acc):, ann, [], false):):
     }
 
     def sev_color_bytes(sev) {

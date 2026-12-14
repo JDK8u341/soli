@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 
@@ -19,11 +20,29 @@ func Parse(src string) (*ast.Program, error) {
 	return p.parseProgram()
 }
 
-// Parser is a recursive-descent parser for Pure Soli (7-keyword expression kernel).
+// Parser is a recursive-descent parser for Pure Soli (5-keyword expression kernel).
 type Parser struct {
 	toks             []token.Token
 	pos              int
 	ternaryElseDepth int
+	colonChoices     map[int]bool // speculative decision for `:` before same-line `-`: true=trigger, false=delimiter
+}
+
+type ambiguousColonSignal struct {
+	colonIdx int
+	pos      token.Pos
+}
+
+func (s *ambiguousColonSignal) Error() string {
+	return fmt.Sprintf("%s: ambiguous `:` before `-` in ternary expression; use parentheses to disambiguate", s.pos)
+}
+
+type ambiguousColonError struct {
+	pos token.Pos
+}
+
+func (e *ambiguousColonError) Error() string {
+	return fmt.Sprintf("%s: ambiguous `:` before `-` in ternary expression (could be postfix trigger `expr:` or ternary delimiter `:`); use parentheses to disambiguate (e.g. `-(expr:)` or `(expr:) - ...`)", e.pos)
 }
 
 func (p *Parser) cur() token.Token {
@@ -349,6 +368,9 @@ func (p *Parser) parseUsingItem() (*ast.UsingItem, error) {
 		Expr: expr,
 	}
 
+	if nextTok, idx := p.peekNonNewline(p.pos); nextTok.Type == token.ARROW {
+		p.pos = idx
+	}
 	if p.cur().Type != token.ARROW {
 		return nil, fmt.Errorf("%s: `using` expression must specify `-> target` binding", pos)
 	}
@@ -403,6 +425,12 @@ func (p *Parser) parseUsingTarget() (*ast.UsingTarget, error) {
 	lhs, err := p.parsePipe()
 	if err != nil {
 		return nil, err
+	}
+
+	if p.cur().Type != token.QUESTION {
+		if nextTok, idx := p.peekNonNewline(p.pos); nextTok.Type == token.QUESTION {
+			p.pos = idx
+		}
 	}
 
 	if p.cur().Type == token.QUESTION {
@@ -481,28 +509,6 @@ func (p *Parser) parseEntryDecl() (*ast.EntryDecl, error) {
 	return entry, nil
 }
 
-// parseBraceExpr parses `{ expr }` containing exactly one pure expression.
-func (p *Parser) parseBraceExpr() (ast.Expr, error) {
-	pos := p.cur().Pos
-	if _, err := p.expect(token.LBRACE); err != nil {
-		return nil, err
-	}
-	p.skipTerminators()
-	if p.cur().Type == token.RBRACE {
-		return nil, fmt.Errorf("%s: empty `{}` expression block is not allowed in pure Soli", pos)
-	}
-	expr, err := p.parseExpr()
-	if err != nil {
-		return nil, err
-	}
-	p.skipTerminators()
-	if p.cur().Type != token.RBRACE {
-		return nil, fmt.Errorf("%s: expected `}` after pure block expression (got %s; pure Soli allows one expression per block — bind locals with `using` on a `def` or helper parameters)", p.cur().Pos, p.cur())
-	}
-	p.advance()
-	return expr, nil
-}
-
 // --- Expressions (precedence climbing) ---
 
 func (p *Parser) parseExpr() (ast.Expr, error) {
@@ -510,6 +516,100 @@ func (p *Parser) parseExpr() (ast.Expr, error) {
 }
 
 func (p *Parser) parseTernary() (ast.Expr, error) {
+	if p.ternaryElseDepth == 0 {
+		return p.parseTopTernary()
+	}
+	return p.parseTernaryBody()
+}
+
+func (p *Parser) parseTopTernary() (ast.Expr, error) {
+	startPos := p.pos
+	expr, err := p.parseTernaryBody()
+	if err == nil {
+		return expr, nil
+	}
+	var sig *ambiguousColonSignal
+	if !errors.As(err, &sig) {
+		return nil, err
+	}
+	return p.disambiguateTernary(startPos, sig, p.colonChoices)
+}
+
+func (p *Parser) isValidTopTernaryEnd() bool {
+	tok := p.cur()
+	if tok.Type == token.NEWLINE {
+		tok, _ = p.peekNonNewline(p.pos)
+	}
+	switch tok.Type {
+	case token.EOF, token.SEMI, token.RBRACE, token.RPAREN, token.RBRACK,
+		token.COMMA, token.ARROW, token.STR_MID, token.STR_TAIL,
+		token.IMPORT, token.MEMO, token.DEF, token.ENTRY:
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *Parser) tryTopTernary(startPos int, choices map[int]bool) (ast.Expr, int, error) {
+	sub := Parser{
+		toks:             p.toks,
+		pos:              startPos,
+		ternaryElseDepth: 0,
+		colonChoices:     choices,
+	}
+	expr, err := sub.parseTernaryBody()
+	if err != nil {
+		var sig *ambiguousColonSignal
+		if errors.As(err, &sig) {
+			if len(choices) >= 8 {
+				return nil, 0, &ambiguousColonError{pos: sig.pos}
+			}
+			res, derr := sub.disambiguateTernary(startPos, sig, choices)
+			return res, sub.pos, derr
+		}
+		return nil, 0, err
+	}
+	if !sub.isValidTopTernaryEnd() {
+		return nil, 0, fmt.Errorf("%s: unexpected token %s after ternary expression", sub.cur().Pos, sub.cur())
+	}
+	return expr, sub.pos, nil
+}
+
+func (p *Parser) disambiguateTernary(startPos int, sig *ambiguousColonSignal, baseChoices map[int]bool) (ast.Expr, error) {
+	choicesTrigger := make(map[int]bool, len(baseChoices)+1)
+	choicesDelim := make(map[int]bool, len(baseChoices)+1)
+	for k, v := range baseChoices {
+		choicesTrigger[k] = v
+		choicesDelim[k] = v
+	}
+	choicesTrigger[sig.colonIdx] = true
+	choicesDelim[sig.colonIdx] = false
+
+	exprA, posA, errA := p.tryTopTernary(startPos, choicesTrigger)
+	exprB, posB, errB := p.tryTopTernary(startPos, choicesDelim)
+
+	if errA == nil && errB == nil {
+		return nil, &ambiguousColonError{pos: sig.pos}
+	}
+	if errA == nil {
+		p.pos = posA
+		return exprA, nil
+	}
+	if errB == nil {
+		p.pos = posB
+		return exprB, nil
+	}
+	var ambA, ambB *ambiguousColonError
+	if errors.As(errA, &ambA) {
+		return nil, errA
+	}
+	if errors.As(errB, &ambB) {
+		return nil, errB
+	}
+	return nil, errB
+}
+
+func (p *Parser) parseTernaryBody() (ast.Expr, error) {
 	cond, err := p.parsePipe()
 	if err != nil {
 		return nil, err
@@ -524,7 +624,7 @@ func (p *Parser) parseTernary() (ast.Expr, error) {
 	pos := p.advance().Pos
 	p.skipNewlines()
 	p.ternaryElseDepth++
-	thenExpr, err := p.parseTernary()
+	thenExpr, err := p.parseTernaryBody()
 	p.ternaryElseDepth--
 	if err != nil {
 		return nil, err
@@ -534,11 +634,11 @@ func (p *Parser) parseTernary() (ast.Expr, error) {
 		return nil, fmt.Errorf("%s: expected `:` in ternary expression (%w)", pos, err)
 	}
 	p.skipNewlines()
-	elseExpr, err := p.parseTernary()
+	elseExpr, err := p.parseTernaryBody()
 	if err != nil {
 		return nil, err
 	}
-	return &ast.IfExpr{Pos: pos, Cond: cond, Then: thenExpr, Else: elseExpr}, nil
+	return &ast.TernaryExpr{Pos: pos, Cond: cond, Then: thenExpr, Else: elseExpr}, nil
 }
 
 func (p *Parser) parsePipe() (ast.Expr, error) {
@@ -783,7 +883,11 @@ func (p *Parser) parsePostfix() (ast.Expr, error) {
 			expr = &ast.FieldExpr{Pos: pos, Object: expr, Field: fieldTok.Literal}
 
 		case token.COLON:
-			if p.shouldStopPostfixColon() {
+			stop, err := p.shouldStopPostfixColon()
+			if err != nil {
+				return nil, err
+			}
+			if stop {
 				return expr, nil
 			}
 			expr, err = p.parseColonSuffix(expr)
@@ -824,50 +928,54 @@ func (p *Parser) parseColonSuffix(target ast.Expr) (ast.Expr, error) {
 	return &ast.TriggerExpr{Pos: pos, Target: target}, nil
 }
 
-func (p *Parser) shouldStopPostfixColon() bool {
-	if p.ternaryElseDepth == 0 {
+// canContinueAfterTriggerSameLine lists every token (other than MINUS, which overlaps with
+// unary negation after a ternary delimiter) that can legally follow postfix `:` on the same line.
+func canContinueAfterTriggerSameLine(t token.Type) bool {
+	switch t {
+	case token.COLON, token.DOT, token.PIPE, token.QUESTION,
+		token.OR, token.AND, token.BIT_OR, token.BIT_XOR, token.BIT_AND,
+		token.EQ, token.NEQ, token.LT, token.LTE, token.GT, token.GTE,
+		token.SHL, token.SHR, token.USHR,
+		token.PLUS, token.STAR, token.SLASH, token.PERCENT:
+		return true
+	default:
 		return false
 	}
-	cTok := p.cur()
-	if cTok.SpaceBefore {
-		return true
-	}
-	// No space before `:`; check if enough top-level `:` remain afterwards for open ternaries.
-	return !p.hasRemainingTernaryColon(p.ternaryElseDepth)
 }
 
-func (p *Parser) hasRemainingTernaryColon(needed int) bool {
-	depth := 0
-	req := needed
-	colons := 0
-	for i := p.pos + 1; i < len(p.toks); i++ {
-		t := p.toks[i].Type
-		switch t {
-		case token.LPAREN, token.LBRACK, token.LBRACE, token.STR_HEAD:
-			depth++
-		case token.RPAREN, token.RBRACK, token.RBRACE, token.STR_TAIL:
-			if depth == 0 {
-				return colons >= req
-			}
-			depth--
-		case token.COMMA, token.SEMI, token.ARROW, token.EOF, token.USING, token.DEF, token.MEMO, token.ENTRY, token.IMPORT:
-			if depth == 0 {
-				return colons >= req
-			}
-		case token.QUESTION:
-			if depth == 0 {
-				req++
-			}
-		case token.COLON:
-			if depth == 0 {
-				colons++
-				if colons >= req {
-					return true
-				}
-			}
-		}
+// canContinueAfterTriggerAfterNewline lists every token that can legally continue an expression
+// on a new line after postfix `:`. (Binary `-` cannot start on a new line, so `:\n -expr` is
+// uniquely a ternary delimiter followed by unary `-expr`.)
+func canContinueAfterTriggerAfterNewline(t token.Type) bool {
+	switch t {
+	case token.COLON, token.DOT, token.PIPE, token.QUESTION:
+		return true
+	default:
+		return false
 	}
-	return colons >= req
+}
+
+// shouldStopPostfixColon decides whether `:` inside a ternary `then` branch terminates `<Then>`
+// (returns true) or acts as postfix `__getvalue__` trigger (returns false).
+// Whitespace and operand type are never used to guess: the sole grammatical overlap (`:` followed
+// on the same line by `-`) raises ambiguousColonSignal so parseTopTernary tests both parses and
+// rejects genuinely ambiguous expressions unless disambiguated with parentheses.
+func (p *Parser) shouldStopPostfixColon() (bool, error) {
+	if p.ternaryElseDepth == 0 {
+		return false, nil
+	}
+	next := p.peek(1)
+	if next.Type == token.NEWLINE {
+		afterNL, _ := p.peekNonNewline(p.pos + 1)
+		return !canContinueAfterTriggerAfterNewline(afterNL.Type), nil
+	}
+	if next.Type == token.MINUS {
+		if forceTrigger, decided := p.colonChoices[p.pos]; decided {
+			return !forceTrigger, nil
+		}
+		return false, &ambiguousColonSignal{colonIdx: p.pos, pos: p.cur().Pos}
+	}
+	return !canContinueAfterTriggerSameLine(next.Type), nil
 }
 
 func (p *Parser) parseArgList() ([]ast.Expr, []ast.NamedArg, error) {
@@ -961,9 +1069,6 @@ func (p *Parser) parsePrimary() (ast.Expr, error) {
 
 	case token.LPAREN:
 		return p.parseParenOrTuple()
-
-	case token.IF:
-		return p.parseIfExpr()
 
 	default:
 		return nil, fmt.Errorf("%s: unexpected token %s in expression", tok.Pos, tok)
@@ -1080,37 +1185,4 @@ func (p *Parser) parseParenOrTuple() (ast.Expr, error) {
 		return nil, err
 	}
 	return &ast.TupleLit{Pos: pos, Elems: elems}, nil
-}
-
-func (p *Parser) parseIfExpr() (ast.Expr, error) {
-	pos := p.cur().Pos
-	if _, err := p.expect(token.IF); err != nil {
-		return nil, err
-	}
-	cond, err := p.parseExpr()
-	if err != nil {
-		return nil, err
-	}
-	p.skipNewlines()
-	thenExpr, err := p.parseBraceExpr()
-	if err != nil {
-		return nil, err
-	}
-	nextTok, idx := p.peekNonNewline(p.pos)
-	if nextTok.Type != token.ELSE {
-		return nil, fmt.Errorf("%s: `if` expression requires an `else` branch in pure Soli", pos)
-	}
-	p.pos = idx
-	p.advance() // consume 'else'
-	p.skipNewlines()
-	var elseExpr ast.Expr
-	if p.cur().Type == token.IF {
-		elseExpr, err = p.parseIfExpr()
-	} else {
-		elseExpr, err = p.parseBraceExpr()
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &ast.IfExpr{Pos: pos, Cond: cond, Then: thenExpr, Else: elseExpr}, nil
 }

@@ -83,16 +83,16 @@ def jsonx {
     // --- Hybrid small-list 1-tuple (entries,) / mapx 3-tuple (entries, idx, live) JObj ---
     def find_linear(entries, i, n, key) {
         using list.get(entries, i): -> k
-        if i >= n { -1 }
-        else if !is_nil(k): && k == key { i }
-        else { find_linear(entries, i + 2, n, key): }
+        i >= n ? -1 :
+        !is_nil(k): && k == key ? i :
+        find_linear(entries, i + 2, n, key):
     }
 
     def build_idx(entries, i, n, tbl) {
         using list.get(entries, i): -> k
-        if i >= n { tbl }
-        else if is_nil(k): { build_idx(entries, i + 2, n, tbl): }
-        else { build_idx(entries, i + 2, n, mapx.put(tbl, bytes.from_str(k):, i):): }
+        i >= n ? tbl :
+        is_nil(k): ? build_idx(entries, i + 2, n, tbl): :
+        build_idx(entries, i + 2, n, mapx.put(tbl, bytes.from_str(k):, i):):
     }
 
     def obj_find(obj, key) {
@@ -100,11 +100,8 @@ def jsonx {
         using tuple.len(obj): == 1 -> is_small
         using tuple.get(obj, 1): -> idx
         using mapx.get(idx, bytes.from_str(key):): -> slot
-        if is_small || is_nil(idx): {
-            find_linear(entries, 0, list.len(entries):, key):
-        } else {
-            is_nil(slot): ? -1 : slot
-        }
+        is_small || is_nil(idx): ? find_linear(entries, 0, list.len(entries):, key): :
+        is_nil(slot): ? -1 : slot
     }
 
     def obj_has(obj, key) {
@@ -130,17 +127,17 @@ def jsonx {
         using obj_find(obj, key): -> slot
         using list.len(entries): -> n
         using list.push(list.push(entries, key):, val): -> ents2
-        if slot >= 0 {
+        slot >= 0 ? (
             is_small
                 ? (list.set(entries, slot + 1, val):,)
                 : (list.set(entries, slot + 1, val):, idx, live)
-        } else if is_nil(idx): {
+        ) :
+        is_nil(idx): ? (
             n >= 32
                 ? (ents2, build_idx(ents2, 0, n + 2, mapx.make(32):):, live + 1)
                 : (is_small ? (ents2,) : (ents2, nil, live + 1))
-        } else {
-            (ents2, mapx.put(idx, bytes.from_str(key):, n):, live + 1)
-        }
+        ) :
+        (ents2, mapx.put(idx, bytes.from_str(key):, n):, live + 1)
     }
 
     def obj_del(obj, key) {
@@ -150,13 +147,9 @@ def jsonx {
         using is_small ? list.len(entries): / 2 : tuple.get(obj, 2): -> live
         using obj_find(obj, key): -> slot
         using list.set(list.set(entries, slot, nil):, slot + 1, nil): -> ents2
-        if slot < 0 {
-            obj
-        } else if is_nil(idx): {
-            (ents2, nil, live - 1)
-        } else {
-            (ents2, mapx.put(idx, bytes.from_str(key):, -1):, live - 1)
-        }
+        slot < 0 ? obj :
+        is_nil(idx): ? (ents2, nil, live - 1) :
+        (ents2, mapx.put(idx, bytes.from_str(key):, -1):, live - 1)
     }
 
     def obj_len(obj) {
@@ -165,9 +158,9 @@ def jsonx {
 
     def collect_pairs(entries, i, n, acc) {
         using list.get(entries, i): -> k
-        if i >= n { acc }
-        else if is_nil(k): { collect_pairs(entries, i + 2, n, acc): }
-        else { collect_pairs(entries, i + 2, n, list.push(acc, (k, list.get(entries, i + 1):)):): }
+        i >= n ? acc :
+        is_nil(k): ? collect_pairs(entries, i + 2, n, acc): :
+        collect_pairs(entries, i + 2, n, list.push(acc, (k, list.get(entries, i + 1):)):):
     }
 
     def obj_pairs(obj) {
@@ -185,27 +178,22 @@ def jsonx {
         using bytes.utf8_decode_at(b, pb): -> db
         using tuple.first(da): -> ca
         using tuple.first(db): -> cb
-        if pa >= na {
+        pa >= na ? (
             pb >= nb ? 0 : -1
-        } else if pb >= nb {
-            1
-        } else if ca == cb {
-            cmp_utf16_bytes(a, tuple.second(da):, na, b, tuple.second(db):, nb):
-        } else {
-            utf16_rank(ca): < utf16_rank(cb): ? -1 : 1
-        }
+        ) :
+        pb >= nb ? 1 :
+        ca == cb ? cmp_utf16_bytes(a, tuple.second(da):, na, b, tuple.second(db):, nb): :
+        utf16_rank(ca): < utf16_rank(cb): ? -1 : 1
     }
 
     def cmp_utf16(a, b) {
         using bytes.from_str(a): -> ba
         using bytes.from_str(b): -> bb
-        if a == b {
-            0
-        } else if str.byte_len(a): == str.len(a): && str.byte_len(b): == str.len(b): {
+        a == b ? 0 :
+        str.byte_len(a): == str.len(a): && str.byte_len(b): == str.len(b): ? (
             a < b ? -1 : 1
-        } else {
-            cmp_utf16_bytes(ba, 0, bytes.len(ba):, bb, 0, bytes.len(bb):):
-        }
+        ) :
+        cmp_utf16_bytes(ba, 0, bytes.len(ba):, bb, 0, bytes.len(bb):):
     }
 
     // Sort list of (Str, JVal) pairs by UTF-16 code-unit order.
@@ -224,15 +212,12 @@ def jsonx {
     def merge_pairs(a, ia, na, b, ib, nb, out) {
         using list.get(a, ia): -> pa
         using list.get(b, ib): -> pb
-        if ia >= na {
+        ia >= na ? (
             ib >= nb ? out : merge_pairs(a, ia, na, b, ib + 1, nb, list.push(out, pb):):
-        } else if ib >= nb {
-            merge_pairs(a, ia + 1, na, b, ib, nb, list.push(out, pa):):
-        } else if cmp_utf16(tuple.first(pa):, tuple.first(pb):): <= 0 {
-            merge_pairs(a, ia + 1, na, b, ib, nb, list.push(out, pa):):
-        } else {
-            merge_pairs(a, ia, na, b, ib + 1, nb, list.push(out, pb):):
-        }
+        ) :
+        ib >= nb ? merge_pairs(a, ia + 1, na, b, ib, nb, list.push(out, pa):): :
+        cmp_utf16(tuple.first(pa):, tuple.first(pb):): <= 0 ? merge_pairs(a, ia + 1, na, b, ib, nb, list.push(out, pa):): :
+        merge_pairs(a, ia, na, b, ib + 1, nb, list.push(out, pb):):
     }
 
     def sort_pairs_range(pairs, lo, hi) {
@@ -240,13 +225,9 @@ def jsonx {
         using lo + len_r / 2 -> mid
         using sort_pairs_range(pairs, lo, mid): -> left
         using sort_pairs_range(pairs, mid, hi): -> right
-        if len_r <= 1 {
-            list.slice(pairs, lo, hi):
-        } else if len_r <= 12 {
-            ins_sort_pairs(list.slice(pairs, lo, hi):, 1, len_r):
-        } else {
-            merge_pairs(left, 0, list.len(left):, right, 0, list.len(right):, []):
-        }
+        len_r <= 1 ? list.slice(pairs, lo, hi): :
+        len_r <= 12 ? ins_sort_pairs(list.slice(pairs, lo, hi):, 1, len_r): :
+        merge_pairs(left, 0, list.len(left):, right, 0, list.len(right):, []):
     }
 
     def sort_pairs_utf16(pairs) {
@@ -263,10 +244,10 @@ def jsonx {
     }
 
     def hex_val(b) {
-        if b >= 0x30 && b <= 0x39 { b - 0x30 }
-        else if b >= 0x61 && b <= 0x66 { b - 0x61 + 10 }
-        else if b >= 0x41 && b <= 0x46 { b - 0x41 + 10 }
-        else { -1 }
+        b >= 0x30 && b <= 0x39 ? b - 0x30 :
+        b >= 0x61 && b <= 0x66 ? b - 0x61 + 10 :
+        b >= 0x41 && b <= 0x46 ? b - 0x41 + 10 :
+        -1
     }
 
     def parse_hex4(bs, pos, n) {
@@ -282,21 +263,14 @@ def jsonx {
     def scan_unicode_esc(bs, hit, n, stops, pre) {
         using parse_hex4(bs, hit + 2, n): -> u1
         using parse_hex4(bs, hit + 8, n): -> u2
-        if u1 < 0 {
-            result.err("invalid \\uXXXX escape in JSON string")
-        } else if u1 >= 0xDC00 && u1 <= 0xDFFF {
-            result.err("lone low surrogate in JSON string")
-        } else if u1 >= 0xD800 && u1 <= 0xDBFF {
-            if hit + 12 > n || bytes.get(bs, hit + 6): != 0x5C || bytes.get(bs, hit + 7): != 0x75 {
-                result.err("lone high surrogate in JSON string")
-            } else if u2 < 0xDC00 || u2 > 0xDFFF {
-                result.err("invalid surrogate pair in JSON string")
-            } else {
-                scan_string(bs, hit + 12, n, stops, bytes.push_utf8(pre, 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00)):):
-            }
-        } else {
-            scan_string(bs, hit + 6, n, stops, bytes.push_utf8(pre, u1):):
-        }
+        u1 < 0 ? result.err("invalid \\uXXXX escape in JSON string") :
+        u1 >= 0xDC00 && u1 <= 0xDFFF ? result.err("lone low surrogate in JSON string") :
+        u1 >= 0xD800 && u1 <= 0xDBFF ? (
+            hit + 12 > n || bytes.get(bs, hit + 6): != 0x5C || bytes.get(bs, hit + 7): != 0x75 ? result.err("lone high surrogate in JSON string") :
+            u2 < 0xDC00 || u2 > 0xDFFF ? result.err("invalid surrogate pair in JSON string") :
+            scan_string(bs, hit + 12, n, stops, bytes.push_utf8(pre, 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00)):):
+        ) :
+        scan_string(bs, hit + 6, n, stops, bytes.push_utf8(pre, u1):):
     }
 
     def scan_string(bs, pos, n, stops, acc) {
@@ -304,24 +278,20 @@ def jsonx {
         using bytes.get(bs, hit): -> b
         using hit > pos ? bytes.concat(acc, bytes.slice(bs, pos, hit):): : acc -> pre
         using bytes.get(bs, hit + 1): -> esc
-        if hit < 0 {
-            result.err("unterminated JSON string")
-        } else if b == 0x22 {
-            result.ok((bytes.to_str(pre):, hit + 1))
-        } else if b < 0x20 {
-            result.err("unescaped control character in JSON string")
-        } else if hit + 1 >= n {
-            result.err("unterminated escape sequence in JSON string")
-        } else if esc == 0x22 { scan_string(bs, hit + 2, n, stops, bytes.push_byte(pre, 0x22):): }
-        else if esc == 0x5C { scan_string(bs, hit + 2, n, stops, bytes.push_byte(pre, 0x5C):): }
-        else if esc == 0x2F { scan_string(bs, hit + 2, n, stops, bytes.push_byte(pre, 0x2F):): }
-        else if esc == 0x62 { scan_string(bs, hit + 2, n, stops, bytes.push_byte(pre, 0x08):): }
-        else if esc == 0x66 { scan_string(bs, hit + 2, n, stops, bytes.push_byte(pre, 0x0C):): }
-        else if esc == 0x6E { scan_string(bs, hit + 2, n, stops, bytes.push_byte(pre, 0x0A):): }
-        else if esc == 0x72 { scan_string(bs, hit + 2, n, stops, bytes.push_byte(pre, 0x0D):): }
-        else if esc == 0x74 { scan_string(bs, hit + 2, n, stops, bytes.push_byte(pre, 0x09):): }
-        else if esc == 0x75 { scan_unicode_esc(bs, hit, n, stops, pre): }
-        else { result.err("invalid escape sequence in JSON string") }
+        hit < 0 ? result.err("unterminated JSON string") :
+        b == 0x22 ? result.ok((bytes.to_str(pre):, hit + 1)) :
+        b < 0x20 ? result.err("unescaped control character in JSON string") :
+        hit + 1 >= n ? result.err("unterminated escape sequence in JSON string") :
+        esc == 0x22 ? scan_string(bs, hit + 2, n, stops, bytes.push_byte(pre, 0x22):): :
+        esc == 0x5C ? scan_string(bs, hit + 2, n, stops, bytes.push_byte(pre, 0x5C):): :
+        esc == 0x2F ? scan_string(bs, hit + 2, n, stops, bytes.push_byte(pre, 0x2F):): :
+        esc == 0x62 ? scan_string(bs, hit + 2, n, stops, bytes.push_byte(pre, 0x08):): :
+        esc == 0x66 ? scan_string(bs, hit + 2, n, stops, bytes.push_byte(pre, 0x0C):): :
+        esc == 0x6E ? scan_string(bs, hit + 2, n, stops, bytes.push_byte(pre, 0x0A):): :
+        esc == 0x72 ? scan_string(bs, hit + 2, n, stops, bytes.push_byte(pre, 0x0D):): :
+        esc == 0x74 ? scan_string(bs, hit + 2, n, stops, bytes.push_byte(pre, 0x09):): :
+        esc == 0x75 ? scan_unicode_esc(bs, hit, n, stops, pre): :
+        result.err("invalid escape sequence in JSON string")
     }
 
     def scan_digits(bs, pos, n) {
@@ -346,19 +316,12 @@ def jsonx {
         using has_exp ? scan_digits(bs, p_exp_digits, n): : p_frac -> p_end
         using !has_dot && !has_exp && (p_end - p0) <= 15 && !(p0 > start && d0 == 0x30) -> is_small_int
         using scan_int_fast(bs, p0, p_end, 0): -> mag
-        if p0 >= n || d0 < 0x30 || d0 > 0x39 {
-            result.err("invalid JSON number")
-        } else if d0 == 0x30 && p_int < n && bytes.get(bs, p_int): >= 0x30 && bytes.get(bs, p_int): <= 0x39 {
-            result.err("leading zero in JSON number")
-        } else if has_dot && p_frac == p_int + 1 {
-            result.err("missing fractional digits in JSON number")
-        } else if has_exp && p_end == p_exp_digits {
-            result.err("missing exponent digits in JSON number")
-        } else if is_small_int {
-            result.ok((p0 > start ? -mag : mag, p_end))
-        } else {
-            result.ok((bytes.slice(bs, start, p_end):, p_end))
-        }
+        p0 >= n || d0 < 0x30 || d0 > 0x39 ? result.err("invalid JSON number") :
+        d0 == 0x30 && p_int < n && bytes.get(bs, p_int): >= 0x30 && bytes.get(bs, p_int): <= 0x39 ? result.err("leading zero in JSON number") :
+        has_dot && p_frac == p_int + 1 ? result.err("missing fractional digits in JSON number") :
+        has_exp && p_end == p_exp_digits ? result.err("missing exponent digits in JSON number") :
+        is_small_int ? result.ok((p0 > start ? -mag : mag, p_end)) :
+        result.ok((bytes.slice(bs, start, p_end):, p_end))
     }
 
     def match_lit(bs, pos, n, lit) {
@@ -371,41 +334,26 @@ def jsonx {
         using skip_ws(bs, pos, n): -> pk
         using scan_string(bs, pk + 1, n, stops, bytes.empty:): -> kr
         using skip_ws(bs, tuple.second(kr.value):, n): -> pc
-        if pk >= n || bytes.get(bs, pk): != 0x22 {
-            result.err("expected string key in JSON object")
-        } else if !is(kr, result.ok): {
-            kr
-        } else if pc >= n || bytes.get(bs, pc): != 0x3A {
-            result.err("expected ':' after JSON object key")
-        } else {
-            parse_expect(bs, pc + 1, n, max_depth, stops, list.push(stack, ObjFrame(obj, tuple.first(kr.value):)):, depth):
-        }
+        pk >= n || bytes.get(bs, pk): != 0x22 ? result.err("expected string key in JSON object") :
+        !is(kr, result.ok): ? kr :
+        pc >= n || bytes.get(bs, pc): != 0x3A ? result.err("expected ':' after JSON object key") :
+        parse_expect(bs, pc + 1, n, max_depth, stops, list.push(stack, ObjFrame(obj, tuple.first(kr.value):)):, depth):
     }
 
     def parse_obj_open(bs, p, n, max_depth, stops, stack, depth) {
         using skip_ws(bs, p + 1, n): -> p1
-        if depth + 1 > max_depth {
-            result.err("JSON nesting depth exceeds max-depth {max_depth}")
-        } else if p1 >= n {
-            result.err("unterminated JSON object")
-        } else if bytes.get(bs, p1): == 0x7D {
-            parse_after(bs, p1 + 1, n, max_depth, stops, stack, depth, obj_empty:):
-        } else {
-            parse_obj_next_key(bs, p1, n, max_depth, stops, stack, depth + 1, obj_empty:):
-        }
+        depth + 1 > max_depth ? result.err("JSON nesting depth exceeds max-depth {max_depth}") :
+        p1 >= n ? result.err("unterminated JSON object") :
+        bytes.get(bs, p1): == 0x7D ? parse_after(bs, p1 + 1, n, max_depth, stops, stack, depth, obj_empty:): :
+        parse_obj_next_key(bs, p1, n, max_depth, stops, stack, depth + 1, obj_empty:):
     }
 
     def parse_arr_open(bs, p, n, max_depth, stops, stack, depth) {
         using skip_ws(bs, p + 1, n): -> p1
-        if depth + 1 > max_depth {
-            result.err("JSON nesting depth exceeds max-depth {max_depth}")
-        } else if p1 >= n {
-            result.err("unterminated JSON array")
-        } else if bytes.get(bs, p1): == 0x5D {
-            parse_after(bs, p1 + 1, n, max_depth, stops, stack, depth, []):
-        } else {
-            parse_expect(bs, p1, n, max_depth, stops, list.push(stack, ArrFrame([])):, depth + 1):
-        }
+        depth + 1 > max_depth ? result.err("JSON nesting depth exceeds max-depth {max_depth}") :
+        p1 >= n ? result.err("unterminated JSON array") :
+        bytes.get(bs, p1): == 0x5D ? parse_after(bs, p1 + 1, n, max_depth, stops, stack, depth, []): :
+        parse_expect(bs, p1, n, max_depth, stops, list.push(stack, ArrFrame([])):, depth + 1):
     }
 
     def parse_expect(bs, pos, n, max_depth, stops, stack, depth) {
@@ -413,35 +361,35 @@ def jsonx {
         using bytes.get(bs, p): -> b
         using scan_string(bs, p + 1, n, stops, bytes.empty:): -> sr
         using scan_number(bs, p, n): -> nr
-        if p >= n {
-            result.err("unexpected end of JSON input")
-        } else if b == 0x7B {
-            parse_obj_open(bs, p, n, max_depth, stops, stack, depth):
-        } else if b == 0x5B {
-            parse_arr_open(bs, p, n, max_depth, stops, stack, depth):
-        } else if b == 0x22 {
+        p >= n ? result.err("unexpected end of JSON input") :
+        b == 0x7B ? parse_obj_open(bs, p, n, max_depth, stops, stack, depth): :
+        b == 0x5B ? parse_arr_open(bs, p, n, max_depth, stops, stack, depth): :
+        b == 0x22 ? (
             !is(sr, result.ok):
                 ? sr
                 : parse_after(bs, tuple.second(sr.value):, n, max_depth, stops, stack, depth, tuple.first(sr.value):):
-        } else if b == 0x2D || (b >= 0x30 && b <= 0x39) {
+        ) :
+        b == 0x2D || (b >= 0x30 && b <= 0x39) ? (
             !is(nr, result.ok):
                 ? nr
                 : parse_after(bs, tuple.second(nr.value):, n, max_depth, stops, stack, depth, tuple.first(nr.value):):
-        } else if b == 0x74 {
+        ) :
+        b == 0x74 ? (
             match_lit(bs, p, n, tuple.get(jsonx_const:, 1):):
                 ? parse_after(bs, p + 4, n, max_depth, stops, stack, depth, true):
                 : result.err("invalid JSON literal")
-        } else if b == 0x66 {
+        ) :
+        b == 0x66 ? (
             match_lit(bs, p, n, tuple.get(jsonx_const:, 2):):
                 ? parse_after(bs, p + 5, n, max_depth, stops, stack, depth, false):
                 : result.err("invalid JSON literal")
-        } else if b == 0x6E {
+        ) :
+        b == 0x6E ? (
             match_lit(bs, p, n, tuple.get(jsonx_const:, 0):):
                 ? parse_after(bs, p + 4, n, max_depth, stops, stack, depth, nil):
                 : result.err("invalid JSON literal")
-        } else {
-            result.err("unexpected token in JSON at byte {p}")
-        }
+        ) :
+        result.err("unexpected token in JSON at byte {p}")
     }
 
     def parse_after(bs, pos, n, max_depth, stops, stack, depth, cur_val) {
@@ -451,27 +399,18 @@ def jsonx {
         using bytes.get(bs, p): -> b
         using list.push(top.items, cur_val): -> items2
         using obj_put(top.obj, top.key, cur_val): -> obj2
-        if list.is_empty(stack): {
+        list.is_empty(stack): ? (
             p == n ? result.ok(cur_val) : result.err("unexpected trailing token in JSON at byte {p}")
-        } else if p >= n {
-            result.err("unterminated JSON container")
-        } else if is(top, ArrFrame): {
-            if b == 0x2C {
-                parse_expect(bs, p + 1, n, max_depth, stops, list.push(rest, ArrFrame(items2)):, depth):
-            } else if b == 0x5D {
-                parse_after(bs, p + 1, n, max_depth, stops, rest, depth - 1, items2):
-            } else {
-                result.err("expected ',' or ']' in JSON array at byte {p}")
-            }
-        } else {
-            if b == 0x2C {
-                parse_obj_next_key(bs, p + 1, n, max_depth, stops, rest, depth, obj2):
-            } else if b == 0x7D {
-                parse_after(bs, p + 1, n, max_depth, stops, rest, depth - 1, obj2):
-            } else {
-                result.err("expected ',' or '}' in JSON object at byte {p}")
-            }
-        }
+        ) :
+        p >= n ? result.err("unterminated JSON container") :
+        is(top, ArrFrame): ? (
+            b == 0x2C ? parse_expect(bs, p + 1, n, max_depth, stops, list.push(rest, ArrFrame(items2)):, depth): :
+            b == 0x5D ? parse_after(bs, p + 1, n, max_depth, stops, rest, depth - 1, items2): :
+            result.err("expected ',' or ']' in JSON array at byte {p}")
+        ) :
+        b == 0x2C ? parse_obj_next_key(bs, p + 1, n, max_depth, stops, rest, depth, obj2): :
+        b == 0x7D ? parse_after(bs, p + 1, n, max_depth, stops, rest, depth - 1, obj2): :
+        result.err("expected ',' or '}' in JSON object at byte {p}")
     }
 
     def parse(bs, max_depth) {
@@ -501,11 +440,8 @@ def jsonx {
             : (b == 0x0D ? tuple.get(esc, 5):
             : (b == 0x09 ? tuple.get(esc, 6):
             : bytes.push_byte(bytes.push_byte(tuple.get(esc, 7):, hex_digit(b >> 4):):, hex_digit(b & 0x0F):):)))))) -> rep
-        if hit < 0 {
-            bytes.push_byte(pos < n ? bytes.concat(acc, bytes.slice(s, pos, n):): : acc, 0x22):
-        } else {
-            escape_str_loop(s, hit + 1, n, stops, esc, bytes.concat(pre, rep):):
-        }
+        hit < 0 ? bytes.push_byte(pos < n ? bytes.concat(acc, bytes.slice(s, pos, n):): : acc, 0x22): :
+        escape_str_loop(s, hit + 1, n, stops, esc, bytes.concat(pre, rep):):
     }
 
     def encode_string(s) {
@@ -520,13 +456,9 @@ def jsonx {
     // --- Iterative explicit-stack serializer (mode: 0=minify, 1=pretty, 2=canonical) ---
     def ser_num(mode, indent, stack, raw, out) {
         using parse_float(raw): -> rf
-        if mode != 2 {
-            ser_step(mode, indent, stack, bytes.concat(out, raw):):
-        } else if !is(rf, result.ok): || !float.is_finite(rf.value): {
-            result.err("non-finite JSON number in canonical mode")
-        } else {
-            ser_step(mode, indent, stack, bytes.concat(out, bytes.from_str(float.format_jcs(rf.value):):):):
-        }
+        mode != 2 ? ser_step(mode, indent, stack, bytes.concat(out, raw):): :
+        !is(rf, result.ok): || !float.is_finite(rf.value): ? result.err("non-finite JSON number in canonical mode") :
+        ser_step(mode, indent, stack, bytes.concat(out, bytes.from_str(float.format_jcs(rf.value):):):):
     }
 
     def ser_arr_open(mode, indent, stack, items, out) {
@@ -556,21 +488,13 @@ def jsonx {
 
     def ser_emit(mode, indent, stack, val, out) {
         using type_of(val): -> ty
-        if ty == "Nil" {
-            ser_step(mode, indent, stack, bytes.concat(out, tuple.get(jsonx_const:, 0):):):
-        } else if ty == "Bool" {
-            ser_step(mode, indent, stack, bytes.concat(out, val ? tuple.get(jsonx_const:, 1): : tuple.get(jsonx_const:, 2):):):
-        } else if ty == "Int" {
-            ser_step(mode, indent, stack, bytes.concat(out, bytes.from_str(to_str(val):):):):
-        } else if ty == "Bytes" {
-            ser_num(mode, indent, stack, val, out):
-        } else if ty == "Str" {
-            ser_step(mode, indent, stack, bytes.concat(out, encode_string(val):):):
-        } else if ty == "List" {
-            ser_arr_open(mode, indent, stack, val, out):
-        } else {
-            ser_obj_open(mode, indent, stack, val, out):
-        }
+        ty == "Nil" ? ser_step(mode, indent, stack, bytes.concat(out, tuple.get(jsonx_const:, 0):):): :
+        ty == "Bool" ? ser_step(mode, indent, stack, bytes.concat(out, val ? tuple.get(jsonx_const:, 1): : tuple.get(jsonx_const:, 2):):): :
+        ty == "Int" ? ser_step(mode, indent, stack, bytes.concat(out, bytes.from_str(to_str(val):):):): :
+        ty == "Bytes" ? ser_num(mode, indent, stack, val, out): :
+        ty == "Str" ? ser_step(mode, indent, stack, bytes.concat(out, encode_string(val):):): :
+        ty == "List" ? ser_arr_open(mode, indent, stack, val, out): :
+        ser_obj_open(mode, indent, stack, val, out):
     }
 
     def ser_step(mode, indent, stack, out) {
@@ -589,17 +513,15 @@ def jsonx {
         using mode == 1
             ? bytes.concat(out, tuple.get(jsonx_const:, 6):, indent_bytes(top.depth, indent):, encode_string(tuple.first(pi):):, tuple.get(jsonx_const:, 5):):
             : bytes.push_byte(bytes.concat(bytes.push_byte(out, 0x2C):, encode_string(tuple.first(pi):):):, 0x3A): -> obj_sep
-        if list.is_empty(stack): {
-            result.ok(out)
-        } else if is(top, SerArr): {
+        list.is_empty(stack): ? result.ok(out) :
+        is(top, SerArr): ? (
             top.i >= top.n
                 ? ser_step(mode, indent, rest, arr_close):
                 : ser_emit(mode, indent, list.push(rest, SerArr(top.items, top.i + 1, top.n, top.depth)):, list.get(top.items, top.i):, arr_sep):
-        } else {
-            top.i >= top.n
-                ? ser_step(mode, indent, rest, obj_close):
-                : ser_emit(mode, indent, list.push(rest, SerObj(top.pairs, top.i + 1, top.n, top.depth)):, tuple.second(pi):, obj_sep):
-        }
+        ) :
+        top.i >= top.n
+            ? ser_step(mode, indent, rest, obj_close):
+            : ser_emit(mode, indent, list.push(rest, SerObj(top.pairs, top.i + 1, top.n, top.depth)):, tuple.second(pi):, obj_sep):
     }
 
     def serialize(val, mode, indent) {
@@ -667,9 +589,9 @@ def jsonx {
     def num_equal(a, b) {
         using type_of(a): -> ta
         using type_of(b): -> tb
-        if ta == "Int" && tb == "Int" { a == b }
-        else if ta == "Bytes" && tb == "Bytes" && a == b { true }
-        else { norm_num(a): == norm_num(b): }
+        ta == "Int" && tb == "Int" ? a == b :
+        ta == "Bytes" && tb == "Bytes" && a == b ? true :
+        norm_num(a): == norm_num(b):
     }
 
     def num_is_int(v) {
@@ -680,30 +602,27 @@ def jsonx {
 
     // Deep structural JSON equality (RFC 6902 / JSON Schema Draft 2020-12: 1 == 1.0, key-order agnostic)
     def arr_equal(xs, ys, i, n) {
-        if i >= n { true }
-        else if !deep_equal(list.get(xs, i):, list.get(ys, i):): { false }
-        else { arr_equal(xs, ys, i + 1, n): }
+        i >= n ? true :
+        !deep_equal(list.get(xs, i):, list.get(ys, i):): ? false :
+        arr_equal(xs, ys, i + 1, n):
     }
 
     def obj_equal_loop(pairs, i, n, other) {
         using list.get(pairs, i): -> p
         using obj_lookup(other, tuple.first(p):): -> ov
-        if i >= n { true }
-        else if !tuple.first(ov): || !deep_equal(tuple.second(p):, tuple.second(ov):): { false }
-        else { obj_equal_loop(pairs, i + 1, n, other): }
+        i >= n ? true :
+        !tuple.first(ov): || !deep_equal(tuple.second(p):, tuple.second(ov):): ? false :
+        obj_equal_loop(pairs, i + 1, n, other):
     }
 
     def deep_equal(a, b) {
         using type_of(a): -> ta
         using type_of(b): -> tb
-        if (ta == "Int" || ta == "Bytes") && (tb == "Int" || tb == "Bytes") { num_equal(a, b): }
-        else if ta != tb { false }
-        else if ta == "Nil" { true }
-        else if ta == "Bool" || ta == "Str" { a == b }
-        else if ta == "List" {
-            list.len(a): == list.len(b): && arr_equal(a, b, 0, list.len(a):):
-        } else {
-            obj_len(a): == obj_len(b): && obj_equal_loop(obj_pairs(a):, 0, obj_len(a):, b):
-        }
+        (ta == "Int" || ta == "Bytes") && (tb == "Int" || tb == "Bytes") ? num_equal(a, b): :
+        ta != tb ? false :
+        ta == "Nil" ? true :
+        ta == "Bool" || ta == "Str" ? a == b :
+        ta == "List" ? list.len(a): == list.len(b): && arr_equal(a, b, 0, list.len(a):): :
+        obj_len(a): == obj_len(b): && obj_equal_loop(obj_pairs(a):, 0, obj_len(a):, b):
     }
 }

@@ -24,13 +24,9 @@ def helper(
     using (~0) & 0xff -> mask;
 ) {
     def step(i, limit, sum, bb) {
-        if i > limit {
-                (sum, bytes.to_str(bb):)
-            } else if i % 2 == 0 {
-                step(i + 1, limit, sum, bb):
-            } else {
-                step(i + 1, limit, sum + i, bytes.push_byte(bb, 0x30 + i):):
-            }
+        i > limit ? (sum, bytes.to_str(bb):) :
+        i % 2 == 0 ? step(i + 1, limit, sum, bb): :
+        step(i + 1, limit, sum + i, bytes.push_byte(bb, 0x30 + i):):
     }
 
     CheckRes(
@@ -46,11 +42,9 @@ def helper(
 }
 
 def main(using helper -> res;) {
-    if (res:).len_ok && (res:).nul_ok && (res:).neg_ok && (res:).idx_ok && (res:).slice_ok {
-            host.write_stdout((res:).lead, host.done_val((res:).pair):)
-        } else {
-            panic("assertion failed"):
-        }
+    (res:).len_ok && (res:).nul_ok && (res:).neg_ok && (res:).idx_ok && (res:).slice_ok
+        ? host.write_stdout((res:).lead, host.done_val((res:).pair):)
+        : panic("assertion failed"):
 }
 
 entry prod main():
@@ -77,19 +71,15 @@ def on_ok_open(res) {
     def on_read(data) {
         host.close_fd(res.value, host.write_stdout(data, host.exit(2)))
     }
-    if !is(res, result.ok): {
-        host.fail(1, "expected ok open"):
-    } else {
-        host.read_fd(res.value, 1024, on_read)
-    }
+    !is(res, result.ok):
+        ? host.fail(1, "expected ok open"):
+        : host.read_fd(res.value, 1024, on_read)
 }
 
 def on_miss_open(res) {
-    if !is(res, result.err): {
-        host.fail(1, "expected err on missing file"):
-    } else {
-        host.open_read("` + escapedPath + `", on_ok_open)
-    }
+    !is(res, result.err):
+        ? host.fail(1, "expected err on missing file"):
+        : host.open_read("` + escapedPath + `", on_ok_open)
 }
 
 entry host.open_read("` + escapedPath + `.nope", on_miss_open)
@@ -121,7 +111,7 @@ func TestNestedDefCallsDoNotLeakMemo(t *testing.T) {
 def fmt {
     def tag(n) { "line-{n}" }
     def loop(i, last) {
-        if i >= 5000 { last } else { loop(i + 1, tag(i):): }
+        i >= 5000 ? last : loop(i + 1, tag(i):):
     }
 }
 def main {

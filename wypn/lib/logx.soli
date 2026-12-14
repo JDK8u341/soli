@@ -58,13 +58,9 @@ def logx {
         def loop(i, acc) {
             using hex_digit_val(bytes.get(bs, i):): -> hi
             using hex_digit_val(bytes.get(bs, i + 1):): -> lo
-            if i >= 20 {
-                result.ok(bytes.from_list(acc):)
-            } else if hi < 0 || lo < 0 {
-                result.err("invalid hex in --rand-hex: {s}")
-            } else {
-                loop(i + 2, list.push(acc, (hi << 4) | lo):):
-            }
+            i >= 20 ? result.ok(bytes.from_list(acc):) :
+            hi < 0 || lo < 0 ? result.err("invalid hex in --rand-hex: {s}") :
+            loop(i + 2, list.push(acc, (hi << 4) | lo):):
         }
         n != 20 ? result.err("--rand-hex must be exactly 20 hex characters") : loop(0, []):
     }
@@ -148,13 +144,9 @@ def logx {
         using bytes.len(bs): -> n
         def loop(i, acc) {
             using bytes.get(bs, i): -> b
-            if i >= n {
-                acc
-            } else if b >= 0x41 && b <= 0x5A {
-                loop(i + 1, bytes.push_byte(acc, b + 32):):
-            } else {
-                loop(i + 1, bytes.push_byte(acc, b):):
-            }
+            i >= n ? acc :
+            b >= 0x41 && b <= 0x5A ? loop(i + 1, bytes.push_byte(acc, b + 32):): :
+            loop(i + 1, bytes.push_byte(acc, b):):
         }
         bytes.index_of_any(bs, "ABCDEFGHIJKLMNOPQRSTUVWXYZ", 0): < 0 ? bs : loop(0, bytes.empty:):
     }
@@ -168,9 +160,9 @@ def logx {
         using bytes.index_of_not_any(bs, " \t\r\n", 0): -> s
         def find_end(i) {
             using bytes.get(bs, i): -> b
-            if i < s { s }
-            else if b == 0x20 || b == 0x09 || b == 0x0D || b == 0x0A { find_end(i - 1): }
-            else { i + 1 }
+            i < s ? s :
+            b == 0x20 || b == 0x09 || b == 0x0D || b == 0x0A ? find_end(i - 1): :
+            i + 1
         }
         s < 0 ? bytes.empty: : bytes.slice(bs, s, find_end(n - 1):):
     }
@@ -179,13 +171,13 @@ def logx {
     // Levels: trace=0, debug=1, info=2, warn=3, error=4, off=5 (filter only)
     def parse_level(s, allow_off) {
         using ascii_lower_str(s): -> lc
-        if lc == "trace" { result.ok((0, "trace")) }
-        else if lc == "debug" { result.ok((1, "debug")) }
-        else if lc == "info" { result.ok((2, "info")) }
-        else if lc == "warn" { result.ok((3, "warn")) }
-        else if lc == "error" { result.ok((4, "error")) }
-        else if allow_off && lc == "off" { result.ok((5, "off")) }
-        else { result.err("unknown log level: {s}") }
+        lc == "trace" ? result.ok((0, "trace")) :
+        lc == "debug" ? result.ok((1, "debug")) :
+        lc == "info" ? result.ok((2, "info")) :
+        lc == "warn" ? result.ok((3, "warn")) :
+        lc == "error" ? result.ok((4, "error")) :
+        allow_off && lc == "off" ? result.ok((5, "off")) :
+        result.err("unknown log level: {s}")
     }
 
     // Parse filter string -> result.ok((global_level_int, [(prefix_bytes, level_int), ...]))
@@ -201,37 +193,30 @@ def logx {
             using eq >= 0 ? trim_ascii_ws(bytes.slice(part, 0, eq):): : bytes.empty: -> pfx
             using eq >= 0 ? trim_ascii_ws(bytes.slice(part, eq + 1, pn):): : part -> lvl_b
             using parse_level(bytes.to_str(lvl_b):, true): -> lr
-            if pos >= n {
-                result.err("empty directive in filter")
-            } else if pn == 0 {
-                result.err("empty directive in filter")
-            } else if eq >= 0 && (bytes.is_empty(pfx): || bytes.index_of(part, 0x3D, eq + 1): >= 0) {
-                result.err("malformed filter directive: {bytes.to_str(part):}")
-            } else if !is(lr, result.ok): {
-                lr
-            } else if eq < 0 {
+            pos >= n ? result.err("empty directive in filter") :
+            pn == 0 ? result.err("empty directive in filter") :
+            eq >= 0 && (bytes.is_empty(pfx): || bytes.index_of(part, 0x3D, eq + 1): >= 0) ? result.err("malformed filter directive: {bytes.to_str(part):}") :
+            !is(lr, result.ok): ? lr :
+            eq < 0 ? (
                 comma < 0
                     ? result.ok((tuple.first(lr.value):, rules))
                     : loop(comma + 1, tuple.first(lr.value):, rules):
-            } else {
-                comma < 0
-                    ? result.ok((glob, list.push(rules, (pfx, tuple.first(lr.value):)):))
-                    : loop(comma + 1, glob, list.push(rules, (pfx, tuple.first(lr.value):)):):
-            }
+            ) :
+            comma < 0
+                ? result.ok((glob, list.push(rules, (pfx, tuple.first(lr.value):)):))
+                : loop(comma + 1, glob, list.push(rules, (pfx, tuple.first(lr.value):)):):
         }
         bytes.is_empty(trim_ascii_ws(bs):): ? result.err("empty filter specification") : loop(0, 2, []):
     }
 
     def target_matches_prefix(target_b, tlen, pfx_b, plen) {
-        if tlen == plen {
-            target_b == pfx_b
-        } else if tlen > plen + 1 {
+        tlen == plen ? target_b == pfx_b :
+        tlen > plen + 1 ? (
             bytes.starts_with_at(target_b, 0, pfx_b): &&
                 bytes.get(target_b, plen): == 0x3A &&
                 bytes.get(target_b, plen + 1): == 0x3A
-        } else {
-            false
-        }
+        ) :
+        false
     }
 
     def filter_allows(flt, target_s, event_lvl) {
@@ -245,13 +230,9 @@ def logx {
             using list.get(rules, i): -> r
             using tuple.first(r): -> pb
             using bytes.len(pb): -> plen
-            if i >= rn {
-                event_lvl >= (best_len >= 0 ? best_lvl : glob)
-            } else if plen >= best_len && target_matches_prefix(tb, tlen, pb, plen): {
-                scan(i + 1, plen, tuple.second(r):):
-            } else {
-                scan(i + 1, best_len, best_lvl):
-            }
+            i >= rn ? event_lvl >= (best_len >= 0 ? best_lvl : glob) :
+            plen >= best_len && target_matches_prefix(tb, tlen, pb, plen): ? scan(i + 1, plen, tuple.second(r):): :
+            scan(i + 1, best_len, best_lvl):
         }
 
         rn == 0 ? event_lvl >= glob : scan(0, -1, glob):
@@ -259,21 +240,16 @@ def logx {
 
     // --- Recursive ASCII case-insensitive JSON redaction ---
     def redact_keys_has(keys, i, n, lc_k) {
-        if i >= n { false }
-        else if list.get(keys, i): == lc_k { true }
-        else { redact_keys_has(keys, i + 1, n, lc_k): }
+        i >= n ? false :
+        list.get(keys, i): == lc_k ? true :
+        redact_keys_has(keys, i + 1, n, lc_k):
     }
 
     def redact_val(v, keys, kn) {
-        if kn == 0 {
-            v
-        } else if jsonx.is_obj(v): {
-            redact_obj(jsonx.obj_pairs(v):, 0, list.len(jsonx.obj_pairs(v):):, keys, kn, jsonx.obj_empty:):
-        } else if jsonx.is_arr(v): {
-            redact_arr(v, 0, list.len(v):, keys, kn, []):
-        } else {
-            v
-        }
+        kn == 0 ? v :
+        jsonx.is_obj(v): ? redact_obj(jsonx.obj_pairs(v):, 0, list.len(jsonx.obj_pairs(v):):, keys, kn, jsonx.obj_empty:): :
+        jsonx.is_arr(v): ? redact_arr(v, 0, list.len(v):, keys, kn, []): :
+        v
     }
 
     def redact_obj(pairs, i, n, keys, kn, acc) {
@@ -301,9 +277,9 @@ def logx {
             using trim_ascii_ws(bytes.slice(bs, pos, end):): -> part
             using ascii_lower_str(bytes.to_str(part):): -> lc
             using bytes.is_empty(part): || redact_keys_has(acc, 0, list.len(acc):, lc): ? acc : list.push(acc, lc): -> acc2
-            if pos >= n { acc }
-            else if comma < 0 { acc2 }
-            else { loop(comma + 1, acc2): }
+            pos >= n ? acc :
+            comma < 0 ? acc2 :
+            loop(comma + 1, acc2):
         }
         n == 0 ? base_keys : loop(0, base_keys):
     }
@@ -320,23 +296,14 @@ def logx {
         using parse_level(tuple.second(r_lvl):, false): -> lv
         using tuple.first(r_fld): -> has_fld
         using has_fld ? tuple.second(r_fld): : jsonx.obj_empty: -> fld
-        if !is(pr, result.ok): {
-            result.err("invalid JSONL record: {pr.error}")
-        } else if !jsonx.is_obj(root): {
-            result.err("JSONL record must be a JSON object")
-        } else if !tuple.first(r_lvl): || !jsonx.is_str(tuple.second(r_lvl):): {
-            result.err("event record requires string 'level'")
-        } else if !is(lv, result.ok): {
-            lv
-        } else if !tuple.first(r_tgt): || !jsonx.is_str(tuple.second(r_tgt):): {
-            result.err("event record requires string 'target'")
-        } else if !tuple.first(r_msg): || !jsonx.is_str(tuple.second(r_msg):): {
-            result.err("event record requires string 'msg'")
-        } else if has_fld && !jsonx.is_obj(fld): {
-            result.err("event record 'fields' must be a JSON object")
-        } else {
-            result.ok((tuple.first(lv.value):, tuple.second(lv.value):, tuple.second(r_tgt):, tuple.second(r_msg):, fld))
-        }
+        !is(pr, result.ok): ? result.err("invalid JSONL record: {pr.error}") :
+        !jsonx.is_obj(root): ? result.err("JSONL record must be a JSON object") :
+        !tuple.first(r_lvl): || !jsonx.is_str(tuple.second(r_lvl):): ? result.err("event record requires string 'level'") :
+        !is(lv, result.ok): ? lv :
+        !tuple.first(r_tgt): || !jsonx.is_str(tuple.second(r_tgt):): ? result.err("event record requires string 'target'") :
+        !tuple.first(r_msg): || !jsonx.is_str(tuple.second(r_msg):): ? result.err("event record requires string 'msg'") :
+        has_fld && !jsonx.is_obj(fld): ? result.err("event record 'fields' must be a JSON object") :
+        result.ok((tuple.first(lv.value):, tuple.second(lv.value):, tuple.second(r_tgt):, tuple.second(r_msg):, fld))
     }
 
     // Format emitted JSONL output line (with trailing '\n').

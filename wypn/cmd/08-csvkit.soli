@@ -1,5 +1,5 @@
 // Challenge #08: Pure Streaming RFC 4180 CSV/TSV Codec & Hash Joiner (`csvkit`)
-// Idiomatic 7-keyword Pure Soli: `def` data records/ADTs + lazy `using` chains + `csvx` + `mapx` + `std/io`.
+// Idiomatic 5-keyword Pure Soli: `def` data records/ADTs + lazy `using` chains + `csvx` + `mapx` + `std/io`.
 import "../lib/coreio.soli"
 import "../lib/mapx.soli"
 import "../lib/csvx.soli"
@@ -26,35 +26,22 @@ def csvkit_pure {
         using bytes.index_of(line, 0x5C, p): -> bs
         using bs > p ? bytes.concat(acc, bytes.slice(line, p, bs):): : acc -> pre
         using bytes.get(line, bs + 1): -> nxt
-        if p >= end {
-            result.ok(acc)
-        } else if bs < 0 || bs >= end {
-            result.ok(bytes.concat(acc, bytes.slice(line, p, end):):)
-        } else if bs + 1 >= end {
-            result.err("dangling backslash in TSV")
-        } else if nxt == 0x5C {
-            decode_tsv_cell(line, bs + 2, end, bytes.push_byte(pre, 0x5C):):
-        } else if nxt == 0x74 {
-            decode_tsv_cell(line, bs + 2, end, bytes.push_byte(pre, 0x09):):
-        } else if nxt == 0x6E {
-            decode_tsv_cell(line, bs + 2, end, bytes.push_byte(pre, 0x0A):):
-        } else if nxt == 0x72 {
-            decode_tsv_cell(line, bs + 2, end, bytes.push_byte(pre, 0x0D):):
-        } else {
-            result.err("unknown TSV escape sequence")
-        }
+        p >= end ? result.ok(acc) :
+        bs < 0 || bs >= end ? result.ok(bytes.concat(acc, bytes.slice(line, p, end):):) :
+        bs + 1 >= end ? result.err("dangling backslash in TSV") :
+        nxt == 0x5C ? decode_tsv_cell(line, bs + 2, end, bytes.push_byte(pre, 0x5C):): :
+        nxt == 0x74 ? decode_tsv_cell(line, bs + 2, end, bytes.push_byte(pre, 0x09):): :
+        nxt == 0x6E ? decode_tsv_cell(line, bs + 2, end, bytes.push_byte(pre, 0x0A):): :
+        nxt == 0x72 ? decode_tsv_cell(line, bs + 2, end, bytes.push_byte(pre, 0x0D):): :
+        result.err("unknown TSV escape sequence")
     }
 
     def decode_tsv_fields(line, pos, n, fields) {
         using bytes.index_of(line, 0x09, pos): -> tab
         using decode_tsv_cell(line, pos, tab >= 0 ? tab : n, bytes.empty:): -> r
-        if !is(r, result.ok): {
-            r
-        } else if tab < 0 {
-            result.ok(list.push(fields, r.value):)
-        } else {
-            decode_tsv_fields(line, tab + 1, n, list.push(fields, r.value):):
-        }
+        !is(r, result.ok): ? r :
+        tab < 0 ? result.ok(list.push(fields, r.value):) :
+        decode_tsv_fields(line, tab + 1, n, list.push(fields, r.value):):
     }
 
     def decode_tsv_line(line) {
@@ -62,9 +49,9 @@ def csvkit_pure {
     }
 
     def find_col(hfields, want, hi, hn) {
-        if hi >= hn { -1 }
-        else if list.get(hfields, hi): == want { hi }
-        else { find_col(hfields, want, hi + 1, hn): }
+        hi >= hn ? -1 :
+        list.get(hfields, hi): == want ? hi :
+        find_col(hfields, want, hi + 1, hn):
     }
 
     // Unified pure CLI parser across all 5 subcommands via lazy `using` chain.
@@ -73,83 +60,68 @@ def csvkit_pure {
         using i + 1 < argc -> has_next
         using list.get(args, i + 1): -> nxt
         using parse_delim(nxt): -> d
-        if i >= argc {
-            result.ok(cfg)
-        } else if a == "--delim" && sub != "from-tsv" {
-            if !has_next { CliErr(2, "--delim requires a value") }
-            else if d < 0 { CliErr(2, "invalid --delim") }
-            else { parse_sub_args(sub, args, i + 2, argc, cfg(delim = d)): }
-        } else if a == "--strict-cols" && sub == "validate" {
-            parse_sub_args(sub, args, i + 1, argc, cfg(strict_cols = true)):
-        } else if a == "--cols" && sub == "select" {
+        i >= argc ? result.ok(cfg) :
+        a == "--delim" && sub != "from-tsv" ? (
+            !has_next ? CliErr(2, "--delim requires a value") :
+            d < 0 ? CliErr(2, "invalid --delim") :
+            parse_sub_args(sub, args, i + 2, argc, cfg(delim = d)):
+        ) :
+        a == "--strict-cols" && sub == "validate" ? parse_sub_args(sub, args, i + 1, argc, cfg(strict_cols = true)): :
+        a == "--cols" && sub == "select" ? (
             !has_next
                 ? CliErr(2, "--cols requires a value")
                 : parse_sub_args(sub, args, i + 2, argc, cfg(has_cols = true, cols_spec = nxt)):
-        } else if a == "--no-header" && sub == "select" {
-            parse_sub_args(sub, args, i + 1, argc, cfg(no_header = true)):
-        } else if a == "--left" && sub == "join" {
+        ) :
+        a == "--no-header" && sub == "select" ? parse_sub_args(sub, args, i + 1, argc, cfg(no_header = true)): :
+        a == "--left" && sub == "join" ? (
             !has_next
                 ? CliErr(2, "--left requires a value")
                 : parse_sub_args(sub, args, i + 2, argc, cfg(left_path = nxt)):
-        } else if a == "--right" && sub == "join" {
+        ) :
+        a == "--right" && sub == "join" ? (
             !has_next
                 ? CliErr(2, "--right requires a value")
                 : parse_sub_args(sub, args, i + 2, argc, cfg(right_path = nxt)):
-        } else if a == "--on" && sub == "join" {
+        ) :
+        a == "--on" && sub == "join" ? (
             !has_next
                 ? CliErr(2, "--on requires a value")
                 : parse_sub_args(sub, args, i + 2, argc, cfg(on_col = nxt)):
-        } else if a == "--how" && sub == "join" {
-            if !has_next { CliErr(2, "--how requires a value") }
-            else if nxt != "inner" && nxt != "left" { CliErr(2, "--how must be inner or left") }
-            else { parse_sub_args(sub, args, i + 2, argc, cfg(how = nxt)): }
-        } else if sub == "join" {
-            CliErr(2, "unknown flag in join: {a}")
-        } else if a != "-" && str.starts_with(a, "-"): {
-            CliErr(2, "unknown flag: {a}")
-        } else if cfg.has_file {
-            CliErr(2, "too many files")
-        } else {
-            parse_sub_args(sub, args, i + 1, argc, cfg(has_file = true, file_arg = a)):
-        }
+        ) :
+        a == "--how" && sub == "join" ? (
+            !has_next ? CliErr(2, "--how requires a value") :
+            nxt != "inner" && nxt != "left" ? CliErr(2, "--how must be inner or left") :
+            parse_sub_args(sub, args, i + 2, argc, cfg(how = nxt)):
+        ) :
+        sub == "join" ? CliErr(2, "unknown flag in join: {a}") :
+        a != "-" && str.starts_with(a, "-"): ? CliErr(2, "unknown flag: {a}") :
+        cfg.has_file ? CliErr(2, "too many files") :
+        parse_sub_args(sub, args, i + 1, argc, cfg(has_file = true, file_arg = a)):
     }
 
     def parse_no_header_idxs(parts, si, n, acc) {
         using list.get(parts, si): -> p
         using coreio.parse_uint_ascii(p): -> idx1
-        if si >= n {
-            result.ok(acc)
-        } else if idx1 <= 0 {
-            CliErr(2, "invalid 1-based column index: {p}")
-        } else {
-            parse_no_header_idxs(parts, si + 1, n, list.push(acc, idx1 - 1):):
-        }
+        si >= n ? result.ok(acc) :
+        idx1 <= 0 ? CliErr(2, "invalid 1-based column index: {p}") :
+        parse_no_header_idxs(parts, si + 1, n, list.push(acc, idx1 - 1):):
     }
 
     // --- Pure row processing helpers ---
     def validate_rows(rows, i, n, strict_cols, total_rows, cols) {
         using list.len(list.get(rows, i):): -> fc
-        if i >= n {
-            result.ok((total_rows, cols))
-        } else if total_rows == 0 {
-            validate_rows(rows, i + 1, n, strict_cols, 1, fc):
-        } else if strict_cols && fc != cols {
-            result.err("row {total_rows + 1}: expected {cols} cols, got {fc}")
-        } else {
-            validate_rows(rows, i + 1, n, strict_cols, total_rows + 1, cols):
-        }
+        i >= n ? result.ok((total_rows, cols)) :
+        total_rows == 0 ? validate_rows(rows, i + 1, n, strict_cols, 1, fc): :
+        strict_cols && fc != cols ? result.err("row {total_rows + 1}: expected {cols} cols, got {fc}") :
+        validate_rows(rows, i + 1, n, strict_cols, total_rows + 1, cols):
     }
 
     def resolve_header_cols(spec_parts, si, nspec, hfields, hn, acc) {
         using list.get(spec_parts, si): -> name
         using csvkit_pure.find_col(hfields, bytes.from_str(name):, 0, hn): -> found
-        if si >= nspec {
-            result.ok(acc)
-        } else if found < 0 {
-            result.err("unknown column: {name}")
-        } else {
-            resolve_header_cols(spec_parts, si + 1, nspec, hfields, hn, list.push(acc, found):):
-        }
+        si >= nspec ? result.ok(acc) :
+        found < 0 ? result.err("unknown column: {name}") :
+        resolve_header_cols(spec_parts, si + 1, nspec, hfields, hn, list.push(acc, found):):
     }
 
     def project_row(rf, rfn, col_idxs, si, nspec, empty, acc) {
@@ -163,21 +135,19 @@ def csvkit_pure {
         using list.get(rows, i): -> row
         using list.len(row): -> rn
         using resolve_header_cols(spec_parts, 0, nspec, row, rn, []): -> hres
-        if i >= nr {
-            RowOut(col_idxs, out_acc)
-        } else if is_nil(col_idxs): {
+        i >= nr ? RowOut(col_idxs, out_acc) :
+        is_nil(col_idxs): ? (
             !is(hres, result.ok):
                 ? hres
                 : select_rows_loop(
                     rows, i + 1, nr, hres.value, nspec, w, empty, spec_parts,
                     csv_writer.append_record(w, project_row(row, rn, hres.value, 0, nspec, empty, []):, out_acc):
                 ):
-        } else {
-            select_rows_loop(
-                rows, i + 1, nr, col_idxs, nspec, w, empty, spec_parts,
-                csv_writer.append_record(w, project_row(row, rn, col_idxs, 0, nspec, empty, []):, out_acc):
-            ):
-        }
+        ) :
+        select_rows_loop(
+            rows, i + 1, nr, col_idxs, nspec, w, empty, spec_parts,
+            csv_writer.append_record(w, project_row(row, rn, col_idxs, 0, nspec, empty, []):, out_acc):
+        ):
     }
 
     def append_tsv_escaped(f, pos, n, esc_stops, esc_bs, esc_t, esc_n, esc_r, acc) {
@@ -185,13 +155,9 @@ def csvkit_pure {
         using hit > pos ? bytes.concat(acc, bytes.slice(f, pos, hit):): : acc -> pre
         using bytes.get(f, hit): -> b
         using b == 0x5C ? esc_bs : (b == 0x09 ? esc_t : (b == 0x0A ? esc_n : esc_r)) -> rep
-        if pos >= n {
-            acc
-        } else if hit < 0 {
-            bytes.concat(acc, bytes.slice(f, pos, n):):
-        } else {
-            append_tsv_escaped(f, hit + 1, n, esc_stops, esc_bs, esc_t, esc_n, esc_r, bytes.concat(pre, rep):):
-        }
+        pos >= n ? acc :
+        hit < 0 ? bytes.concat(acc, bytes.slice(f, pos, n):): :
+        append_tsv_escaped(f, hit + 1, n, esc_stops, esc_bs, esc_t, esc_n, esc_r, bytes.concat(pre, rep):):
     }
 
     def append_tsv_fields(fields, fi, nf, tab, esc_stops, esc_bs, esc_t, esc_n, esc_r, acc) {
@@ -219,27 +185,18 @@ def csvkit_pure {
         using bytes.slice(chunk, pos, nl >= 0 ? nl : n): -> seg
         using bytes.is_empty(carry): ? seg : bytes.concat(carry, seg): -> raw
         using csvkit_pure.decode_tsv_line(raw): -> r
-        if pos >= n {
-            RowOut(carry, out_acc)
-        } else if nl < 0 {
-            RowOut(raw, out_acc)
-        } else if !is(r, result.ok): {
-            r
-        } else {
-            from_tsv_chunk(chunk, n, nl + 1, bytes.empty:, w, csv_writer.append_record(w, r.value, out_acc):):
-        }
+        pos >= n ? RowOut(carry, out_acc) :
+        nl < 0 ? RowOut(raw, out_acc) :
+        !is(r, result.ok): ? r :
+        from_tsv_chunk(chunk, n, nl + 1, bytes.empty:, w, csv_writer.append_record(w, r.value, out_acc):):
     }
 
     // --- Join pure helpers ---
     def scan_right_header(rh_fields, ri, rh_len, on_bytes, r_on, keep_idxs, keep_names) {
         using list.get(rh_fields, ri): -> col
-        if ri >= rh_len {
-            (r_on, keep_idxs, keep_names)
-        } else if col == on_bytes && r_on < 0 {
-            scan_right_header(rh_fields, ri + 1, rh_len, on_bytes, ri, keep_idxs, keep_names):
-        } else {
-            scan_right_header(rh_fields, ri + 1, rh_len, on_bytes, r_on, list.push(keep_idxs, ri):, list.push(keep_names, col):):
-        }
+        ri >= rh_len ? (r_on, keep_idxs, keep_names) :
+        col == on_bytes && r_on < 0 ? scan_right_header(rh_fields, ri + 1, rh_len, on_bytes, ri, keep_idxs, keep_names): :
+        scan_right_header(rh_fields, ri + 1, rh_len, on_bytes, r_on, list.push(keep_idxs, ri):, list.push(keep_names, col):):
     }
 
     def parse_right_rows(rows, i, nr, rinfo, on_bytes, empty, rmap) {
@@ -250,9 +207,8 @@ def csvkit_pure {
         using project_row(rf, rfn, rinfo.keep_idxs, 0, rinfo.n_rkeep, empty, []): -> vals
         using mapx.get(rmap, key): -> bucket
         using is_nil(bucket): ? mapx.put(rmap, key, [vals]): : mapx.put(rmap, key, list.push(bucket, vals):): -> next_rmap
-        if i >= nr {
-            RowOut((rinfo, rmap), empty)
-        } else if is_nil(rinfo): {
+        i >= nr ? RowOut((rinfo, rmap), empty) :
+        is_nil(rinfo): ? (
             tuple.get(scan_res, 0): < 0
                 ? result.err("join column not found in right CSV")
                 : parse_right_rows(
@@ -260,9 +216,8 @@ def csvkit_pure {
                     RightInfo(tuple.get(scan_res, 0):, tuple.get(scan_res, 1):, tuple.get(scan_res, 2):, list.len(tuple.get(scan_res, 1):):),
                     on_bytes, empty, rmap
                 ):
-        } else {
-            parse_right_rows(rows, i + 1, nr, rinfo, on_bytes, empty, next_rmap):
-        }
+        ) :
+        parse_right_rows(rows, i + 1, nr, rinfo, on_bytes, empty, next_rmap):
     }
 
     def pad_left_row(src, src_n, i, target_n, empty, dst) {
@@ -305,15 +260,13 @@ def csvkit_pure {
         using is_nil(matches):
             ? (how == "left" ? csv_writer.append_record(w, csvkit_pure.push_empties(0, rinfo.n_rkeep, empty, padded):, out_acc): : out_acc)
             : csvkit_pure.emit_matches(matches, 0, list.len(matches):, padded, rinfo.n_rkeep, w, out_acc): -> next_out
-        if i >= nr {
-            RowOut(linfo, out_acc)
-        } else if is_nil(linfo): {
+        i >= nr ? RowOut(linfo, out_acc) :
+        is_nil(linfo): ? (
             l_on < 0
                 ? result.err("join column not found in left CSV")
                 : join_rows_loop(rows, i + 1, nr, LeftInfo(l_on, lfn), rinfo, rmap, how, on_bytes, w, empty, csv_writer.append_record(w, hdr, out_acc):):
-        } else {
-            join_rows_loop(rows, i + 1, nr, linfo, rinfo, rmap, how, on_bytes, w, empty, next_out):
-        }
+        ) :
+        join_rows_loop(rows, i + 1, nr, linfo, rinfo, rmap, how, on_bytes, w, empty, next_out):
     }
 }
 
@@ -322,25 +275,17 @@ def csv_stream_file(path, delim, init_u, on_rows, on_eof_u, on_open_err) {
     def on_chunk(st, chunk) {
         using csv_parser.feed(tuple.first(st):, chunk): -> fres
         using on_rows(tuple.second(st):, fres.rows): -> rres
-        if !is(fres, csv_parser.Ok): {
-            io.err(1, "csvkit: {fres.error}\n")
-        } else if !is(rres, RowOut): {
-            io.err(1, "csvkit: {rres.error}\n")
-        } else {
-            io.write(rres.out, (fres.state, rres.state))
-        }
+        !is(fres, csv_parser.Ok): ? io.err(1, "csvkit: {fres.error}\n") :
+        !is(rres, RowOut): ? io.err(1, "csvkit: {rres.error}\n") :
+        io.write(rres.out, (fres.state, rres.state))
     }
 
     def on_eof(st) {
         using csv_parser.finish(tuple.first(st):): -> fin_res
         using on_rows(tuple.second(st):, fin_res.value): -> rres
-        if !is(fin_res, result.ok): {
-            io.fail(1, "csvkit: {fin_res.error}\n"):
-        } else if !is(rres, RowOut): {
-            io.fail(1, "csvkit: {rres.error}\n"):
-        } else {
-            on_eof_u(rres.state, rres.out):
-        }
+        !is(fin_res, result.ok): ? io.fail(1, "csvkit: {fin_res.error}\n"): :
+        !is(rres, RowOut): ? io.fail(1, "csvkit: {rres.error}\n"): :
+        on_eof_u(rres.state, rres.out):
     }
 
     io.stream_file(path, io.chunk_size:, (csv_parser.make(delim):, init_u), on_chunk, on_eof, on_open_err):
@@ -393,13 +338,9 @@ def start_select(cfg) {
         csv_write_final(out):
     }
 
-    if missing_cols {
-        io.fail(2, "csvkit: select requires non-empty --cols\n"):
-    } else if bad_idxs {
-        io.fail(ires.code, "csvkit: {ires.msg}\n"):
-    } else {
-        csv_stream_file(input_path, cfg.delim, preset, on_rows, on_eof, csv_open_err(cfg.file_arg):):
-    }
+    missing_cols ? io.fail(2, "csvkit: select requires non-empty --cols\n"): :
+    bad_idxs ? io.fail(ires.code, "csvkit: {ires.msg}\n"): :
+    csv_stream_file(input_path, cfg.delim, preset, on_rows, on_eof, csv_open_err(cfg.file_arg):):
 }
 
 // --- Subcommand 3: to-tsv ---
@@ -445,13 +386,9 @@ def start_from_tsv(cfg) {
 
     def on_eof(carry) {
         using csvkit_pure.decode_tsv_line(carry): -> r
-        if bytes.len(carry): == 0 {
-            host.flush(host.done())
-        } else if !is(r, result.ok): {
-            io.fail(1, "csvkit: {r.error}\n"):
-        } else {
-            csv_write_final(csv_writer.append_record(writer, r.value, empty):):
-        }
+        bytes.len(carry): == 0 ? host.flush(host.done()) :
+        !is(r, result.ok): ? io.fail(1, "csvkit: {r.error}\n"): :
+        csv_write_final(csv_writer.append_record(writer, r.value, empty):):
     }
 
     io.stream_file(input_path, io.chunk_size:, empty, on_chunk, on_eof, csv_open_err(cfg.file_arg):):
@@ -485,34 +422,22 @@ def start_join(cfg) {
         csv_stream_file(cfg.left_path, cfg.delim, nil, on_left_rows, on_left_eof, csv_open_err(cfg.left_path):):
     }
 
-    if str.len(cfg.left_path): == 0 || str.len(cfg.right_path): == 0 || str.len(cfg.on_col): == 0 {
-        io.fail(2, "csvkit: join requires --left, --right, and --on\n"):
-    } else {
-        csv_stream_file(cfg.right_path, cfg.delim, (nil, mapx.make(256):), on_right_rows, on_right_eof, csv_open_err(cfg.right_path):):
-    }
+    str.len(cfg.left_path): == 0 || str.len(cfg.right_path): == 0 || str.len(cfg.on_col): == 0 ? io.fail(2, "csvkit: join requires --left, --right, and --on\n"): :
+    csv_stream_file(cfg.right_path, cfg.delim, (nil, mapx.make(256):), on_right_rows, on_right_eof, csv_open_err(cfg.right_path):):
 }
 
 def on_args(args) {
     using list.len(args): -> argc
     using list.get(args, 0): -> sub
     using csvkit_pure.parse_sub_args(sub, args, 1, argc, CsvCfg()): -> res
-    if argc == 0 {
-        io.fail(2, "csvkit: missing subcommand\n"):
-    } else if sub != "validate" && sub != "select" && sub != "to-tsv" && sub != "from-tsv" && sub != "join" {
-        io.fail(2, "csvkit: unknown subcommand: {sub}\n"):
-    } else if is(res, CliErr): {
-        io.fail(res.code, "csvkit: {res.msg}\n"):
-    } else if sub == "validate" {
-        start_validate(res.value):
-    } else if sub == "select" {
-        start_select(res.value):
-    } else if sub == "to-tsv" {
-        start_to_tsv(res.value):
-    } else if sub == "from-tsv" {
-        start_from_tsv(res.value):
-    } else {
-        start_join(res.value):
-    }
+    argc == 0 ? io.fail(2, "csvkit: missing subcommand\n"): :
+    sub != "validate" && sub != "select" && sub != "to-tsv" && sub != "from-tsv" && sub != "join" ? io.fail(2, "csvkit: unknown subcommand: {sub}\n"): :
+    is(res, CliErr): ? io.fail(res.code, "csvkit: {res.msg}\n"): :
+    sub == "validate" ? start_validate(res.value): :
+    sub == "select" ? start_select(res.value): :
+    sub == "to-tsv" ? start_to_tsv(res.value): :
+    sub == "from-tsv" ? start_from_tsv(res.value): :
+    start_join(res.value):
 }
 
 entry prod io.with_args(on_args):

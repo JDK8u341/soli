@@ -9,7 +9,7 @@
 //   3 = query-path (emits matching local-name path text/CDATA lines)
 import "./jsonx.soli"
 
-def xmlx_const {
+memo def xmlx_const {
     (
         bytes.from_list([
             0, 1, 2, 3, 4, 5, 6, 7, 8,
@@ -32,7 +32,7 @@ def xmlx_const {
     )
 }
 
-def xmlx_json_frag {
+memo def xmlx_json_frag {
     (
         bytes.from_str("\{\"type\":\"start\",\"name\":"):,   // 0
         bytes.from_str(",\"ns\":"):,                         // 1
@@ -149,36 +149,27 @@ def xmlx {
     // --- Chunk-level UTF-8, BOM, legal XML Char, and \r\n/\r -> \n normalization ---
     def find_utf8_split(bs, n) {
         using bytes.get(bs, n - 1): -> last
-        if n == 0 || last < 0x80 {
-            n
-        } else {
-            find_utf8_lead(bs, n, n - 1, n - 4 > 0 ? n - 4 : 0):
-        }
+        n == 0 || last < 0x80 ? n :
+        find_utf8_lead(bs, n, n - 1, n - 4 > 0 ? n - 4 : 0):
     }
 
     def find_utf8_lead(bs, n, i, lo) {
         using bytes.get(bs, i): -> b
         using b >= 0xC2 && b <= 0xDF ? 2 : (b >= 0xE0 && b <= 0xEF ? 3 : (b >= 0xF0 && b <= 0xF4 ? 4 : 1)) -> need
-        if i < lo {
-            n
-        } else if (b & 0xC0) != 0x80 {
+        i < lo ? n :
+        (b & 0xC0) != 0x80 ? (
             n - i < need ? i : n
-        } else {
-            find_utf8_lead(bs, n, i - 1, lo):
-        }
+        ) :
+        find_utf8_lead(bs, n, i - 1, lo):
     }
 
     def check_non_ascii_chars(bs, pos) {
         using bytes.index_of_non_ascii(bs, pos): -> idx
         using bytes.utf8_decode_at(bs, idx): -> dec
         using tuple.first(dec): -> cp
-        if idx < 0 {
-            true
-        } else if cp < 0 || cp == 0xFFFE || cp == 0xFFFF {
-            false
-        } else {
-            check_non_ascii_chars(bs, tuple.second(dec):):
-        }
+        idx < 0 ? true :
+        cp < 0 || cp == 0xFFFE || cp == 0xFFFF ? false :
+        check_non_ascii_chars(bs, tuple.second(dec):):
     }
 
     def norm_eol_loop(bs, n, pos, acc) {
@@ -186,13 +177,9 @@ def xmlx {
         using cr > pos ? bytes.concat(acc, bytes.slice(bs, pos, cr):): : acc -> pre
         using bytes.push_byte(pre, 0x0A): -> with_nl
         using cr + 1 < n && bytes.get(bs, cr + 1): == 0x0A -> is_crlf
-        if cr < 0 {
-            (pos < n ? bytes.concat(acc, bytes.slice(bs, pos, n):): : acc, false)
-        } else if cr + 1 == n {
-            (with_nl, true)
-        } else {
-            norm_eol_loop(bs, n, is_crlf ? cr + 2 : cr + 1, with_nl):
-        }
+        cr < 0 ? (pos < n ? bytes.concat(acc, bytes.slice(bs, pos, n):): : acc, false) :
+        cr + 1 == n ? (with_nl, true) :
+        norm_eol_loop(bs, n, is_crlf ? cr + 2 : cr + 1, with_nl):
     }
 
     // Returns result.ok((norm_bytes, next_u8_carry, next_prev_cr, next_at_start)) or result.err(msg)
@@ -214,29 +201,19 @@ def xmlx {
         using bytes.index_of_non_ascii(body, 0): -> first_non_ascii
         using bytes.index_of(body, 0x0D, 0): -> first_cr
         using norm_eol_loop(body, bn, 0, bytes.empty:): -> eol_res
-        if wait_bom {
-            result.ok((bytes.empty:, data, prev_cr, true))
-        } else if bad_ctrl >= 0 {
-            result.err("illegal XML 1.0 control character")
-        } else if first_non_ascii >= 0 && (!bytes.is_valid_utf8(body): || !check_non_ascii_chars(body, first_non_ascii):) {
-            result.err("invalid UTF-8 or illegal XML 1.0 character")
-        } else if first_cr < 0 {
-            result.ok((body, next_carry, prev_cr && b0n == 0 ? true : false, false))
-        } else {
-            result.ok((tuple.first(eol_res):, next_carry, tuple.second(eol_res):, false))
-        }
+        wait_bom ? result.ok((bytes.empty:, data, prev_cr, true)) :
+        bad_ctrl >= 0 ? result.err("illegal XML 1.0 control character") :
+        first_non_ascii >= 0 && (!bytes.is_valid_utf8(body): || !check_non_ascii_chars(body, first_non_ascii):) ? result.err("invalid UTF-8 or illegal XML 1.0 character") :
+        first_cr < 0 ? result.ok((body, next_carry, prev_cr && b0n == 0 ? true : false, false)) :
+        result.ok((tuple.first(eol_res):, next_carry, tuple.second(eol_res):, false))
     }
 
     // --- Namespace & association-list helpers ---
     def ns_lookup_list(lst, i, n, prefix) {
         using list.get(lst, i): -> pair
-        if i >= n {
-            nil
-        } else if tuple.first(pair): == prefix {
-            tuple.second(pair):
-        } else {
-            ns_lookup_list(lst, i + 1, n, prefix):
-        }
+        i >= n ? nil :
+        tuple.first(pair): == prefix ? tuple.second(pair): :
+        ns_lookup_list(lst, i + 1, n, prefix):
     }
 
     def ns_lookup(frame, prefix) {
@@ -246,13 +223,11 @@ def xmlx {
 
     def ns_bind_list(lst, i, n, prefix, uri, out, found) {
         using list.get(lst, i): -> pair
-        if i >= n {
+        i >= n ? (
             found ? out : list.push(out, (prefix, uri)):
-        } else if tuple.first(pair): == prefix {
-            ns_bind_list(lst, i + 1, n, prefix, uri, list.push(out, (prefix, uri)):, true):
-        } else {
-            ns_bind_list(lst, i + 1, n, prefix, uri, list.push(out, pair):, found):
-        }
+        ) :
+        tuple.first(pair): == prefix ? ns_bind_list(lst, i + 1, n, prefix, uri, list.push(out, (prefix, uri)):, true): :
+        ns_bind_list(lst, i + 1, n, prefix, uri, list.push(out, pair):, found):
     }
 
     def ns_bind(frame, prefix, uri) {
@@ -263,13 +238,9 @@ def xmlx {
     }
 
     def list_has_str(lst, i, n, s) {
-        if i >= n {
-            false
-        } else if list.get(lst, i): == s {
-            true
-        } else {
-            list_has_str(lst, i + 1, n, s):
-        }
+        i >= n ? false :
+        list.get(lst, i): == s ? true :
+        list_has_str(lst, i + 1, n, s):
     }
 
     def add_unique_str(lst, s) {
@@ -278,23 +249,15 @@ def xmlx {
 
     def assoc_lookup(lst, i, n, key) {
         using list.get(lst, i): -> pair
-        if i >= n {
-            nil
-        } else if tuple.first(pair): == key {
-            tuple.second(pair):
-        } else {
-            assoc_lookup(lst, i + 1, n, key):
-        }
+        i >= n ? nil :
+        tuple.first(pair): == key ? tuple.second(pair): :
+        assoc_lookup(lst, i + 1, n, key):
     }
 
     def active_has(stack, name) {
-        if is_nil(stack): {
-            false
-        } else if tuple.first(stack): == name {
-            true
-        } else {
-            active_has(tuple.second(stack):, name):
-        }
+        is_nil(stack): ? false :
+        tuple.first(stack): == name ? true :
+        active_has(tuple.second(stack):, name):
     }
 
     // --- Fast QName / NCName scanning ---
@@ -304,17 +267,14 @@ def xmlx {
         using bytes.utf8_decode_at(buf, pos): -> dec
         using tuple.first(dec): -> cp
         using tuple.second(dec): -> next_p
-        if pos >= n {
-            pos
-        } else if b < 0x80 {
+        pos >= n ? pos :
+        b < 0x80 ? (
             ((b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39) || b == 0x5F || b == 0x2D || b == 0x2E)
                 ? scan_nc_slow(buf, n, pos + 1):
                 : pos
-        } else if cp >= 0 && is_non_ascii_name_char(cp): {
-            scan_nc_slow(buf, n, next_p):
-        } else {
-            pos
-        }
+        ) :
+        cp >= 0 && is_non_ascii_name_char(cp): ? scan_nc_slow(buf, n, next_p): :
+        pos
     }
 
     // Scan one NCName at `pos`. Returns end index (> pos) or -1 if invalid start char.
@@ -324,15 +284,12 @@ def xmlx {
         using e1 < 0 ? n : e1 -> end1
         using bytes.utf8_decode_at(buf, pos): -> dec
         using tuple.first(dec): -> cp
-        if pos >= n {
-            -1
-        } else if is_ascii_ncstart(b0): {
+        pos >= n ? -1 :
+        is_ascii_ncstart(b0): ? (
             end1 < n && bytes.get(buf, end1): >= 0x80 ? scan_nc_slow(buf, n, end1): : end1
-        } else if b0 >= 0x80 && cp >= 0 && is_non_ascii_name_start(cp): {
-            scan_nc_slow(buf, n, tuple.second(dec):):
-        } else {
-            -1
-        }
+        ) :
+        b0 >= 0x80 && cp >= 0 && is_non_ascii_name_start(cp): ? scan_nc_slow(buf, n, tuple.second(dec):): :
+        -1
     }
 
     // Scan QName at `pos` (inlined ASCII NCName fast path; avoids extra def call on 99.9% of tags/attrs).
@@ -347,29 +304,21 @@ def xmlx {
             : scan_ncname(buf, n, pos): -> e1
         using e1 >= 0 && e1 < n && bytes.get(buf, e1): == 0x3A -> has_colon
         using has_colon ? scan_ncname(buf, n, e1 + 1): : -1 -> e2
-        if pos >= n || e1 < 0 {
-            (-1, -1)
-        } else if !has_colon {
-            (e1, -1)
-        } else if e2 < 0 {
-            (-1, -1)
-        } else if e2 < n && bytes.get(buf, e2): == 0x3A {
-            (-1, -1)
-        } else {
-            (e2, e1)
-        }
+        pos >= n || e1 < 0 ? (-1, -1) :
+        !has_colon ? (e1, -1) :
+        e2 < 0 ? (-1, -1) :
+        e2 < n && bytes.get(buf, e2): == 0x3A ? (-1, -1) :
+        (e2, e1)
     }
 
     def skip_ws_norm(buf, n, pos) {
         using bytes.get(buf, pos): -> b
+        using pos + 1 < n ? bytes.get(buf, pos + 1): : -1 -> b1
         using bytes.index_of_not_any(buf, tuple.get(xmlx_const:, 3):, pos): -> p
-        if pos >= n {
-            n
-        } else if b != 0x20 && b != 0x09 && b != 0x0A {
-            pos
-        } else {
-            p < 0 ? n : p
-        }
+        pos >= n ? n :
+        b != 0x20 && b != 0x09 && b != 0x0A ? pos :
+        b == 0x20 && b1 != 0x20 && b1 != 0x09 && b1 != 0x0A ? pos + 1 :
+        p < 0 ? n : p
     }
 
     def skip_ws_raw(buf, n, pos) {
@@ -380,15 +329,10 @@ def xmlx {
     // --- Character reference & entity expansion ---
     def parse_dec_cp(bs, i, end, acc) {
         using bytes.get(bs, i): -> b
-        if i >= end {
-            acc
-        } else if b < 0x30 || b > 0x39 {
-            -1
-        } else if acc > 0x10FFFF {
-            -1
-        } else {
-            parse_dec_cp(bs, i + 1, end, acc * 10 + (b - 0x30)):
-        }
+        i >= end ? acc :
+        b < 0x30 || b > 0x39 ? -1 :
+        acc > 0x10FFFF ? -1 :
+        parse_dec_cp(bs, i + 1, end, acc * 10 + (b - 0x30)):
     }
 
     def hex_val(b) {
@@ -399,13 +343,9 @@ def xmlx {
 
     def parse_hex_cp(bs, i, end, acc) {
         using hex_val(bytes.get(bs, i):): -> hv
-        if i >= end {
-            acc
-        } else if hv < 0 || acc > 0x10FFFF {
-            -1
-        } else {
-            parse_hex_cp(bs, i + 1, end, acc * 16 + hv):
-        }
+        i >= end ? acc :
+        hv < 0 || acc > 0x10FFFF ? -1 :
+        parse_hex_cp(bs, i + 1, end, acc * 16 + hv):
     }
 
     def decode_char_ref(bs, start, semi) {
@@ -414,23 +354,18 @@ def xmlx {
         using is_hex
             ? (start + 1 < semi ? parse_hex_cp(bs, start + 1, semi, 0): : -1)
             : (start < semi ? parse_dec_cp(bs, start, semi, 0): : -1) -> cp
-        if start >= semi {
-            result.err("empty character reference")
-        } else if cp < 0 || !is_xml_char(cp): {
-            result.err("invalid or illegal XML character reference")
-        } else {
-            result.ok(cp)
-        }
+        start >= semi ? result.err("empty character reference") :
+        cp < 0 || !is_xml_char(cp): ? result.err("invalid or illegal XML character reference") :
+        result.ok(cp)
     }
 
     // Replace \t, \n, \r in literal attribute slice with single ASCII space 0x20.
     def norm_attr_ws_loop(bs, pos, end, acc) {
         using bytes.index_of_any(bs, "\t\n\r", pos): -> hit
-        if hit < 0 || hit >= end {
+        hit < 0 || hit >= end ? (
             pos < end ? bytes.concat(acc, bytes.slice(bs, pos, end):): : acc
-        } else {
-            norm_attr_ws_loop(bs, hit + 1, end, bytes.push_byte(hit > pos ? bytes.concat(acc, bytes.slice(bs, pos, hit):): : acc, 0x20):):
-        }
+        ) :
+        norm_attr_ws_loop(bs, hit + 1, end, bytes.push_byte(hit > pos ? bytes.concat(acc, bytes.slice(bs, pos, hit):): : acc, 0x20):):
     }
 
     // Expand entities in `bs[pos..end)`.
@@ -445,47 +380,30 @@ def xmlx {
         using in_entity ? exp_b + lit_len : exp_b -> exp_b1
         using lit_len == 0 ? acc : (is_attr ? norm_attr_ws_loop(bs, pos, lit_end, acc): : bytes.concat(acc, bytes.slice(bs, pos, lit_end):):) -> acc1
         using no_amp ? -1 : bytes.index_of(bs, 0x3B, amp + 1): -> semi
-        if in_entity && exp_b1 > max_b {
-            result.err("DTD entity expansion byte budget exceeded")
-        } else if no_amp {
-            result.ok((acc1, exp_c, exp_b1))
-        } else if semi < 0 || semi >= end || semi == amp + 1 {
-            result.err("unterminated or empty entity reference")
-        } else if bytes.get(bs, amp + 1): == 0x23 {
-            expand_char_ref_step(bs, amp + 2, semi, end, is_attr, in_entity, dtd_ents, active, exp_c, exp_b1, max_c, max_b, acc1):
-        } else {
-            expand_named_step(bs, amp + 1, semi, end, is_attr, in_entity, dtd_ents, active, exp_c, exp_b1, max_c, max_b, acc1):
-        }
+        in_entity && exp_b1 > max_b ? result.err("DTD entity expansion byte budget exceeded") :
+        no_amp ? result.ok((acc1, exp_c, exp_b1)) :
+        semi < 0 || semi >= end || semi == amp + 1 ? result.err("unterminated or empty entity reference") :
+        bytes.get(bs, amp + 1): == 0x23 ? expand_char_ref_step(bs, amp + 2, semi, end, is_attr, in_entity, dtd_ents, active, exp_c, exp_b1, max_c, max_b, acc1): :
+        expand_named_step(bs, amp + 1, semi, end, is_attr, in_entity, dtd_ents, active, exp_c, exp_b1, max_c, max_b, acc1):
     }
 
     def expand_char_ref_step(bs, cstart, semi, end, is_attr, in_entity, dtd_ents, active, exp_c, exp_b, max_c, max_b, acc) {
         using decode_char_ref(bs, cstart, semi): -> cr
         using bytes.push_utf8(acc, cr.value): -> acc2
         using in_entity ? exp_b + (bytes.len(acc2): - bytes.len(acc):) : exp_b -> exp_b2
-        if !is(cr, result.ok): {
-            cr
-        } else if in_entity && exp_b2 > max_b {
-            result.err("DTD entity expansion byte budget exceeded")
-        } else {
-            expand_segment(bs, semi + 1, end, is_attr, in_entity, dtd_ents, active, exp_c, exp_b2, max_c, max_b, acc2):
-        }
+        !is(cr, result.ok): ? cr :
+        in_entity && exp_b2 > max_b ? result.err("DTD entity expansion byte budget exceeded") :
+        expand_segment(bs, semi + 1, end, is_attr, in_entity, dtd_ents, active, exp_c, exp_b2, max_c, max_b, acc2):
     }
 
     def predefined_entity_byte(bs, start, semi) {
         using semi - start -> n
-        if n == 3 && bytes.starts_with_at(bs, start, "amp"): {
-            0x26
-        } else if n == 2 && bytes.starts_with_at(bs, start, "lt"): {
-            0x3C
-        } else if n == 2 && bytes.starts_with_at(bs, start, "gt"): {
-            0x3E
-        } else if n == 4 && bytes.starts_with_at(bs, start, "quot"): {
-            0x22
-        } else if n == 4 && bytes.starts_with_at(bs, start, "apos"): {
-            0x27
-        } else {
-            -1
-        }
+        n == 3 && bytes.starts_with_at(bs, start, "amp"): ? 0x26 :
+        n == 2 && bytes.starts_with_at(bs, start, "lt"): ? 0x3C :
+        n == 2 && bytes.starts_with_at(bs, start, "gt"): ? 0x3E :
+        n == 4 && bytes.starts_with_at(bs, start, "quot"): ? 0x22 :
+        n == 4 && bytes.starts_with_at(bs, start, "apos"): ? 0x27 :
+        -1
     }
 
     def expand_named_step(bs, nstart, semi, end, is_attr, in_entity, dtd_ents, active, exp_c, exp_b, max_c, max_b, acc) {
@@ -494,21 +412,16 @@ def xmlx {
         using assoc_lookup(dtd_ents, 0, list.len(dtd_ents):, name): -> ent_val
         using exp_c + 1 -> exp_c1
         using expand_segment(ent_val, 0, bytes.len(ent_val):, is_attr, true, dtd_ents, (name, active), exp_c1, exp_b, max_c, max_b, acc): -> sub
-        if pre_b >= 0 {
+        pre_b >= 0 ? (
             in_entity && exp_b + 1 > max_b
                 ? result.err("DTD entity expansion byte budget exceeded")
                 : expand_segment(bs, semi + 1, end, is_attr, in_entity, dtd_ents, active, exp_c, in_entity ? exp_b + 1 : exp_b, max_c, max_b, bytes.push_byte(acc, pre_b):):
-        } else if is_nil(ent_val): {
-            result.err("unknown entity: &{name};")
-        } else if active_has(active, name): {
-            result.err("recursive entity reference: &{name};")
-        } else if exp_c1 > max_c {
-            result.err("DTD entity expansion count exceeded")
-        } else if !is(sub, result.ok): {
-            sub
-        } else {
-            expand_segment(bs, semi + 1, end, is_attr, in_entity, dtd_ents, active, tuple.get(sub.value, 1):, tuple.get(sub.value, 2):, max_c, max_b, tuple.get(sub.value, 0):):
-        }
+        ) :
+        is_nil(ent_val): ? result.err("unknown entity: &{name};") :
+        active_has(active, name): ? result.err("recursive entity reference: &{name};") :
+        exp_c1 > max_c ? result.err("DTD entity expansion count exceeded") :
+        !is(sub, result.ok): ? sub :
+        expand_segment(bs, semi + 1, end, is_attr, in_entity, dtd_ents, active, tuple.get(sub.value, 1):, tuple.get(sub.value, 2):, max_c, max_b, tuple.get(sub.value, 0):):
     }
 
     // Expand character references ONLY inside a DTD <!ENTITY> definition value (XML 1.0 §4.4.5).
@@ -518,15 +431,10 @@ def xmlx {
         using done ? -1 : bytes.index_of(bs, 0x3B, hit + 2): -> semi
         using done || semi < 0 || semi >= end ? result.err("bad charref in DTD") : decode_char_ref(bs, hit + 2, semi): -> cr
         using hit > pos ? bytes.concat(acc, bytes.slice(bs, pos, hit):): : acc -> pre
-        if done {
-            result.ok(pos < end ? bytes.concat(acc, bytes.slice(bs, pos, end):): : acc)
-        } else if semi < 0 || semi >= end {
-            result.err("unterminated character reference in DTD entity")
-        } else if !is(cr, result.ok): {
-            cr
-        } else {
-            expand_dtd_charrefs(bs, semi + 1, end, bytes.push_utf8(pre, cr.value):):
-        }
+        done ? result.ok(pos < end ? bytes.concat(acc, bytes.slice(bs, pos, end):): : acc) :
+        semi < 0 || semi >= end ? result.err("unterminated character reference in DTD entity") :
+        !is(cr, result.ok): ? cr :
+        expand_dtd_charrefs(bs, semi + 1, end, bytes.push_utf8(pre, cr.value):):
     }
 
     // --- DOCTYPE scanning and internal subset parsing ---
@@ -537,23 +445,20 @@ def xmlx {
         using bytes.index_of(buf, b, pos + 1): -> qend
         using bytes.index_of_bytes(buf, "-->", pos + 4): -> cend
         using bytes.index_of_bytes(buf, "?>", pos + 2): -> pend
-        if pos >= n {
-            (-2, -1, -1)
-        } else if b == 0x22 || b == 0x27 {
+        pos >= n ? (-2, -1, -1) :
+        b == 0x22 || b == 0x27 ? (
             qend < 0 ? (-2, -1, -1) : scan_doctype(buf, n, qend + 1, in_sub, sub_open, sub_close):
-        } else if in_sub && b == 0x3C && pos + 3 < n && bytes.starts_with_at(buf, pos, "<!--"): {
+        ) :
+        in_sub && b == 0x3C && pos + 3 < n && bytes.starts_with_at(buf, pos, "<!--"): ? (
             cend < 0 ? (-2, -1, -1) : scan_doctype(buf, n, cend + 3, in_sub, sub_open, sub_close):
-        } else if in_sub && b == 0x3C && pos + 1 < n && bytes.get(buf, pos + 1): == 0x3F {
+        ) :
+        in_sub && b == 0x3C && pos + 1 < n && bytes.get(buf, pos + 1): == 0x3F ? (
             pend < 0 ? (-2, -1, -1) : scan_doctype(buf, n, pend + 2, in_sub, sub_open, sub_close):
-        } else if !in_sub && b == 0x5B {
-            scan_doctype(buf, n, pos + 1, true, pos + 1, -1):
-        } else if in_sub && b == 0x5D {
-            scan_doctype(buf, n, pos + 1, false, sub_open, pos):
-        } else if !in_sub && b == 0x3E {
-            (pos, sub_open, sub_close)
-        } else {
-            scan_doctype(buf, n, pos + 1, in_sub, sub_open, sub_close):
-        }
+        ) :
+        !in_sub && b == 0x5B ? scan_doctype(buf, n, pos + 1, true, pos + 1, -1): :
+        in_sub && b == 0x5D ? scan_doctype(buf, n, pos + 1, false, sub_open, pos): :
+        !in_sub && b == 0x3E ? (pos, sub_open, sub_close) :
+        scan_doctype(buf, n, pos + 1, in_sub, sub_open, sub_close):
     }
 
     // Parse internal DTD subset `buf[pos..end)` extracting `<!ENTITY name "val">` and rejecting SYSTEM/PUBLIC XXE.
@@ -561,33 +466,27 @@ def xmlx {
         using skip_ws_norm(buf, end, pos): -> p
         using bytes.index_of_bytes(buf, "-->", p + 4): -> cend
         using bytes.index_of_bytes(buf, "?>", p + 2): -> pend
-        if p >= end {
-            result.ok(ents)
-        } else if bytes.starts_with_at(buf, p, "<!--"): {
+        p >= end ? result.ok(ents) :
+        bytes.starts_with_at(buf, p, "<!--"): ? (
             cend < 0 || cend >= end ? result.err("unclosed comment in DTD") : parse_dtd_subset(buf, cend + 3, end, ents):
-        } else if bytes.starts_with_at(buf, p, "<?"): {
+        ) :
+        bytes.starts_with_at(buf, p, "<?"): ? (
             pend < 0 || pend >= end ? result.err("unclosed PI in DTD") : parse_dtd_subset(buf, pend + 2, end, ents):
-        } else if bytes.starts_with_at(buf, p, "<!ENTITY"): {
-            parse_dtd_entity(buf, p + 8, end, ents):
-        } else if bytes.starts_with_at(buf, p, "<!ELEMENT"): || bytes.starts_with_at(buf, p, "<!ATTLIST"): || bytes.starts_with_at(buf, p, "<!NOTATION"): {
-            skip_dtd_decl(buf, p + 2, end, ents):
-        } else {
-            result.err("unsupported or malformed declaration in DTD subset")
-        }
+        ) :
+        bytes.starts_with_at(buf, p, "<!ENTITY"): ? parse_dtd_entity(buf, p + 8, end, ents): :
+        bytes.starts_with_at(buf, p, "<!ELEMENT"): || bytes.starts_with_at(buf, p, "<!ATTLIST"): || bytes.starts_with_at(buf, p, "<!NOTATION"): ? skip_dtd_decl(buf, p + 2, end, ents): :
+        result.err("unsupported or malformed declaration in DTD subset")
     }
 
     def skip_dtd_decl(buf, pos, end, ents) {
         using bytes.get(buf, pos): -> b
         using bytes.index_of(buf, b, pos + 1): -> qend
-        if pos >= end {
-            result.err("unclosed declaration in DTD subset")
-        } else if b == 0x22 || b == 0x27 {
+        pos >= end ? result.err("unclosed declaration in DTD subset") :
+        b == 0x22 || b == 0x27 ? (
             qend < 0 || qend >= end ? result.err("unclosed string in DTD") : skip_dtd_decl(buf, qend + 1, end, ents):
-        } else if b == 0x3E {
-            parse_dtd_subset(buf, pos + 1, end, ents):
-        } else {
-            skip_dtd_decl(buf, pos + 1, end, ents):
-        }
+        ) :
+        b == 0x3E ? parse_dtd_subset(buf, pos + 1, end, ents): :
+        skip_dtd_decl(buf, pos + 1, end, ents):
     }
 
     def parse_dtd_entity(buf, pos, end, ents) {
@@ -602,17 +501,11 @@ def xmlx {
         using qend >= 0 && qend < end ? skip_ws_norm(buf, end, qend + 1): : end -> p3
         using qend >= 0 && qend < end ? expand_dtd_charrefs(buf, p2 + 1, qend, bytes.empty:): : result.err("bad entity value") -> val_res
         using !is_param && is_nil(assoc_lookup(ents, 0, list.len(ents):, name):): ? list.push(ents, (name, val_res.value)): : ents -> ents2
-        if p0 == pos || ne <= p1 || p2 == ne {
-            result.err("malformed <!ENTITY> declaration")
-        } else if bytes.starts_with_at(buf, p2, "SYSTEM"): || bytes.starts_with_at(buf, p2, "PUBLIC"): {
-            result.err("external entity (XXE) rejected")
-        } else if (q != 0x22 && q != 0x27) || qend < 0 || qend >= end || p3 >= end || bytes.get(buf, p3): != 0x3E {
-            result.err("malformed <!ENTITY> literal or closing '>'")
-        } else if !is(val_res, result.ok): {
-            val_res
-        } else {
-            parse_dtd_subset(buf, p3 + 1, end, ents2):
-        }
+        p0 == pos || ne <= p1 || p2 == ne ? result.err("malformed <!ENTITY> declaration") :
+        bytes.starts_with_at(buf, p2, "SYSTEM"): || bytes.starts_with_at(buf, p2, "PUBLIC"): ? result.err("external entity (XXE) rejected") :
+        (q != 0x22 && q != 0x27) || qend < 0 || qend >= end || p3 >= end || bytes.get(buf, p3): != 0x3E ? result.err("malformed <!ENTITY> literal or closing '>'") :
+        !is(val_res, result.ok): ? val_res :
+        parse_dtd_subset(buf, p3 + 1, end, ents2):
     }
 
     // --- C14N 1.0 escaping & sorting ---
@@ -621,11 +514,10 @@ def xmlx {
         using hit > pos ? bytes.concat(acc, bytes.slice(bs, pos, hit):): : acc -> pre
         using bytes.get(bs, hit): -> b
         using b == 0x26 ? "&amp;" : (b == 0x3C ? "&lt;" : (b == 0x3E ? "&gt;" : "&#xD;")) -> rep
-        if hit < 0 {
+        hit < 0 ? (
             pos < n ? bytes.concat(acc, bytes.slice(bs, pos, n):): : acc
-        } else {
-            c14n_escape_text_loop(bs, hit + 1, n, stops, bytes.concat(pre, rep):):
-        }
+        ) :
+        c14n_escape_text_loop(bs, hit + 1, n, stops, bytes.concat(pre, rep):):
     }
 
     def c14n_escape_text(bs) {
@@ -643,11 +535,10 @@ def xmlx {
             : (b == 0x22 ? "&quot;"
             : (b == 0x09 ? "&#x9;"
             : (b == 0x0A ? "&#xA;" : "&#xD;")))) -> rep
-        if hit < 0 {
+        hit < 0 ? (
             pos < n ? bytes.concat(acc, bytes.slice(bs, pos, n):): : acc
-        } else {
-            c14n_escape_attr_loop(bs, hit + 1, n, stops, bytes.concat(pre, rep):):
-        }
+        ) :
+        c14n_escape_attr_loop(bs, hit + 1, n, stops, bytes.concat(pre, rep):):
     }
 
     def c14n_escape_attr(bs) {
@@ -659,24 +550,19 @@ def xmlx {
     // Insertion sort for small attribute / namespace lists (by key_fn via comparator tag).
     // cmp_mode: 0 = pair first Str ASC, 1 = attr (ns_s ASC, local_s ASC)
     def item_less(a, b, cmp_mode) {
-        if cmp_mode == 0 {
-            tuple.first(a): < tuple.first(b):
-        } else {
-            tuple.get(a, 1): != tuple.get(b, 1):
-                ? tuple.get(a, 1): < tuple.get(b, 1):
-                : tuple.get(a, 2): < tuple.get(b, 2):
-        }
+        cmp_mode == 0 ? tuple.first(a): < tuple.first(b): :
+        tuple.get(a, 1): != tuple.get(b, 1):
+            ? tuple.get(a, 1): < tuple.get(b, 1):
+            : tuple.get(a, 2): < tuple.get(b, 2):
     }
 
     def insert_sorted(lst, i, n, item, cmp_mode, out, inserted) {
         using list.get(lst, i): -> cur
-        if i >= n {
+        i >= n ? (
             inserted ? out : list.push(out, item):
-        } else if !inserted && item_less(item, cur, cmp_mode): {
-            insert_sorted(lst, i + 1, n, item, cmp_mode, list.push(list.push(out, item):, cur):, true):
-        } else {
-            insert_sorted(lst, i + 1, n, item, cmp_mode, list.push(out, cur):, inserted):
-        }
+        ) :
+        !inserted && item_less(item, cur, cmp_mode): ? insert_sorted(lst, i + 1, n, item, cmp_mode, list.push(list.push(out, item):, cur):, true): :
+        insert_sorted(lst, i + 1, n, item, cmp_mode, list.push(out, cur):, inserted):
     }
 
     def sort_small(lst, i, n, cmp_mode, acc) {
@@ -720,22 +606,15 @@ def xmlx {
         using ns_lookup(parent_ns, pfx): -> prev
         using is_nil(prev): ? "" : prev -> prev_s
         using pfx == "" ? " xmlns=\"" : " xmlns:{pfx}=\"" -> head
-        if i >= n {
-            acc
-        } else if uri == prev_s {
-            emit_c14n_ns(ns_list, i + 1, n, parent_ns, acc):
-        } else {
-            emit_c14n_ns(ns_list, i + 1, n, parent_ns, bytes.concat(acc, head, c14n_escape_attr(bytes.from_str(uri):):, "\""):):
-        }
+        i >= n ? acc :
+        uri == prev_s ? emit_c14n_ns(ns_list, i + 1, n, parent_ns, acc): :
+        emit_c14n_ns(ns_list, i + 1, n, parent_ns, bytes.concat(acc, head, c14n_escape_attr(bytes.from_str(uri):):, "\""):):
     }
 
     def emit_c14n_attrs(attrs, i, n, acc) {
         using list.get(attrs, i): -> a
-        if i >= n {
-            acc
-        } else {
-            emit_c14n_attrs(attrs, i + 1, n, bytes.concat(acc, " ", tuple.first(a):, "=\"", c14n_escape_attr(tuple.get(a, 3):):, "\""):):
-        }
+        i >= n ? acc :
+        emit_c14n_attrs(attrs, i + 1, n, bytes.concat(acc, " ", tuple.first(a):, "=\"", c14n_escape_attr(tuple.get(a, 3):):, "\""):):
     }
 
     def emit_c14n_start(qname_b, decl_ns, reg_attrs, parent_ns, out) {
@@ -750,11 +629,10 @@ def xmlx {
     // Replace \n and \r with single space 0x20 for query-path output.
     def norm_query_nl_loop(bs, pos, n, stops, acc) {
         using bytes.index_of_any(bs, stops, pos): -> hit
-        if hit < 0 {
+        hit < 0 ? (
             pos < n ? bytes.concat(acc, bytes.slice(bs, pos, n):): : acc
-        } else {
-            norm_query_nl_loop(bs, hit + 1, n, stops, bytes.push_byte(hit > pos ? bytes.concat(acc, bytes.slice(bs, pos, hit):): : acc, 0x20):):
-        }
+        ) :
+        norm_query_nl_loop(bs, hit + 1, n, stops, bytes.push_byte(hit > pos ? bytes.concat(acc, bytes.slice(bs, pos, hit):): : acc, 0x20):):
     }
 
     def norm_query_nl(bs) {
@@ -764,24 +642,16 @@ def xmlx {
 
     // --- Attribute list duplicate & namespace validation ---
     def raw_attrs_has(lst, i, n, raw_b) {
-        if i >= n {
-            false
-        } else if list.get(lst, i): == raw_b {
-            true
-        } else {
-            raw_attrs_has(lst, i + 1, n, raw_b):
-        }
+        i >= n ? false :
+        list.get(lst, i): == raw_b ? true :
+        raw_attrs_has(lst, i + 1, n, raw_b):
     }
 
     def resolved_has_expanded(lst, i, n, ns_s, local_s) {
         using list.get(lst, i): -> item
-        if i >= n {
-            false
-        } else if tuple.get(item, 1): == ns_s && tuple.get(item, 2): == local_s {
-            true
-        } else {
-            resolved_has_expanded(lst, i + 1, n, ns_s, local_s):
-        }
+        i >= n ? false :
+        tuple.get(item, 1): == ns_s && tuple.get(item, 2): == local_s ? true :
+        resolved_has_expanded(lst, i + 1, n, ns_s, local_s):
     }
 
     // Resolve regular attributes against `ns_frame`, reject unbound prefix or duplicate (ns, local).
@@ -795,15 +665,10 @@ def xmlx {
         using col >= 0 ? bytes.to_str(bytes.slice(raw_b, 0, col):): : "" -> pfx
         using col >= 0 ? bytes.to_str(bytes.slice(raw_b, col + 1, bytes.len(raw_b):):): : bytes.to_str(raw_b): -> loc
         using col >= 0 ? ns_lookup(ns_frame, pfx): : "" -> uri
-        if i >= n {
-            result.ok(out)
-        } else if col >= 0 && is_nil(uri): {
-            result.err("unbound namespace prefix on attribute: {pfx}")
-        } else if resolved_has_expanded(out, 0, list.len(out):, uri, loc): {
-            result.err("duplicate expanded attribute ({uri}, {loc})")
-        } else {
-            resolve_reg_attrs(raw_reg, i + 1, n, ns_frame, list.push(out, (bytes.to_str(raw_b):, uri, loc, val_b)):):
-        }
+        i >= n ? result.ok(out) :
+        col >= 0 && is_nil(uri): ? result.err("unbound namespace prefix on attribute: {pfx}") :
+        resolved_has_expanded(out, 0, list.len(out):, uri, loc): ? result.err("duplicate expanded attribute ({uri}, {loc})") :
+        resolve_reg_attrs(raw_reg, i + 1, n, ns_frame, list.push(out, (bytes.to_str(raw_b):, uri, loc, val_b)):):
     }
 
     // Parse start-tag attributes starting at `pos` (right after element QName).
@@ -811,29 +676,44 @@ def xmlx {
     //   (0, next_pos, is_empty, ns_frame, decl_ns, seen_ns_uris, reg_attrs, has_prefixed, exp_c, exp_b) on OK
     //   (1, 0, ...) on NEED_MORE
     //   (2, err_msg, ...) on ERROR
-    def parse_attrs(buf, n, pos, is_eof, mode, need_ws, next_lt, next_amp, dtd_ents, max_c, max_b, exp_c, exp_b, ns_frame, decl_ns, seen_ns, seen_raw, reg_attrs, has_prefixed) {
+    def parse_attrs(buf, n, pos, is_eof, mode, need_ws, next_lt, next_amp, dtd_ents, max_c, max_b, exp_c, exp_b, ns_frame, decl_ns, seen_ns, seen1, seen2, seen_rest, reg_attrs, has_prefixed) {
         using skip_ws_norm(buf, n, pos): -> p
         using p < n ? bytes.get(buf, p): : -1 -> b
-        if p >= n {
+        using (mode == 0 || mode == 3) && b != 0x78 && ((b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || b == 0x5F) -> fast_cand
+        using fast_cand ? bytes.index_of_not_any(buf, tuple.get(xmlx_const:, 2):, p + 1): : -1 -> fast_ne
+        using fast_ne >= 0 && fast_ne + 2 < n && bytes.get(buf, fast_ne): == 0x3D ? bytes.get(buf, fast_ne + 1): : -1 -> fast_q
+        using (fast_q == 0x22 || fast_q == 0x27) ? bytes.index_of(buf, fast_q, fast_ne + 2): : -1 -> fast_qend
+        using fast_qend >= 0 && (next_lt < 0 || next_lt >= fast_qend) && (next_amp < 0 || next_amp >= fast_qend) -> fast_ok
+        using bytes.slice(buf, p, fast_ne): -> fast_raw
+        using (!is_nil(seen1): && seen1 == fast_raw) || (!is_nil(seen2): && seen2 == fast_raw) || (list.len(seen_rest): > 0 && raw_attrs_has(seen_rest, 0, list.len(seen_rest):, fast_raw):) -> fast_dup
+        p >= n ? (
             is_eof ? (2, "unclosed start tag") : (1,)
-        } else if b == 0x3E {
-            (0, p + 1, false, ns_frame, decl_ns, seen_ns, reg_attrs, has_prefixed, exp_c, exp_b)
-        } else if b == 0x2F {
-            if p + 1 >= n {
+        ) :
+        b == 0x3E ? (0, p + 1, false, ns_frame, decl_ns, seen_ns, reg_attrs, has_prefixed, exp_c, exp_b) :
+        b == 0x2F ? (
+            p + 1 >= n ? (
                 is_eof ? (2, "unclosed empty-element tag") : (1,)
-            } else if bytes.get(buf, p + 1): == 0x3E {
-                (0, p + 2, true, ns_frame, decl_ns, seen_ns, reg_attrs, has_prefixed, exp_c, exp_b)
-            } else {
-                (2, "expected '>' after '/' in start tag")
-            }
-        } else if need_ws && p == pos {
-            (2, "missing whitespace before attribute")
-        } else {
-            parse_one_attr(buf, n, p, is_eof, mode, next_lt, next_amp, dtd_ents, max_c, max_b, exp_c, exp_b, ns_frame, decl_ns, seen_ns, seen_raw, reg_attrs, has_prefixed):
-        }
+            ) :
+            bytes.get(buf, p + 1): == 0x3E ? (0, p + 2, true, ns_frame, decl_ns, seen_ns, reg_attrs, has_prefixed, exp_c, exp_b) :
+            (2, "expected '>' after '/' in start tag")
+        ) :
+        need_ws && p == pos ? (2, "missing whitespace before attribute") :
+        fast_ok ? (
+            fast_dup ? (2, "duplicate attribute name") :
+            parse_attrs(
+                buf, n, fast_qend + 1, is_eof, mode, true, next_lt, next_amp, dtd_ents, max_c, max_b,
+                exp_c, exp_b, ns_frame, decl_ns, seen_ns,
+                is_nil(seen1): ? fast_raw : seen1,
+                !is_nil(seen1): && is_nil(seen2): ? fast_raw : seen2,
+                !is_nil(seen1): && !is_nil(seen2): ? list.push(seen_rest, fast_raw): : seen_rest,
+                has_prefixed ? list.push(reg_attrs, (fast_raw, -1, bytes.empty:)): : reg_attrs,
+                has_prefixed
+            ):
+        ) :
+        parse_one_attr(buf, n, p, is_eof, mode, next_lt, next_amp, dtd_ents, max_c, max_b, exp_c, exp_b, ns_frame, decl_ns, seen_ns, seen1, seen2, seen_rest, reg_attrs, has_prefixed):
     }
 
-    def parse_one_attr(buf, n, p, is_eof, mode, next_lt, next_amp, dtd_ents, max_c, max_b, exp_c, exp_b, ns_frame, decl_ns, seen_ns, seen_raw, reg_attrs, has_prefixed) {
+    def parse_one_attr(buf, n, p, is_eof, mode, next_lt, next_amp, dtd_ents, max_c, max_b, exp_c, exp_b, ns_frame, decl_ns, seen_ns, seen1, seen2, seen_rest, reg_attrs, has_prefixed) {
         using scan_qname(buf, n, p): -> qn
         using tuple.first(qn): -> ne
         using tuple.second(qn): -> col_abs
@@ -845,24 +725,20 @@ def xmlx {
         using direct_q ? p_eq + 1 : (has_eq ? skip_ws_norm(buf, n, p_eq + 1): : n) -> p_q
         using p_q < n ? bytes.get(buf, p_q): : -1 -> q
         using (q == 0x22 || q == 0x27) ? bytes.index_of(buf, q, p_q + 1): : -1 -> qend
-        if hit_eof_name {
+        hit_eof_name ? (
             is_eof ? (2, "unclosed attribute name") : (1,)
-        } else if ne < 0 {
-            (2, "invalid attribute name")
-        } else if p_eq >= n || (has_eq && p_q >= n) || ((q == 0x22 || q == 0x27) && qend < 0) {
+        ) :
+        ne < 0 ? (2, "invalid attribute name") :
+        p_eq >= n || (has_eq && p_q >= n) || ((q == 0x22 || q == 0x27) && qend < 0) ? (
             is_eof ? (2, "unclosed attribute") : (1,)
-        } else if !has_eq {
-            (2, "expected '=' after attribute name")
-        } else if q != 0x22 && q != 0x27 {
-            (2, "expected quoted attribute value")
-        } else if next_lt >= 0 && next_lt > p_q && next_lt < qend {
-            (2, "raw '<' not allowed in attribute value")
-        } else {
-            finish_one_attr(buf, n, p, ne, col_abs, p_q + 1, qend, is_eof, mode, next_lt, next_amp, dtd_ents, max_c, max_b, exp_c, exp_b, ns_frame, decl_ns, seen_ns, seen_raw, reg_attrs, has_prefixed):
-        }
+        ) :
+        !has_eq ? (2, "expected '=' after attribute name") :
+        q != 0x22 && q != 0x27 ? (2, "expected quoted attribute value") :
+        next_lt >= 0 && next_lt > p_q && next_lt < qend ? (2, "raw '<' not allowed in attribute value") :
+        finish_one_attr(buf, n, p, ne, col_abs, p_q + 1, qend, is_eof, mode, next_lt, next_amp, dtd_ents, max_c, max_b, exp_c, exp_b, ns_frame, decl_ns, seen_ns, seen1, seen2, seen_rest, reg_attrs, has_prefixed):
     }
 
-    def finish_one_attr(buf, n, p, ne, col_abs, vstart, vend, is_eof, mode, next_lt, next_amp, dtd_ents, max_c, max_b, exp_c, exp_b, ns_frame, decl_ns, seen_ns, seen_raw, reg_attrs, has_prefixed) {
+    def finish_one_attr(buf, n, p, ne, col_abs, vstart, vend, is_eof, mode, next_lt, next_amp, dtd_ents, max_c, max_b, exp_c, exp_b, ns_frame, decl_ns, seen_ns, seen1, seen2, seen_rest, reg_attrs, has_prefixed) {
         using ne - p -> nlen
         using bytes.slice(buf, p, ne): -> raw_b
         using col_abs >= 0 ? col_abs - p : -1 -> col_rel
@@ -871,70 +747,64 @@ def xmlx {
         using maybe_amp ? bytes.index_of(buf, 0x26, vstart): : -1 -> amp_pos
         using amp_pos >= 0 && amp_pos < vend -> has_amp
         using is_xmlns || mode == 1 || mode == 2 || has_amp -> need_decode
-        using list.len(seen_raw): -> sr_n
+        using (!is_nil(seen1): && seen1 == raw_b) || (!is_nil(seen2): && seen2 == raw_b) || (list.len(seen_rest): > 0 && raw_attrs_has(seen_rest, 0, list.len(seen_rest):, raw_b):) -> is_dup
+        using is_nil(seen1): ? raw_b : seen1 -> next_s1
+        using !is_nil(seen1): && is_nil(seen2): ? raw_b : seen2 -> next_s2
+        using !is_nil(seen1): && !is_nil(seen2): ? list.push(seen_rest, raw_b): : seen_rest -> next_sr
         using has_amp
             ? expand_segment(buf, vstart, vend, true, false, dtd_ents, nil, exp_c, exp_b, max_c, max_b, bytes.empty:):
             : result.ok((norm_attr_ws_loop(buf, vstart, vend, bytes.empty:):, exp_c, exp_b)) -> val_res
-        if sr_n > 0 && raw_attrs_has(seen_raw, 0, sr_n, raw_b): {
-            (2, "duplicate attribute name")
-        } else if !need_decode {
+        is_dup ? (2, "duplicate attribute name") :
+        !need_decode ? (
             parse_attrs(
                 buf, n, vend + 1, is_eof, mode, true, next_lt, next_amp, dtd_ents, max_c, max_b,
                 exp_c, exp_b,
                 ns_frame, decl_ns, seen_ns,
-                list.push(seen_raw, raw_b):,
+                next_s1, next_s2, next_sr,
                 col_rel >= 0 || has_prefixed
                     ? list.push(reg_attrs, (raw_b, col_rel, bytes.empty:)):
                     : reg_attrs,
                 has_prefixed || col_rel >= 0
             ):
-        } else if !is(val_res, result.ok): {
-            (2, val_res.error)
-        } else if is_xmlns {
+        ) :
+        !is(val_res, result.ok): ? (2, val_res.error) :
+        is_xmlns ? (
             apply_xmlns_attr(
                 buf, n, vend + 1, is_eof, mode, next_lt, next_amp, dtd_ents, max_c, max_b,
                 tuple.get(val_res.value, 1):, tuple.get(val_res.value, 2):,
-                ns_frame, decl_ns, seen_ns, list.push(seen_raw, raw_b):, reg_attrs, has_prefixed,
+                ns_frame, decl_ns, seen_ns, next_s1, next_s2, next_sr, reg_attrs, has_prefixed,
                 nlen == 5 ? "" : bytes.to_str(bytes.slice(raw_b, 6, nlen):):,
                 bytes.to_str(tuple.get(val_res.value, 0):):
             ):
-        } else {
-            parse_attrs(
-                buf, n, vend + 1, is_eof, mode, true, next_lt, next_amp, dtd_ents, max_c, max_b,
-                tuple.get(val_res.value, 1):, tuple.get(val_res.value, 2):,
-                ns_frame, decl_ns, seen_ns,
-                list.push(seen_raw, raw_b):,
-                mode == 1 || mode == 2 || col_rel >= 0 || has_prefixed
-                    ? list.push(reg_attrs, (raw_b, col_rel, tuple.get(val_res.value, 0):)):
-                    : reg_attrs,
-                has_prefixed || col_rel >= 0
-            ):
-        }
+        ) :
+        parse_attrs(
+            buf, n, vend + 1, is_eof, mode, true, next_lt, next_amp, dtd_ents, max_c, max_b,
+            tuple.get(val_res.value, 1):, tuple.get(val_res.value, 2):,
+            ns_frame, decl_ns, seen_ns,
+            next_s1, next_s2, next_sr,
+            mode == 1 || mode == 2 || col_rel >= 0 || has_prefixed
+                ? list.push(reg_attrs, (raw_b, col_rel, tuple.get(val_res.value, 0):)):
+                : reg_attrs,
+            has_prefixed || col_rel >= 0
+        ):
     }
 
-    def apply_xmlns_attr(buf, n, next_p, is_eof, mode, next_lt, next_amp, dtd_ents, max_c, max_b, exp_c, exp_b, ns_frame, decl_ns, seen_ns, seen_raw, reg_attrs, has_prefixed, pfx, uri) {
+    def apply_xmlns_attr(buf, n, next_p, is_eof, mode, next_lt, next_amp, dtd_ents, max_c, max_b, exp_c, exp_b, ns_frame, decl_ns, seen_ns, seen1, seen2, seen_rest, reg_attrs, has_prefixed, pfx, uri) {
         using "http://www.w3.org/XML/1998/namespace" -> xml_uri
         using "http://www.w3.org/2000/xmlns/" -> xmlns_uri
-        if pfx != "" && uri == "" {
-            (2, "xmlns:{pfx} cannot be bound to empty URI in XML Namespaces 1.0")
-        } else if pfx == "xmlns" {
-            (2, "prefix 'xmlns' cannot be declared")
-        } else if uri == xmlns_uri {
-            (2, "cannot bind namespace URI {xmlns_uri}")
-        } else if pfx == "xml" && uri != xml_uri {
-            (2, "cannot rebind reserved 'xml' prefix")
-        } else if pfx != "xml" && uri == xml_uri {
-            (2, "cannot bind non-xml prefix to reserved xml namespace")
-        } else {
-            parse_attrs(
-                buf, n, next_p, is_eof, mode, true, next_lt, next_amp, dtd_ents, max_c, max_b,
-                exp_c, exp_b,
-                ns_bind(ns_frame, pfx, uri):,
-                mode == 2 ? list.push(decl_ns, (pfx, uri)): : decl_ns,
-                add_unique_str(seen_ns, uri):,
-                seen_raw, reg_attrs, has_prefixed
-            ):
-        }
+        pfx != "" && uri == "" ? (2, "xmlns:{pfx} cannot be bound to empty URI in XML Namespaces 1.0") :
+        pfx == "xmlns" ? (2, "prefix 'xmlns' cannot be declared") :
+        uri == xmlns_uri ? (2, "cannot bind namespace URI {xmlns_uri}") :
+        pfx == "xml" && uri != xml_uri ? (2, "cannot rebind reserved 'xml' prefix") :
+        pfx != "xml" && uri == xml_uri ? (2, "cannot bind non-xml prefix to reserved xml namespace") :
+        parse_attrs(
+            buf, n, next_p, is_eof, mode, true, next_lt, next_amp, dtd_ents, max_c, max_b,
+            exp_c, exp_b,
+            ns_bind(ns_frame, pfx, uri):,
+            mode == 2 ? list.push(decl_ns, (pfx, uri)): : decl_ns,
+            add_unique_str(seen_ns, uri):,
+            seen1, seen2, seen_rest, reg_attrs, has_prefixed
+        ):
     }
 
     // --- Main chunk streaming state machine ---
@@ -947,14 +817,15 @@ def xmlx {
     ) {
         using bytes.get(buf, pos): -> b0
         using pos + 1 < n ? bytes.get(buf, pos + 1): : -1 -> b1
-        if pos >= n {
+        pos >= n ? (
             ChunkOk(
                 bytes.empty:,
                 (bytes.empty:, false, false, bytes.empty:, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf),
                 out
             )
-        } else if b0 == 0x3C {
-            if pos + 1 >= n {
+        ) :
+        b0 == 0x3C ? (
+            pos + 1 >= n ? (
                 is_eof
                     ? ChunkErr("unexpected '<' at EOF")
                     : ChunkOk(
@@ -962,22 +833,14 @@ def xmlx {
                         (bytes.empty:, false, false, bytes.empty:, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf),
                         out
                     )
-            } else if b1 == 0x2F {
-                handle_end_tag(buf, n, pos, is_eof, cfg, next_lt, next_amp, has_rbrack, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
-            } else if b1 == 0x21 {
-                handle_bang(buf, n, pos, is_eof, cfg, next_lt, next_amp, has_rbrack, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
-            } else if b1 == 0x3F {
-                handle_pi(buf, n, pos, is_eof, cfg, next_lt, next_amp, has_rbrack, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
-            } else {
-                handle_start_tag(buf, n, pos, is_eof, cfg, next_lt, next_amp, has_rbrack, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
-            }
-        } else {
-            if depth > 0 && b0 == 0x0A && b1 == 0x3C && (tuple.get(cfg, 0): == 0 || (tuple.get(cfg, 0): == 3 && match_d != tuple.get(cfg, 5):)) {
-                parse_buf(buf, n, pos + 1, is_eof, cfg, pos + 1, next_amp, has_rbrack, true, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
-            } else {
-                handle_text(buf, n, pos, is_eof, cfg, next_lt, next_amp, has_rbrack, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
-            }
-        }
+            ) :
+            b1 == 0x2F ? handle_end_tag(buf, n, pos, is_eof, cfg, next_lt, next_amp, has_rbrack, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out): :
+            b1 == 0x21 ? handle_bang(buf, n, pos, is_eof, cfg, next_lt, next_amp, has_rbrack, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out): :
+            b1 == 0x3F ? handle_pi(buf, n, pos, is_eof, cfg, next_lt, next_amp, has_rbrack, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out): :
+            handle_start_tag(buf, n, pos, is_eof, cfg, next_lt, next_amp, has_rbrack, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
+        ) :
+        depth > 0 && b0 == 0x0A && b1 == 0x3C && (tuple.get(cfg, 0): == 0 || (tuple.get(cfg, 0): == 3 && match_d != tuple.get(cfg, 5):)) ? parse_buf(buf, n, pos + 1, is_eof, cfg, pos + 1, next_amp, has_rbrack, true, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out): :
+        handle_text(buf, n, pos, is_eof, cfg, next_lt, next_amp, has_rbrack, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
     }
 
     def need_more_at(buf, n, pos, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out) {
@@ -1003,29 +866,38 @@ def xmlx {
         using gt >= 0 && pos + 2 + tlen <= gt && bytes.starts_with_at(buf, pos + 2, top_qb): && after_name == gt -> slow_match
         using fast_match ? pos + 2 + tlen + 1 : gt + 1 -> next_p
         using mode == 3 && match_d == qlen && depth == qlen -> emit_q
-        using emit_q ? bytes.push_byte(bytes.concat(out, q_buf):, 0x0A):
+        using emit_q ? bytes.concat(out, q_buf, "\n"):
             : (mode == 1 ? emit_event_end(bytes.to_str(top_qb):, top_ns, bytes.to_str(top_loc):, out):
             : (mode == 2 ? bytes.concat(out, "</", top_qb, ">"): : out)) -> out1
         using match_d >= depth ? depth - 1 : match_d -> next_md
         using emit_q ? bytes.empty: : q_buf -> next_qb
-        if depth == 0 {
-            ChunkErr("unexpected closing tag outside root")
-        } else if fast_match {
-            parse_buf(buf, n, next_p, is_eof, cfg, next_lt, next_amp, has_rbrack, true, seen_doctype, seen_root, depth - 1, prev_stack, prev_ns, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, next_md, next_qb, out1):
-        } else if gt < 0 {
+        depth == 0 ? ChunkErr("unexpected closing tag outside root") :
+        fast_match ? parse_buf(buf, n, next_p, is_eof, cfg, next_lt, next_amp, has_rbrack, true, seen_doctype, seen_root, depth - 1, prev_stack, prev_ns, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, next_md, next_qb, out1): :
+        gt < 0 ? (
             is_eof
                 ? ChunkErr("unclosed end tag")
                 : need_more_at(buf, n, pos, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
-        } else if !slow_match {
-            ChunkErr("mismatched closing tag")
-        } else {
-            parse_buf(buf, n, next_p, is_eof, cfg, next_lt, next_amp, has_rbrack, true, seen_doctype, seen_root, depth - 1, prev_stack, prev_ns, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, next_md, next_qb, out1):
-        }
+        ) :
+        !slow_match ? ChunkErr("mismatched closing tag") :
+        parse_buf(buf, n, next_p, is_eof, cfg, next_lt, next_amp, has_rbrack, true, seen_doctype, seen_root, depth - 1, prev_stack, prev_ns, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, next_md, next_qb, out1):
     }
 
     def handle_start_tag(buf, n, pos, is_eof, cfg, next_lt, next_amp, has_rbrack, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out) {
         using tuple.get(cfg, 0): -> mode
         using tuple.get(cfg, 1): -> max_depth
+        using tuple.get(cfg, 4): -> qparts
+        using tuple.get(cfg, 5): -> qlen
+        using bytes.get(buf, pos + 1): -> b0
+        using (b0 >= 0x41 && b0 <= 0x5A) || (b0 >= 0x61 && b0 <= 0x7A) || b0 == 0x5F -> asc0
+        using asc0 ? bytes.index_of_not_any(buf, tuple.get(xmlx_const:, 2):, pos + 2): : -1 -> asc_ne
+        using asc_ne >= 0 ? bytes.get(buf, asc_ne): : -1 -> asc_stop
+        using asc_stop == 0x3E && (mode == 0 || mode == 3) -> fast_open
+        using bytes.slice(buf, pos + 1, asc_ne): -> fast_qb
+        using depth + 1 -> new_d
+        using new_d > max_d_seen ? new_d : max_d_seen -> new_max_d
+        using mode == 3 && match_d == depth && new_d <= qlen && fast_qb == list.get(qparts, depth): -> fast_step_m
+        using fast_step_m ? new_d : match_d -> fast_md
+        using mode == 3 && fast_step_m && new_d == qlen -> fast_entered
         using scan_qname(buf, n, pos + 1): -> qn
         using tuple.first(qn): -> ne
         using tuple.second(qn): -> col_abs
@@ -1034,52 +906,61 @@ def xmlx {
         using ne >= 0 && !hit_eof_name && ne + 1 < n && bytes.get(buf, ne): == 0x2F && bytes.get(buf, ne + 1): == 0x3E -> no_attr_empty
         using next_lt > pos ? next_lt : bytes.index_of(buf, 0x3C, pos + 1): -> cur_lt
         using next_amp < 0 ? -1 : (next_amp > pos ? next_amp : bytes.index_of(buf, 0x26, pos + 1):) -> cur_amp
-        if depth == 0 && seen_root {
-            ChunkErr("multiple root elements")
-        } else if depth + 1 > max_depth {
-            ChunkErr("maximum element depth {max_depth} exceeded")
-        } else if hit_eof_name {
+        depth == 0 && seen_root ? ChunkErr("multiple root elements") :
+        depth + 1 > max_depth ? ChunkErr("maximum element depth {max_depth} exceeded") :
+        fast_open ? (
+            parse_buf(
+                buf, n, asc_ne + 1, is_eof, cfg, next_lt, next_amp, has_rbrack,
+                true, seen_doctype, true, new_d,
+                (fast_qb, fast_qb, tuple.first(ns_frame):, ns_frame, elem_stack), ns_frame,
+                dtd_ents, exp_c, exp_b, elem_count + 1, new_max_d, seen_ns,
+                fast_md, fast_entered ? bytes.empty: : q_buf, out
+            ):
+        ) :
+        asc_stop == 0x20 ? (
+            parse_start_tag_with_attrs(
+                buf, n, pos, asc_ne, -1, is_eof, cfg, cur_lt, cur_amp, has_rbrack,
+                seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame,
+                dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out
+            ):
+        ) :
+        hit_eof_name ? (
             is_eof
                 ? ChunkErr("unclosed start tag")
                 : need_more_at(buf, n, pos, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
-        } else if ne < 0 {
-            ChunkErr("invalid element name")
-        } else if no_attr_open || no_attr_empty {
+        ) :
+        ne < 0 ? ChunkErr("invalid element name") :
+        no_attr_open || no_attr_empty ? (
             finish_start_tag(
                 buf, n, pos + 1, ne, col_abs, no_attr_open ? ne + 1 : ne + 2, no_attr_empty,
                 is_eof, cfg, next_lt, next_amp, has_rbrack,
                 seen_doctype, depth, elem_stack, ns_frame, ns_frame, [], [], false,
                 dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out
             ):
-        } else {
-            parse_start_tag_with_attrs(
-                buf, n, pos, ne, col_abs, is_eof, cfg, cur_lt, cur_amp, has_rbrack,
-                seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame,
-                dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out
-            ):
-        }
+        ) :
+        parse_start_tag_with_attrs(
+            buf, n, pos, ne, col_abs, is_eof, cfg, cur_lt, cur_amp, has_rbrack,
+            seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame,
+            dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out
+        ):
     }
 
     def parse_start_tag_with_attrs(buf, n, pos, ne, col_abs, is_eof, cfg, cur_lt, cur_amp, has_rbrack, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out) {
         using tuple.get(cfg, 0): -> mode
         using tuple.get(cfg, 2): -> max_c
         using tuple.get(cfg, 3): -> max_b
-        using parse_attrs(buf, n, ne, is_eof, mode, true, cur_lt, cur_amp, dtd_ents, max_c, max_b, exp_c, exp_b, ns_frame, [], seen_ns, [], [], false): -> ar
+        using parse_attrs(buf, n, ne, is_eof, mode, true, cur_lt, cur_amp, dtd_ents, max_c, max_b, exp_c, exp_b, ns_frame, [], seen_ns, nil, nil, [], [], false): -> ar
         using tuple.get(ar, 0): -> tag
-        if tag == 1 {
-            need_more_at(buf, n, pos, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
-        } else if tag == 2 {
-            ChunkErr(tuple.get(ar, 1):)
-        } else {
-            finish_start_tag(
-                buf, n, pos + 1, ne, col_abs, tuple.get(ar, 1):, tuple.get(ar, 2):,
-                is_eof, cfg, cur_lt, cur_amp, has_rbrack,
-                seen_doctype, depth, elem_stack, ns_frame,
-                tuple.get(ar, 3):, tuple.get(ar, 4):, tuple.get(ar, 6):, tuple.get(ar, 7):,
-                dtd_ents, tuple.get(ar, 8):, tuple.get(ar, 9):,
-                elem_count, max_d_seen, tuple.get(ar, 5):, match_d, q_buf, out
-            ):
-        }
+        tag == 1 ? need_more_at(buf, n, pos, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out): :
+        tag == 2 ? ChunkErr(tuple.get(ar, 1):) :
+        finish_start_tag(
+            buf, n, pos + 1, ne, col_abs, tuple.get(ar, 1):, tuple.get(ar, 2):,
+            is_eof, cfg, cur_lt, cur_amp, has_rbrack,
+            seen_doctype, depth, elem_stack, ns_frame,
+            tuple.get(ar, 3):, tuple.get(ar, 4):, tuple.get(ar, 6):, tuple.get(ar, 7):,
+            dtd_ents, tuple.get(ar, 8):, tuple.get(ar, 9):,
+            elem_count, max_d_seen, tuple.get(ar, 5):, match_d, q_buf, out
+        ):
     }
 
     def finish_start_tag(
@@ -1110,45 +991,37 @@ def xmlx {
                 : (mode == 2 ? bytes.concat(out1, "</", qname_b, ">"):
                 : (entered_target ? bytes.push_byte(out1, 0x0A): : out1)))
             : out1 -> out2
-        if col_abs >= 0 && is_nil(elem_ns): {
-            ChunkErr("unbound namespace prefix on element: {elem_pfx}")
-        } else if need_resolve && !is(r_attrs, result.ok): {
-            ChunkErr(r_attrs.error)
-        } else if is_empty {
+        col_abs >= 0 && is_nil(elem_ns): ? ChunkErr("unbound namespace prefix on element: {elem_pfx}") :
+        need_resolve && !is(r_attrs, result.ok): ? ChunkErr(r_attrs.error) :
+        is_empty ? (
             parse_buf(
                 buf, n, next_p, is_eof, cfg, cur_lt, cur_amp, has_rbrack,
                 true, seen_doctype, true, depth, elem_stack, parent_ns,
                 dtd_ents, exp_c, exp_b, elem_count + 1, new_max_d, seen_ns,
                 match_d, q_buf, out2
             ):
-        } else {
-            parse_buf(
-                buf, n, next_p, is_eof, cfg, cur_lt, cur_amp, has_rbrack,
-                true, seen_doctype, true, new_d,
-                (qname_b, local_b, elem_ns, child_ns, elem_stack), child_ns,
-                dtd_ents, exp_c, exp_b, elem_count + 1, new_max_d, seen_ns,
-                new_md, entered_target ? bytes.empty: : q_buf, out2
-            ):
-        }
+        ) :
+        parse_buf(
+            buf, n, next_p, is_eof, cfg, cur_lt, cur_amp, has_rbrack,
+            true, seen_doctype, true, new_d,
+            (qname_b, local_b, elem_ns, child_ns, elem_stack), child_ns,
+            dtd_ents, exp_c, exp_b, elem_count + 1, new_max_d, seen_ns,
+            new_md, entered_target ? bytes.empty: : q_buf, out2
+        ):
     }
 
     def handle_bang(buf, n, pos, is_eof, cfg, next_lt, next_amp, has_rbrack, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out) {
         using n - pos -> rem
-        if rem < 4 {
+        rem < 4 ? (
             is_eof
                 ? ChunkErr("truncated markup declaration")
                 : need_more_at(buf, n, pos, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
-        } else if bytes.starts_with_at(buf, pos, "<!--"): {
-            handle_comment(buf, n, pos, is_eof, cfg, next_lt, next_amp, has_rbrack, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
-        } else if rem < 9 && !is_eof && (bytes.starts_with_at(buf, pos, "<!["): || bytes.starts_with_at(buf, pos, "<!D"):) {
-            need_more_at(buf, n, pos, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
-        } else if bytes.starts_with_at(buf, pos, "<![CDATA["): {
-            handle_cdata(buf, n, pos, is_eof, cfg, next_lt, next_amp, has_rbrack, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
-        } else if bytes.starts_with_at(buf, pos, "<!DOCTYPE"): {
-            handle_doctype(buf, n, pos, is_eof, cfg, next_lt, next_amp, has_rbrack, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
-        } else {
-            ChunkErr("invalid markup declaration")
-        }
+        ) :
+        bytes.starts_with_at(buf, pos, "<!--"): ? handle_comment(buf, n, pos, is_eof, cfg, next_lt, next_amp, has_rbrack, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out): :
+        rem < 9 && !is_eof && (bytes.starts_with_at(buf, pos, "<!["): || bytes.starts_with_at(buf, pos, "<!D"):) ? need_more_at(buf, n, pos, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out): :
+        bytes.starts_with_at(buf, pos, "<![CDATA["): ? handle_cdata(buf, n, pos, is_eof, cfg, next_lt, next_amp, has_rbrack, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out): :
+        bytes.starts_with_at(buf, pos, "<!DOCTYPE"): ? handle_doctype(buf, n, pos, is_eof, cfg, next_lt, next_amp, has_rbrack, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out): :
+        ChunkErr("invalid markup declaration")
     }
 
     def handle_comment(buf, n, pos, is_eof, cfg, next_lt, next_amp, has_rbrack, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out) {
@@ -1157,15 +1030,13 @@ def xmlx {
         using cend >= 0 ? bytes.slice(buf, pos + 4, cend): : bytes.empty: -> body
         using cend >= 0 && (bytes.index_of_bytes(body, "--", 0): >= 0 || (cend > pos + 4 && bytes.get(buf, cend - 1): == 0x2D)) -> bad_dash
         using mode == 1 ? bytes.concat(out, tuple.get(xmlx_json_frag:, 9):, jsonx.encode_string(body):, tuple.get(xmlx_json_frag:, 6):): : out -> out1
-        if cend < 0 {
+        cend < 0 ? (
             is_eof
                 ? ChunkErr("unclosed XML comment")
                 : need_more_at(buf, n, pos, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
-        } else if bad_dash {
-            ChunkErr("illegal '--' or '--->' in XML comment")
-        } else {
-            parse_buf(buf, n, cend + 3, is_eof, cfg, next_lt, next_amp, has_rbrack, true, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out1):
-        }
+        ) :
+        bad_dash ? ChunkErr("illegal '--' or '--->' in XML comment") :
+        parse_buf(buf, n, cend + 3, is_eof, cfg, next_lt, next_amp, has_rbrack, true, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out1):
     }
 
     def handle_cdata(buf, n, pos, is_eof, cfg, next_lt, next_amp, has_rbrack, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out) {
@@ -1177,15 +1048,13 @@ def xmlx {
             ? bytes.concat(out, tuple.get(xmlx_json_frag:, 8):, jsonx.encode_string(body):, tuple.get(xmlx_json_frag:, 6):):
             : (mode == 2 ? bytes.concat(out, c14n_escape_text(body):): : out) -> out1
         using mode == 3 && match_d == qlen && depth >= qlen ? bytes.concat(q_buf, norm_query_nl(body):): : q_buf -> qb1
-        if depth == 0 {
-            ChunkErr("CDATA section not allowed outside root element")
-        } else if cend < 0 {
+        depth == 0 ? ChunkErr("CDATA section not allowed outside root element") :
+        cend < 0 ? (
             is_eof
                 ? ChunkErr("unclosed CDATA section")
                 : need_more_at(buf, n, pos, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
-        } else {
-            parse_buf(buf, n, cend + 3, is_eof, cfg, next_lt, next_amp, has_rbrack, true, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, qb1, out1):
-        }
+        ) :
+        parse_buf(buf, n, cend + 3, is_eof, cfg, next_lt, next_amp, has_rbrack, true, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, qb1, out1):
     }
 
     def handle_doctype(buf, n, pos, is_eof, cfg, next_lt, next_amp, has_rbrack, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out) {
@@ -1195,23 +1064,19 @@ def xmlx {
         using tuple.get(dt, 1): -> sub_o
         using tuple.get(dt, 2): -> sub_c
         using sub_o >= 0 && sub_c >= sub_o ? parse_dtd_subset(buf, sub_o, sub_c, dtd_ents): : result.ok(dtd_ents) -> sub_res
-        if depth > 0 || seen_root || seen_doctype {
-            ChunkErr("misplaced or duplicate <!DOCTYPE>")
-        } else if pos + 9 >= n {
+        depth > 0 || seen_root || seen_doctype ? ChunkErr("misplaced or duplicate <!DOCTYPE>") :
+        pos + 9 >= n ? (
             is_eof ? ChunkErr("unclosed <!DOCTYPE>") : need_more_at(buf, n, pos, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
-        } else if !ws_ok {
-            ChunkErr("expected whitespace after <!DOCTYPE")
-        } else if gt == -2 {
+        ) :
+        !ws_ok ? ChunkErr("expected whitespace after <!DOCTYPE") :
+        gt == -2 ? (
             is_eof
                 ? ChunkErr("unclosed <!DOCTYPE>")
                 : need_more_at(buf, n, pos, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
-        } else if gt < 0 {
-            ChunkErr("malformed <!DOCTYPE>")
-        } else if !is(sub_res, result.ok): {
-            ChunkErr(sub_res.error)
-        } else {
-            parse_buf(buf, n, gt + 1, is_eof, cfg, next_lt, next_amp, has_rbrack, true, true, seen_root, depth, elem_stack, ns_frame, sub_res.value, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
-        }
+        ) :
+        gt < 0 ? ChunkErr("malformed <!DOCTYPE>") :
+        !is(sub_res, result.ok): ? ChunkErr(sub_res.error) :
+        parse_buf(buf, n, gt + 1, is_eof, cfg, next_lt, next_amp, has_rbrack, true, true, seen_root, depth, elem_stack, ns_frame, sub_res.value, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
     }
 
     def is_ci_xml(bs) {
@@ -1238,21 +1103,17 @@ def xmlx {
                     ? bytes.concat(out, c14n_pi, "\n"):
                     : (depth == 0 ? bytes.concat(out, "\n", c14n_pi): : bytes.concat(out, c14n_pi):))
                 : out) -> out1
-        if pend < 0 {
+        pend < 0 ? (
             is_eof
                 ? ChunkErr("unclosed processing instruction")
                 : need_more_at(buf, n, pos, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
-        } else if te <= pos + 2 || (te < pend && !has_ws) {
-            ChunkErr("invalid processing instruction target")
-        } else if ci_xml {
-            if !exact_xml || seen_any || depth > 0 {
-                ChunkErr("XML declaration only allowed at byte 0 with lowercase 'xml'")
-            } else {
-                parse_buf(buf, n, pend + 2, is_eof, cfg, next_lt, next_amp, has_rbrack, true, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
-            }
-        } else {
-            parse_buf(buf, n, pend + 2, is_eof, cfg, next_lt, next_amp, has_rbrack, true, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out1):
-        }
+        ) :
+        te <= pos + 2 || (te < pend && !has_ws) ? ChunkErr("invalid processing instruction target") :
+        ci_xml ? (
+            !exact_xml || seen_any || depth > 0 ? ChunkErr("XML declaration only allowed at byte 0 with lowercase 'xml'") :
+            parse_buf(buf, n, pend + 2, is_eof, cfg, next_lt, next_amp, has_rbrack, true, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
+        ) :
+        parse_buf(buf, n, pend + 2, is_eof, cfg, next_lt, next_amp, has_rbrack, true, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out1):
     }
 
     def handle_text(buf, n, pos, is_eof, cfg, next_lt, next_amp, has_rbrack, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out) {
@@ -1267,25 +1128,25 @@ def xmlx {
         using has_rbrack ? bytes.index_of_bytes(buf, "]]>", pos): : -1 -> bad_cdata
         using next_amp < 0 ? -1 : (next_amp >= pos ? next_amp : bytes.index_of(buf, 0x26, pos):) -> cur_amp
         using cur_amp >= 0 && cur_amp < tend -> seg_has_amp
-        if depth == 0 {
-            if non_ws >= 0 && non_ws < tend {
-                ChunkErr("non-whitespace text outside root element")
-            } else {
-                parse_buf(buf, n, tend, is_eof, cfg, lt, cur_amp, has_rbrack, true, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
-            }
-        } else if spans_chunk {
-            need_more_at(buf, n, pos, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
-        } else if bad_cdata >= 0 && bad_cdata < tend {
-            ChunkErr("illegal ']]>' sequence in element text")
-        } else if !seg_has_amp {
-            if mode == 0 || (mode == 3 && (match_d != qlen || depth < qlen)) {
-                parse_buf(buf, n, tend, is_eof, cfg, lt, cur_amp, has_rbrack, true, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
-            } else {
-                emit_plain_text(buf, n, pos, tend, is_eof, cfg, lt, cur_amp, has_rbrack, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
-            }
-        } else {
-            emit_expanded_text(buf, n, pos, tend, is_eof, cfg, lt, cur_amp, has_rbrack, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, max_c, max_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
-        }
+        using bytes.slice(buf, pos, tend): -> seg
+        using bytes.index_of(seg, 0x0A, 0): < 0 ? seg : norm_query_nl(seg): -> qseg
+        using bytes.is_empty(q_buf): ? qseg : bytes.concat(q_buf, qseg): -> qb_plain
+        depth == 0 ? (
+            non_ws >= 0 && non_ws < tend ? ChunkErr("non-whitespace text outside root element") :
+            parse_buf(buf, n, tend, is_eof, cfg, lt, cur_amp, has_rbrack, true, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
+        ) :
+        spans_chunk ? need_more_at(buf, n, pos, seen_any, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out): :
+        bad_cdata >= 0 && bad_cdata < tend ? ChunkErr("illegal ']]>' sequence in element text") :
+        !seg_has_amp ? (
+            mode == 0 ? parse_buf(buf, n, tend, is_eof, cfg, lt, cur_amp, has_rbrack, true, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out): :
+            mode == 3 ? (
+                match_d == qlen && depth >= qlen
+                    ? parse_buf(buf, n, tend, is_eof, cfg, lt, cur_amp, has_rbrack, true, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, qb_plain, out):
+                    : parse_buf(buf, n, tend, is_eof, cfg, lt, cur_amp, has_rbrack, true, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
+            ) :
+            emit_plain_text(buf, n, pos, tend, is_eof, cfg, lt, cur_amp, has_rbrack, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
+        ) :
+        emit_expanded_text(buf, n, pos, tend, is_eof, cfg, lt, cur_amp, has_rbrack, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, max_c, max_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out):
     }
 
     def emit_plain_text(buf, n, pos, tend, is_eof, cfg, lt, next_amp, has_rbrack, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, match_d, q_buf, out) {
@@ -1309,11 +1170,8 @@ def xmlx {
             ? bytes.concat(out, tuple.get(xmlx_json_frag:, 7):, jsonx.encode_string(dec_b):, tuple.get(xmlx_json_frag:, 6):):
             : (mode == 2 ? bytes.concat(out, c14n_escape_text(dec_b):): : out) -> out1
         using mode == 3 && match_d == qlen && depth >= qlen ? bytes.concat(q_buf, norm_query_nl(dec_b):): : q_buf -> qb1
-        if !is(er, result.ok): {
-            ChunkErr(er.error)
-        } else {
-            parse_buf(buf, n, tend, is_eof, cfg, lt, bytes.index_of(buf, 0x26, tend):, has_rbrack, true, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, ec1, eb1, elem_count, max_d_seen, seen_ns, match_d, qb1, out1):
-        }
+        !is(er, result.ok): ? ChunkErr(er.error) :
+        parse_buf(buf, n, tend, is_eof, cfg, lt, bytes.index_of(buf, 0x26, tend):, has_rbrack, true, seen_doctype, seen_root, depth, elem_stack, ns_frame, dtd_ents, ec1, eb1, elem_count, max_d_seen, seen_ns, match_d, qb1, out1):
     }
 
     // Feed one raw byte chunk (or `bytes.empty:` with `is_eof = true` at EOF).
@@ -1338,26 +1196,20 @@ def xmlx {
             tuple.get(st, 12):, tuple.get(st, 13):, tuple.get(st, 14):, tuple.get(st, 15):,
             tuple.get(st, 16):, tuple.get(st, 17):, bytes.empty:
         ): -> pr
-        if !is(nr, result.ok): {
-            ChunkErr(nr.error)
-        } else if !is(pr, ChunkOk): {
-            pr
-        } else if is_eof && tuple.get(pr.state, 7): > 0 {
-            ChunkErr("unclosed element at EOF")
-        } else if is_eof && !tuple.get(pr.state, 6): {
-            ChunkErr("missing root element")
-        } else {
-            ChunkOk(
-                bytes.empty:,
-                (
-                    next_u8, next_cr, next_at_start, pr.carry,
-                    tuple.get(pr.state, 4):, tuple.get(pr.state, 5):, tuple.get(pr.state, 6):, tuple.get(pr.state, 7):,
-                    tuple.get(pr.state, 8):, tuple.get(pr.state, 9):, tuple.get(pr.state, 10):, tuple.get(pr.state, 11):,
-                    tuple.get(pr.state, 12):, tuple.get(pr.state, 13):, tuple.get(pr.state, 14):, tuple.get(pr.state, 15):,
-                    tuple.get(pr.state, 16):, tuple.get(pr.state, 17):
-                ),
-                pr.out
-            )
-        }
+        !is(nr, result.ok): ? ChunkErr(nr.error) :
+        !is(pr, ChunkOk): ? pr :
+        is_eof && tuple.get(pr.state, 7): > 0 ? ChunkErr("unclosed element at EOF") :
+        is_eof && !tuple.get(pr.state, 6): ? ChunkErr("missing root element") :
+        ChunkOk(
+            bytes.empty:,
+            (
+                next_u8, next_cr, next_at_start, pr.carry,
+                tuple.get(pr.state, 4):, tuple.get(pr.state, 5):, tuple.get(pr.state, 6):, tuple.get(pr.state, 7):,
+                tuple.get(pr.state, 8):, tuple.get(pr.state, 9):, tuple.get(pr.state, 10):, tuple.get(pr.state, 11):,
+                tuple.get(pr.state, 12):, tuple.get(pr.state, 13):, tuple.get(pr.state, 14):, tuple.get(pr.state, 15):,
+                tuple.get(pr.state, 16):, tuple.get(pr.state, 17):
+            ),
+            pr.out
+        )
     }
 }

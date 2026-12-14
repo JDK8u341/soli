@@ -68,13 +68,11 @@ const (
 	USHR    // >>>
 	TILDE   // ~
 
-	// Keywords (7)
+	// Keywords (5)
 	IMPORT
 	DEF
 	MEMO
 	USING
-	IF
-	ELSE
 	ENTRY
 
 	// Reserved literals (3)
@@ -133,8 +131,6 @@ var typeNames = map[Type]string{
 	DEF:      "def",
 	MEMO:     "memo",
 	USING:    "using",
-	IF:       "if",
-	ELSE:     "else",
 	ENTRY:    "entry",
 	TRUE:  "true",
 	FALSE: "false",
@@ -153,8 +149,6 @@ var keywords = map[string]Type{
 	"def":    DEF,
 	"memo":   MEMO,
 	"using":  USING,
-	"if":     IF,
-	"else":   ELSE,
 	"entry":  ENTRY,
 	"true":   TRUE,
 	"false":  FALSE,

@@ -1,5 +1,5 @@
 // Challenge #01: Pure Streaming Line Numberer (`mininl`)
-// 7-keyword pure Soli: pure Rope chunk formatting + `std/io`.
+// 5-keyword pure Soli: pure Rope chunk formatting + `std/io`.
 import "../lib/coreio.soli"
 
 def mininl_pure {
@@ -7,13 +7,9 @@ def mininl_pure {
         using at_start ? line_num + 1 : line_num -> ln
         using at_start ? bytes.concat(acc, bytes.from_str(coreio.format_line_prefix(line_num):):): : acc -> pre
         using bytes.index_of(chunk, 0x0A, pos): -> nl
-        if pos >= n {
-            (line_num, at_start, acc)
-        } else if nl >= 0 {
-            format_chunk(chunk, n, nl + 1, ln, true, bytes.concat(pre, bytes.slice(chunk, pos, nl + 1):):):
-        } else {
-            (ln, false, bytes.concat(pre, bytes.slice(chunk, pos, n):):)
-        }
+        pos >= n ? (line_num, at_start, acc) :
+        nl >= 0 ? format_chunk(chunk, n, nl + 1, ln, true, bytes.concat(pre, bytes.slice(chunk, pos, nl + 1):):): :
+        (ln, false, bytes.concat(pre, bytes.slice(chunk, pos, n):):)
     }
 }
 

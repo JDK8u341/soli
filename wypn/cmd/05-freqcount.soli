@@ -1,5 +1,5 @@
 // Challenge #05: Pure High-Cardinality Hash Frequency Aggregator & Top-K (`freqcount`)
-// Idiomatic 7-keyword Pure Soli: `def` data records + lazy `using` chains + `mapx` + `std/io`.
+// Idiomatic 5-keyword Pure Soli: `def` data records + lazy `using` chains + `mapx` + `std/io`.
 import "../lib/coreio.soli"
 import "../lib/mapx.soli"
 
@@ -16,9 +16,9 @@ def CliErr(code, msg)
 def freq_pure {
     def has_ascii_upper(bs, i, n) {
         using bytes.get(bs, i): -> b
-        if i >= n { false }
-        else if b >= 0x41 && b <= 0x5A { true }
-        else { has_ascii_upper(bs, i + 1, n): }
+        i >= n ? false :
+        b >= 0x41 && b <= 0x5A ? true :
+        has_ascii_upper(bs, i + 1, n):
     }
 
     def fold_loop(bs, i, n, out) {
@@ -35,13 +35,11 @@ def freq_pure {
 
     def extract_delim(line, n, delim_bytes, dlen, pos, cur, field) {
         using bytes.index_of_bytes(line, delim_bytes, pos): -> idx
-        if idx < 0 {
+        idx < 0 ? (
             cur == field ? bytes.slice(line, pos, n): : nil
-        } else if cur == field {
-            bytes.slice(line, pos, idx):
-        } else {
-            extract_delim(line, n, delim_bytes, dlen, idx + dlen, cur + 1, field):
-        }
+        ) :
+        cur == field ? bytes.slice(line, pos, idx): :
+        extract_delim(line, n, delim_bytes, dlen, idx + dlen, cur + 1, field):
     }
 
     def skip_ws(line, pos, n) {
@@ -57,19 +55,15 @@ def freq_pure {
     def extract_ws(line, n, pos, cur, field) {
         using skip_ws(line, pos, n): -> start
         using scan_word(line, start, n): -> end
-        if start >= n { nil }
-        else if cur + 1 == field { bytes.slice(line, start, end): }
-        else { extract_ws(line, n, end, cur + 1, field): }
+        start >= n ? nil :
+        cur + 1 == field ? bytes.slice(line, start, end): :
+        extract_ws(line, n, end, cur + 1, field):
     }
 
     def extract_field(line, has_delim, delim_bytes, field) {
-        if field == 0 {
-            line
-        } else if has_delim {
-            extract_delim(line, bytes.len(line):, delim_bytes, bytes.len(delim_bytes):, 0, 1, field):
-        } else {
-            extract_ws(line, bytes.len(line):, 0, 0, field):
-        }
+        field == 0 ? line :
+        has_delim ? extract_delim(line, bytes.len(line):, delim_bytes, bytes.len(delim_bytes):, 0, 1, field): :
+        extract_ws(line, bytes.len(line):, 0, 0, field):
     }
 
     def record_line(counts, raw_line, has_delim, delim_bytes, field, ignore_case) {
@@ -85,49 +79,31 @@ def freq_pure {
         using ai + 1 < argc -> has_next
         using list.get(args, ai + 1): -> next_arg
         using coreio.parse_uint_ascii(next_arg): -> next_num
-        if ai >= argc {
-            result.ok(cfg)
-        } else if a == "-d" {
-            if !has_next {
-                CliErr(2, "freqcount: -d requires a non-empty delimiter\n")
-            } else if str.len(next_arg): == 0 {
-                CliErr(2, "freqcount: -d delimiter cannot be empty\n")
-            } else {
-                parse_cli(args, argc, ai + 2, cfg(has_delim = true, delim_str = next_arg)):
-            }
-        } else if a == "-f" {
-            if !has_next {
-                CliErr(2, "freqcount: -f requires a positive integer\n")
-            } else if next_num <= 0 {
-                CliErr(2, "freqcount: invalid -f field index\n")
-            } else {
-                parse_cli(args, argc, ai + 2, cfg(has_field = true, field = next_num)):
-            }
-        } else if a == "-i" {
-            parse_cli(args, argc, ai + 1, cfg(ignore_case = true)):
-        } else if a == "--min-count" {
-            if !has_next {
-                CliErr(2, "freqcount: --min-count requires a positive integer\n")
-            } else if next_num <= 0 {
-                CliErr(2, "freqcount: invalid --min-count\n")
-            } else {
-                parse_cli(args, argc, ai + 2, cfg(min_count = next_num)):
-            }
-        } else if a == "--top" {
-            if !has_next {
-                CliErr(2, "freqcount: --top requires a non-negative integer\n")
-            } else if next_num < 0 {
-                CliErr(2, "freqcount: invalid --top\n")
-            } else {
-                parse_cli(args, argc, ai + 2, cfg(has_top = true, top_k = next_num)):
-            }
-        } else if a != "-" && str.starts_with(a, "-"): {
-            CliErr(2, "freqcount: unknown flag: {a}\n")
-        } else if cfg.has_file {
-            CliErr(2, "freqcount: at most one input file may be specified\n")
-        } else {
-            parse_cli(args, argc, ai + 1, cfg(has_file = true, file_arg = a)):
-        }
+        ai >= argc ? result.ok(cfg) :
+        a == "-d" ? (
+            !has_next ? CliErr(2, "freqcount: -d requires a non-empty delimiter\n") :
+            str.len(next_arg): == 0 ? CliErr(2, "freqcount: -d delimiter cannot be empty\n") :
+            parse_cli(args, argc, ai + 2, cfg(has_delim = true, delim_str = next_arg)):
+        ) :
+        a == "-f" ? (
+            !has_next ? CliErr(2, "freqcount: -f requires a positive integer\n") :
+            next_num <= 0 ? CliErr(2, "freqcount: invalid -f field index\n") :
+            parse_cli(args, argc, ai + 2, cfg(has_field = true, field = next_num)):
+        ) :
+        a == "-i" ? parse_cli(args, argc, ai + 1, cfg(ignore_case = true)): :
+        a == "--min-count" ? (
+            !has_next ? CliErr(2, "freqcount: --min-count requires a positive integer\n") :
+            next_num <= 0 ? CliErr(2, "freqcount: invalid --min-count\n") :
+            parse_cli(args, argc, ai + 2, cfg(min_count = next_num)):
+        ) :
+        a == "--top" ? (
+            !has_next ? CliErr(2, "freqcount: --top requires a non-negative integer\n") :
+            next_num < 0 ? CliErr(2, "freqcount: invalid --top\n") :
+            parse_cli(args, argc, ai + 2, cfg(has_top = true, top_k = next_num)):
+        ) :
+        a != "-" && str.starts_with(a, "-"): ? CliErr(2, "freqcount: unknown flag: {a}\n") :
+        cfg.has_file ? CliErr(2, "freqcount: at most one input file may be specified\n") :
+        parse_cli(args, argc, ai + 1, cfg(has_file = true, file_arg = a)):
     }
 
     def format_range(sorted, i, end, tab, lf, acc) {

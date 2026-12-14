@@ -102,7 +102,7 @@ type irPipe struct {
 	right fastExpr
 }
 
-type irIf struct {
+type irTernary struct {
 	cond fastExpr
 	then fastExpr
 	els  fastExpr
@@ -150,7 +150,7 @@ func (*irField) isFastExpr()             {}
 func (*irUnary) isFastExpr()             {}
 func (*irBinary) isFastExpr()            {}
 func (*irPipe) isFastExpr()              {}
-func (*irIf) isFastExpr()                {}
+func (*irTernary) isFastExpr()           {}
 func (*irCall) isFastExpr()              {}
 func (*irTrigger) isFastExpr()           {}
 func (*irDirectDefCall) isFastExpr()     {}
@@ -445,8 +445,8 @@ func (rt *Runtime) compileExprIR(expr ast.Expr, chain []*compiledDef, skipOwnerS
 			left:  leftIR,
 			right: rightIR,
 		}
-	case *ast.IfExpr:
-		return &irIf{
+	case *ast.TernaryExpr:
+		return &irTernary{
 			cond: rt.compileExprIR(e.Cond, chain, false, defaultParamLimit),
 			then: rt.compileExprIR(e.Then, chain, false, defaultParamLimit),
 			els:  rt.compileExprIR(e.Else, chain, false, defaultParamLimit),
@@ -584,7 +584,7 @@ func (rt *Runtime) evalIRListOwned(exprs []fastExpr, node *NodeInstance, frame *
 func (rt *Runtime) evalIRTail(expr fastExpr, node *NodeInstance, frame *outputFrame) (Value, error) {
 	for {
 		switch e := expr.(type) {
-		case *irIf:
+		case *irTernary:
 			cond, err := rt.evalIR(e.cond, node, frame)
 			if err != nil {
 				return nil, err
@@ -1168,7 +1168,7 @@ func (rt *Runtime) evalIR(expr fastExpr, node *NodeInstance, frame *outputFrame)
 		}
 		return rt.callCallbackIR(rightVal, []Value{leftVal}, e.pos, nil)
 
-	case *irIf:
+	case *irTernary:
 		cond, err := rt.evalIR(e.cond, node, frame)
 		if err != nil {
 			return nil, err

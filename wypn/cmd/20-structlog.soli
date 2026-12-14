@@ -37,40 +37,36 @@ def structlog_cli {
             using strip_eq(a, "--step-ms="): -> eq_step
             using strip_eq(a, "--seed="): -> eq_seed
             using strip_eq(a, "--rand-hex="): -> eq_rand
-            if i >= n {
-                if has_rand && cnt > 1 {
-                    result.err("--rand-hex cannot be combined with --count > 1")
-                } else {
-                    result.ok((cnt, has_now, now_ms, step_ms, has_seed, seed_u64, has_rand, rand_b))
-                }
-            } else if a == "--count" {
+            i >= n ? (
+                has_rand && cnt > 1 ? result.err("--rand-hex cannot be combined with --count > 1") :
+                result.ok((cnt, has_now, now_ms, step_ms, has_seed, seed_u64, has_rand, rand_b))
+            ) :
+            a == "--count" ? (
                 i + 1 >= n ? result.err("--count requires a value")
                     : set_cnt(i + 2, list.get(args, i + 1):, has_now, now_ms, step_ms, has_seed, seed_u64, has_rand, rand_b):
-            } else if is(eq_cnt, result.ok): {
-                set_cnt(i + 1, eq_cnt.value, has_now, now_ms, step_ms, has_seed, seed_u64, has_rand, rand_b):
-            } else if a == "--now-ms" {
+            ) :
+            is(eq_cnt, result.ok): ? set_cnt(i + 1, eq_cnt.value, has_now, now_ms, step_ms, has_seed, seed_u64, has_rand, rand_b): :
+            a == "--now-ms" ? (
                 i + 1 >= n ? result.err("--now-ms requires a value")
                     : set_now(i + 2, cnt, list.get(args, i + 1):, step_ms, has_seed, seed_u64, has_rand, rand_b):
-            } else if is(eq_now, result.ok): {
-                set_now(i + 1, cnt, eq_now.value, step_ms, has_seed, seed_u64, has_rand, rand_b):
-            } else if a == "--step-ms" {
+            ) :
+            is(eq_now, result.ok): ? set_now(i + 1, cnt, eq_now.value, step_ms, has_seed, seed_u64, has_rand, rand_b): :
+            a == "--step-ms" ? (
                 i + 1 >= n ? result.err("--step-ms requires a value")
                     : set_step(i + 2, cnt, has_now, now_ms, list.get(args, i + 1):, has_seed, seed_u64, has_rand, rand_b):
-            } else if is(eq_step, result.ok): {
-                set_step(i + 1, cnt, has_now, now_ms, eq_step.value, has_seed, seed_u64, has_rand, rand_b):
-            } else if a == "--seed" {
+            ) :
+            is(eq_step, result.ok): ? set_step(i + 1, cnt, has_now, now_ms, eq_step.value, has_seed, seed_u64, has_rand, rand_b): :
+            a == "--seed" ? (
                 i + 1 >= n ? result.err("--seed requires a value")
                     : set_seed(i + 2, cnt, has_now, now_ms, step_ms, list.get(args, i + 1):, has_rand, rand_b):
-            } else if is(eq_seed, result.ok): {
-                set_seed(i + 1, cnt, has_now, now_ms, step_ms, eq_seed.value, has_rand, rand_b):
-            } else if a == "--rand-hex" {
+            ) :
+            is(eq_seed, result.ok): ? set_seed(i + 1, cnt, has_now, now_ms, step_ms, eq_seed.value, has_rand, rand_b): :
+            a == "--rand-hex" ? (
                 i + 1 >= n ? result.err("--rand-hex requires a value")
                     : set_rand(i + 2, cnt, has_now, now_ms, step_ms, has_seed, seed_u64, list.get(args, i + 1):):
-            } else if is(eq_rand, result.ok): {
-                set_rand(i + 1, cnt, has_now, now_ms, step_ms, has_seed, seed_u64, eq_rand.value):
-            } else {
-                result.err("unknown argument for uuidv7: {a}")
-            }
+            ) :
+            is(eq_rand, result.ok): ? set_rand(i + 1, cnt, has_now, now_ms, step_ms, has_seed, seed_u64, eq_rand.value): :
+            result.err("unknown argument for uuidv7: {a}")
         }
 
         def set_cnt(ni, raw, has_now, now_ms, step_ms, has_seed, seed_u64, has_rand, rand_b) {
@@ -120,17 +116,14 @@ def structlog_cli {
             def det_loop(i, cur_ms, rng_st, ust, acc) {
                 using logx.splitmix64_draw10(rng_st): -> dr
                 using logx.uuidv7_next(ust, cur_ms, tuple.first(dr):): -> nr
-                if i >= cnt {
-                    acc
-                } else {
-                    det_loop(
-                        i + 1,
-                        cur_ms + step_ms,
-                        tuple.second(dr):,
-                        tuple.second(nr):,
-                        bytes.concat(acc, tuple.first(nr):, "\n"):
-                    ):
-                }
+                i >= cnt ? acc :
+                det_loop(
+                    i + 1,
+                    cur_ms + step_ms,
+                    tuple.second(dr):,
+                    tuple.second(nr):,
+                    bytes.concat(acc, tuple.first(nr):, "\n"):
+                ):
             }
 
             // General async loop supporting live L2 clock_ms and/or live L2 rand_bytes.
@@ -152,38 +145,28 @@ def structlog_cli {
                         ? with_both(ts_ms, tuple.first(dr):, tuple.second(dr):):
                         : host.rand_bytes(10, on_rb)
                 }
-                if i >= cnt {
-                    host.write_stdout(acc, host.flush(host.done()))
-                } else if has_now {
-                    with_ts(cur_ms):
-                } else {
-                    host.clock_ms(with_ts)
-                }
+                i >= cnt ? host.write_stdout(acc, host.flush(host.done())) :
+                has_now ? with_ts(cur_ms): :
+                host.clock_ms(with_ts)
             }
 
             def on_raw_ts(ts_ms) {
                 host.write_stdout(bytes.from_str("{logx.uuidv7_raw(ts_ms, rand_b):}\n"):, host.flush(host.done()))
             }
 
-            if has_rand {
+            has_rand ? (
                 has_now ? on_raw_ts(now_ms): : host.clock_ms(on_raw_ts)
-            } else if has_now && has_seed {
-                host.write_stdout(det_loop(0, now_ms, seed_u64, logx.uuid_init_state:, bytes.empty:):, host.flush(host.done()))
-            } else {
-                live_loop(0, now_ms, seed_u64, logx.uuid_init_state:, bytes.empty:):
-            }
+            ) :
+            has_now && has_seed ? host.write_stdout(det_loop(0, now_ms, seed_u64, logx.uuid_init_state:, bytes.empty:):, host.flush(host.done())) :
+            live_loop(0, now_ms, seed_u64, logx.uuid_init_state:, bytes.empty:):
         }
 
         def after_now_env(has_now, now_ms) {
             def on_seed_env(ev) {
                 using parse_seed_hex(ev): -> sr
-                if is_nil(ev): || ev == "" {
-                    exec_uuidv7(has_now, now_ms, false, 0):
-                } else if !is(sr, result.ok): {
-                    io.fail(2, "structlog: {sr.error}\n"):
-                } else {
-                    exec_uuidv7(has_now, now_ms, true, sr.value):
-                }
+                is_nil(ev): || ev == "" ? exec_uuidv7(has_now, now_ms, false, 0): :
+                !is(sr, result.ok): ? io.fail(2, "structlog: {sr.error}\n"): :
+                exec_uuidv7(has_now, now_ms, true, sr.value):
             }
             cli_has_seed || has_rand
                 ? exec_uuidv7(has_now, now_ms, cli_has_seed, cli_seed):
@@ -192,13 +175,9 @@ def structlog_cli {
 
         def on_now_env(ev) {
             using parse_now_ms(ev): -> nr
-            if is_nil(ev): || ev == "" {
-                after_now_env(false, 0):
-            } else if !is(nr, result.ok): {
-                io.fail(2, "structlog: {nr.error}\n"):
-            } else {
-                after_now_env(true, nr.value):
-            }
+            is_nil(ev): || ev == "" ? after_now_env(false, 0): :
+            !is(nr, result.ok): ? io.fail(2, "structlog: {nr.error}\n"): :
+            after_now_env(true, nr.value):
         }
 
         cli_has_now
@@ -225,60 +204,55 @@ def structlog_cli {
             using strip_eq(a, "--now-ms="): -> eq_now
             using strip_eq(a, "--step-ms="): -> eq_step
             using strip_eq(a, "--seed="): -> eq_seed
-            if i >= n {
-                result.ok((has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p))
-            } else if a == "--config" {
+            i >= n ? result.ok((has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p)) :
+            a == "--config" ? (
                 i + 1 >= n ? result.err("--config requires a value")
                     : loop(i + 2, true, list.get(args, i + 1):, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in):
-            } else if is(eq_cfg, result.ok): {
-                loop(i + 1, true, eq_cfg.value, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in):
-            } else if a == "--filter" {
+            ) :
+            is(eq_cfg, result.ok): ? loop(i + 1, true, eq_cfg.value, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in): :
+            a == "--filter" ? (
                 i + 1 >= n ? result.err("--filter requires a value")
                     : loop(i + 2, has_cfg, cfg_p, true, list.get(args, i + 1):, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in):
-            } else if is(eq_flt, result.ok): {
-                loop(i + 1, has_cfg, cfg_p, true, eq_flt.value, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in):
-            } else if a == "--redact" {
+            ) :
+            is(eq_flt, result.ok): ? loop(i + 1, has_cfg, cfg_p, true, eq_flt.value, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in): :
+            a == "--redact" ? (
                 i + 1 >= n ? result.err("--redact requires a value")
                     : loop(i + 2, has_cfg, cfg_p, has_flt, flt_s, red_csv == "" ? list.get(args, i + 1): : "{red_csv},{list.get(args, i + 1):}", has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in):
-            } else if is(eq_red, result.ok): {
-                loop(i + 1, has_cfg, cfg_p, has_flt, flt_s, red_csv == "" ? eq_red.value : "{red_csv},{eq_red.value}", has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in):
-            } else if a == "--out" {
+            ) :
+            is(eq_red, result.ok): ? loop(i + 1, has_cfg, cfg_p, has_flt, flt_s, red_csv == "" ? eq_red.value : "{red_csv},{eq_red.value}", has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in): :
+            a == "--out" ? (
                 i + 1 >= n ? result.err("--out requires a value")
                     : loop(i + 2, has_cfg, cfg_p, has_flt, flt_s, red_csv, true, list.get(args, i + 1):, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in):
-            } else if is(eq_out, result.ok): {
-                loop(i + 1, has_cfg, cfg_p, has_flt, flt_s, red_csv, true, eq_out.value, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in):
-            } else if a == "--max-bytes" {
+            ) :
+            is(eq_out, result.ok): ? loop(i + 1, has_cfg, cfg_p, has_flt, flt_s, red_csv, true, eq_out.value, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in): :
+            a == "--max-bytes" ? (
                 i + 1 >= n ? result.err("--max-bytes requires a value")
                     : set_mb(i + 2, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, list.get(args, i + 1):, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in):
-            } else if is(eq_mb, result.ok): {
-                set_mb(i + 1, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, eq_mb.value, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in):
-            } else if a == "--max-backups" {
+            ) :
+            is(eq_mb, result.ok): ? set_mb(i + 1, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, eq_mb.value, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in): :
+            a == "--max-backups" ? (
                 i + 1 >= n ? result.err("--max-backups requires a value")
                     : set_bk(i + 2, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, list.get(args, i + 1):, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in):
-            } else if is(eq_bk, result.ok): {
-                set_bk(i + 1, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, eq_bk.value, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in):
-            } else if a == "--now-ms" {
+            ) :
+            is(eq_bk, result.ok): ? set_bk(i + 1, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, eq_bk.value, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in): :
+            a == "--now-ms" ? (
                 i + 1 >= n ? result.err("--now-ms requires a value")
                     : set_now(i + 2, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, list.get(args, i + 1):, step_ms, has_seed, seed_u64, in_p, has_in):
-            } else if is(eq_now, result.ok): {
-                set_now(i + 1, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, eq_now.value, step_ms, has_seed, seed_u64, in_p, has_in):
-            } else if a == "--step-ms" {
+            ) :
+            is(eq_now, result.ok): ? set_now(i + 1, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, eq_now.value, step_ms, has_seed, seed_u64, in_p, has_in): :
+            a == "--step-ms" ? (
                 i + 1 >= n ? result.err("--step-ms requires a value")
                     : set_step(i + 2, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, list.get(args, i + 1):, has_seed, seed_u64, in_p, has_in):
-            } else if is(eq_step, result.ok): {
-                set_step(i + 1, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, eq_step.value, has_seed, seed_u64, in_p, has_in):
-            } else if a == "--seed" {
+            ) :
+            is(eq_step, result.ok): ? set_step(i + 1, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, eq_step.value, has_seed, seed_u64, in_p, has_in): :
+            a == "--seed" ? (
                 i + 1 >= n ? result.err("--seed requires a value")
                     : set_seed(i + 2, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, list.get(args, i + 1):, in_p, has_in):
-            } else if is(eq_seed, result.ok): {
-                set_seed(i + 1, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, eq_seed.value, in_p, has_in):
-            } else if a != "-" && bytes.starts_with(bytes.from_str(a):, "-"): {
-                result.err("unknown option for log: {a}")
-            } else if has_in {
-                result.err("unexpected extra positional argument: {a}")
-            } else {
-                loop(i + 1, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, a, true):
-            }
+            ) :
+            is(eq_seed, result.ok): ? set_seed(i + 1, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, eq_seed.value, in_p, has_in): :
+            a != "-" && bytes.starts_with(bytes.from_str(a):, "-"): ? result.err("unknown option for log: {a}") :
+            has_in ? result.err("unexpected extra positional argument: {a}") :
+            loop(i + 1, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, has_mb, mb, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, a, true):
         }
 
         def set_mb(ni, has_cfg, cfg_p, has_flt, flt_s, red_csv, has_out, out_p, raw, has_bk, bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_p, has_in) {
@@ -329,27 +303,18 @@ def structlog_cli {
             using list.get(items, i): -> el
             using bytes.to_str(bytes.from_str(tomlx.scal_val(el):):): -> s
             using logx.ascii_lower_str(bytes.to_str(logx.trim_ascii_ws(bytes.from_str(s):):):): -> lc
-            if i >= n {
-                result.ok(acc)
-            } else if !tomlx.is_scal(el): || tomlx.scal_typ(el): != "string" {
-                result.err("config 'redact' elements must be strings")
-            } else if lc == "" || logx.redact_keys_has(acc, 0, list.len(acc):, lc): {
-                extract_redact(items, i + 1, n, acc):
-            } else {
-                extract_redact(items, i + 1, n, list.push(acc, lc):):
-            }
+            i >= n ? result.ok(acc) :
+            !tomlx.is_scal(el): || tomlx.scal_typ(el): != "string" ? result.err("config 'redact' elements must be strings") :
+            lc == "" || logx.redact_keys_has(acc, 0, list.len(acc):, lc): ? extract_redact(items, i + 1, n, acc): :
+            extract_redact(items, i + 1, n, list.push(acc, lc):):
         }
 
         def check_int_opt(lu, label) {
             using tuple.second(lu): -> v
             using parse_int(bytes.to_str(bytes.from_str(tomlx.scal_val(v):):):): -> pi
-            if !tuple.first(lu): {
-                result.ok((false, 0))
-            } else if !tomlx.is_scal(v): || tomlx.scal_typ(v): != "integer" || !is(pi, result.ok): || pi.value < 0 {
-                result.err("config '{label}' must be a non-negative integer")
-            } else {
-                result.ok((true, pi.value))
-            }
+            !tuple.first(lu): ? result.ok((false, 0)) :
+            !tomlx.is_scal(v): || tomlx.scal_typ(v): != "integer" || !is(pi, result.ok): || pi.value < 0 ? result.err("config '{label}' must be a non-negative integer") :
+            result.ok((true, pi.value))
         }
 
         using tuple.first(rf): -> has_f
@@ -360,27 +325,19 @@ def structlog_cli {
         using has_r && tomlx.is_arr(rv): ? extract_redact(tomlx.arr_items(rv):, 0, list.len(tomlx.arr_items(rv):):, []): : result.ok([]) -> rr_res
         using check_int_opt(rmb, "max_bytes"): -> mb_res
         using check_int_opt(rbk, "max_backups"): -> bk_res
-        if !is(pr, result.ok): {
-            result.err("invalid TOML config: {pr.error}")
-        } else if has_f && !f_ok {
-            result.err("config 'filter' must be a string")
-        } else if has_r && !tomlx.is_arr(rv): {
-            result.err("config 'redact' must be an array of strings")
-        } else if !is(rr_res, result.ok): {
-            rr_res
-        } else if !is(mb_res, result.ok): {
-            mb_res
-        } else if !is(bk_res, result.ok): {
-            bk_res
-        } else {
-            result.ok((
-                has_f,
-                has_f ? bytes.to_str(bytes.from_str(tomlx.scal_val(fv):):): : "",
-                rr_res.value,
-                tuple.first(mb_res.value):, tuple.second(mb_res.value):,
-                tuple.first(bk_res.value):, tuple.second(bk_res.value):
-            ))
-        }
+        !is(pr, result.ok): ? result.err("invalid TOML config: {pr.error}") :
+        has_f && !f_ok ? result.err("config 'filter' must be a string") :
+        has_r && !tomlx.is_arr(rv): ? result.err("config 'redact' must be an array of strings") :
+        !is(rr_res, result.ok): ? rr_res :
+        !is(mb_res, result.ok): ? mb_res :
+        !is(bk_res, result.ok): ? bk_res :
+        result.ok((
+            has_f,
+            has_f ? bytes.to_str(bytes.from_str(tomlx.scal_val(fv):):): : "",
+            rr_res.value,
+            tuple.first(mb_res.value):, tuple.second(mb_res.value):,
+            tuple.first(bk_res.value):, tuple.second(bk_res.value):
+        ))
     }
 
     // Rotate active log file on disk (Windows-safe: active fd is ALREADY closed before calling!).
@@ -430,13 +387,9 @@ def structlog_cli {
             def on_w(wres) {
                 is(wres, result.ok): ? then_fn: : on_err(wres.error):
             }
-            if bytes.is_empty(data): {
-                then_fn:
-            } else if !has_out {
-                host.write_stdout(data, then_fn)
-            } else {
-                host.write_fd(out_fd, data, on_w)
-            }
+            bytes.is_empty(data): ? then_fn: :
+            !has_out ? host.write_stdout(data, then_fn) :
+            host.write_fd(out_fd, data, on_w)
         }
 
         // Emit one already-encoded JSONL line, rotating first if needed.
@@ -457,11 +410,8 @@ def structlog_cli {
                 host.close_fd(out_fd, after_close)
             }
 
-            if need_rot {
-                write_sink(out_fd, batch, on_err, after_flush_batch):
-            } else {
-                on_done(out_fd, cur_size + llen, bytes.concat(batch, line_b):):
-            }
+            need_rot ? write_sink(out_fd, batch, on_err, after_flush_batch): :
+            on_done(out_fd, cur_size + llen, bytes.concat(batch, line_b):):
         }
 
         // Process a list of raw JSONL lines extracted from a chunk.
@@ -488,11 +438,8 @@ def structlog_cli {
                     run_lines(in_fd, new_fd, lines, i + 1, ln, new_sz, new_batch, next_ms, next_rng, tuple.second(nr):, on_err, on_chunk_done):
                 }
 
-                if !need_rot {
-                    run_lines(in_fd, out_fd, lines, i + 1, ln, cur_size + rlen, bytes.concat(batch, rec_b):, next_ms, next_rng, tuple.second(nr):, on_err, on_chunk_done):
-                } else {
-                    emit_encoded_line(out_fd, cur_size, batch, rec_b, on_err, after_emit):
-                }
+                !need_rot ? run_lines(in_fd, out_fd, lines, i + 1, ln, cur_size + rlen, bytes.concat(batch, rec_b):, next_ms, next_rng, tuple.second(nr):, on_err, on_chunk_done): :
+                emit_encoded_line(out_fd, cur_size, batch, rec_b, on_err, after_emit):
             }
 
             def with_ts(ts_ms) {
@@ -503,19 +450,12 @@ def structlog_cli {
                     : host.rand_bytes(10, on_rb)
             }
 
-            if i >= ln {
-                on_chunk_done(out_fd, cur_size, batch, cur_ms, rng_st, ust):
-            } else if bytes.is_empty(trimmed): {
-                run_lines(in_fd, out_fd, lines, i + 1, ln, cur_size, batch, cur_ms, rng_st, ust, on_err, on_chunk_done):
-            } else if !is(evr, result.ok): {
-                on_err(evr.error):
-            } else if !logx.filter_allows(flt, tgt_s, lvl_i): {
-                run_lines(in_fd, out_fd, lines, i + 1, ln, cur_size, batch, cur_ms, rng_st, ust, on_err, on_chunk_done):
-            } else if has_now {
-                with_ts(cur_ms):
-            } else {
-                host.clock_ms(with_ts)
-            }
+            i >= ln ? on_chunk_done(out_fd, cur_size, batch, cur_ms, rng_st, ust): :
+            bytes.is_empty(trimmed): ? run_lines(in_fd, out_fd, lines, i + 1, ln, cur_size, batch, cur_ms, rng_st, ust, on_err, on_chunk_done): :
+            !is(evr, result.ok): ? on_err(evr.error): :
+            !logx.filter_allows(flt, tgt_s, lvl_i): ? run_lines(in_fd, out_fd, lines, i + 1, ln, cur_size, batch, cur_ms, rng_st, ust, on_err, on_chunk_done): :
+            has_now ? with_ts(cur_ms): :
+            host.clock_ms(with_ts)
         }
 
         // Split a chunk + carry into (complete_lines_list, new_carry).
@@ -525,13 +465,9 @@ def structlog_cli {
                 using bytes.index_of(chunk, 0x0A, pos): -> nl
                 using bytes.slice(chunk, pos, nl >= 0 ? nl : n): -> seg
                 using bytes.is_empty(cur_carry): ? seg : bytes.concat(cur_carry, seg): -> line
-                if pos >= n {
-                    (acc, cur_carry)
-                } else if nl >= 0 {
-                    scan(nl + 1, bytes.empty:, list.push(acc, line):):
-                } else {
-                    (acc, line)
-                }
+                pos >= n ? (acc, cur_carry) :
+                nl >= 0 ? scan(nl + 1, bytes.empty:, list.push(acc, line):): :
+                (acc, line)
             }
             scan(0, carry, []):
         }
@@ -566,15 +502,11 @@ def structlog_cli {
                         : stream_loop(in_fd, new_fd, next_carry, new_sz, new_batch, new_ms, new_rng, new_ust):
                 }
 
-                if bytes.len(chunk): == 0 {
-                    if bytes.is_empty(carry): {
-                        finish_eof(out_fd, cur_size, batch, cur_ms, rng_st, ust):
-                    } else {
-                        run_lines(in_fd, out_fd, [carry], 0, 1, cur_size, batch, cur_ms, rng_st, ust, fail_all, finish_eof):
-                    }
-                } else {
-                    run_lines(in_fd, out_fd, lines, 0, list.len(lines):, cur_size, batch, cur_ms, rng_st, ust, fail_all, after_lines):
-                }
+                bytes.len(chunk): == 0 ? (
+                    bytes.is_empty(carry): ? finish_eof(out_fd, cur_size, batch, cur_ms, rng_st, ust): :
+                    run_lines(in_fd, out_fd, [carry], 0, 1, cur_size, batch, cur_ms, rng_st, ust, fail_all, finish_eof):
+                ) :
+                run_lines(in_fd, out_fd, lines, 0, list.len(lines):, cur_size, batch, cur_ms, rng_st, ust, fail_all, after_lines):
             }
 
             host.read_source(in_fd, 65536, on_chunk):
@@ -582,11 +514,8 @@ def structlog_cli {
 
         def start_with_in_fd(in_fd) {
             def on_out_open(ores) {
-                if !is(ores, result.ok): {
-                    io.fail_close(in_fd, 1, "structlog: {ores.error}\n"):
-                } else {
-                    stream_loop(in_fd, ores.value, bytes.empty:, 0, bytes.empty:, init_ms, init_seed, logx.uuid_init_state:):
-                }
+                !is(ores, result.ok): ? io.fail_close(in_fd, 1, "structlog: {ores.error}\n"): :
+                stream_loop(in_fd, ores.value, bytes.empty:, 0, bytes.empty:, init_ms, init_seed, logx.uuid_init_state:):
             }
             has_out
                 ? host.open_write(out_path, on_out_open)
@@ -631,11 +560,8 @@ def structlog_cli {
             using logx.parse_redact_csv(cli_red_csv, cfg_redact): -> eff_redact
             using cli_has_mb ? cli_mb : (cfg_has_mb ? cfg_mb : 0) -> eff_mb
             using cli_has_bk ? cli_bk : (cfg_has_bk ? cfg_bk : 3) -> eff_bk
-            if !is(flt_r, result.ok): {
-                io.fail(2, "structlog: {flt_r.error}\n"):
-            } else {
-                execute_log(flt_r.value, eff_redact, has_out, out_path, eff_mb, eff_bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_path):
-            }
+            !is(flt_r, result.ok): ? io.fail(2, "structlog: {flt_r.error}\n"): :
+            execute_log(flt_r.value, eff_redact, has_out, out_path, eff_mb, eff_bk, has_now, now_ms, step_ms, has_seed, seed_u64, in_path):
         }
 
         def after_cfg(cfg_res) {
@@ -643,13 +569,9 @@ def structlog_cli {
                 def after_now(has_now, now_ms) {
                     def on_seed_env(ev) {
                         using parse_seed_hex(ev): -> sr
-                        if is_nil(ev): || ev == "" {
-                            with_all_resolved(cfg_res, env_log, has_now, now_ms, false, 0):
-                        } else if !is(sr, result.ok): {
-                            io.fail(2, "structlog: {sr.error}\n"):
-                        } else {
-                            with_all_resolved(cfg_res, env_log, has_now, now_ms, true, sr.value):
-                        }
+                        is_nil(ev): || ev == "" ? with_all_resolved(cfg_res, env_log, has_now, now_ms, false, 0): :
+                        !is(sr, result.ok): ? io.fail(2, "structlog: {sr.error}\n"): :
+                        with_all_resolved(cfg_res, env_log, has_now, now_ms, true, sr.value):
                     }
                     cli_has_seed
                         ? with_all_resolved(cfg_res, env_log, has_now, now_ms, true, cli_seed):
@@ -658,13 +580,9 @@ def structlog_cli {
 
                 def on_now_env(ev) {
                     using parse_now_ms(ev): -> nr
-                    if is_nil(ev): || ev == "" {
-                        after_now(false, 0):
-                    } else if !is(nr, result.ok): {
-                        io.fail(2, "structlog: {nr.error}\n"):
-                    } else {
-                        after_now(true, nr.value):
-                    }
+                    is_nil(ev): || ev == "" ? after_now(false, 0): :
+                    !is(nr, result.ok): ? io.fail(2, "structlog: {nr.error}\n"): :
+                    after_now(true, nr.value):
                 }
 
                 cli_has_now
@@ -677,13 +595,9 @@ def structlog_cli {
 
         def on_cfg_file(fres) {
             using parse_toml_config(fres.value): -> cr
-            if !is(fres, result.ok): {
-                io.fail(1, "structlog: {fres.error}\n"):
-            } else if !is(cr, result.ok): {
-                io.fail(1, "structlog: {cr.error}\n"):
-            } else {
-                after_cfg(cr.value):
-            }
+            !is(fres, result.ok): ? io.fail(1, "structlog: {fres.error}\n"): :
+            !is(cr, result.ok): ? io.fail(1, "structlog: {cr.error}\n"): :
+            after_cfg(cr.value):
         }
 
         has_cfg
@@ -696,15 +610,14 @@ def structlog_cli {
         using n > 0 ? list.get(args, 0): : "" -> sub
         using parse_uuidv7_args(args): -> pu
         using parse_log_args(args): -> pl
-        if n == 0 {
-            io.fail(2, "usage: structlog <uuidv7|log> [FLAGS]\n"):
-        } else if sub == "uuidv7" {
+        n == 0 ? io.fail(2, "usage: structlog <uuidv7|log> [FLAGS]\n"): :
+        sub == "uuidv7" ? (
             !is(pu, result.ok): ? io.fail(2, "structlog: {pu.error}\n"): : run_uuidv7(pu.value):
-        } else if sub == "log" {
+        ) :
+        sub == "log" ? (
             !is(pl, result.ok): ? io.fail(2, "structlog: {pl.error}\n"): : run_log(pl.value):
-        } else {
-            io.fail(2, "structlog: unknown subcommand: {sub}\n"):
-        }
+        ) :
+        io.fail(2, "structlog: unknown subcommand: {sub}\n"):
     }
 
     def main {

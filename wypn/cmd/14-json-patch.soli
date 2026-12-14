@@ -1,5 +1,5 @@
 // Challenge #14: RFC 6901 JSON Pointer & RFC 6902 Atomic JSON Patch (`json-patch`)
-// Idiomatic 7-keyword Pure Soli: persistent `jsonx` + `jsonptr` + `std/io`.
+// Idiomatic 5-keyword Pure Soli: persistent `jsonx` + `jsonptr` + `std/io`.
 import "../lib/coreio.soli"
 import "../lib/jsonx.soli"
 import "../lib/jsonptr.soli"
@@ -16,57 +16,45 @@ def patch_cli {
         using list.get(args, i): -> a
         using i + 1 < n -> has_next
         using list.get(args, i + 1): -> nxt
-        if i >= n {
-            if cfg.sub == "get" {
+        i >= n ? (
+            cfg.sub == "get" ? (
                 !cfg.has_ptr ? result.err("get requires --pointer <PTR>") : result.ok(cfg)
-            } else if cfg.sub == "apply" {
-                if cfg.patch_path == "" { result.err("apply requires --patch <PATCH.json>") }
-                else if cfg.has_in_place && cfg.has_doc { result.err("--in-place and positional DOC.json are mutually exclusive") }
-                else { result.ok(cfg) }
-            } else {
-                cfg.from_path == "" || cfg.to_path == ""
-                    ? result.err("diff requires <FROM.json> <TO.json>")
-                    : result.ok(cfg)
-            }
-        } else if cfg.sub == "get" {
-            if a == "--pointer" {
+            ) :
+            cfg.sub == "apply" ? (
+                cfg.patch_path == "" ? result.err("apply requires --patch <PATCH.json>") :
+                cfg.has_in_place && cfg.has_doc ? result.err("--in-place and positional DOC.json are mutually exclusive") :
+                result.ok(cfg)
+            ) :
+            cfg.from_path == "" || cfg.to_path == ""
+                ? result.err("diff requires <FROM.json> <TO.json>")
+                : result.ok(cfg)
+        ) :
+        cfg.sub == "get" ? (
+            a == "--pointer" ? (
                 !has_next ? result.err("--pointer requires a value") : parse_args(args, i + 2, n, cfg(has_ptr = true, ptr = nxt)):
-            } else if str.starts_with(a, "--pointer="): {
-                parse_args(args, i + 1, n, cfg(has_ptr = true, ptr = str.slice(a, 10, str.len(a):):)):
-            } else if a != "-" && str.starts_with(a, "-"): {
-                result.err("unknown flag: {a}")
-            } else if cfg.has_doc {
-                result.err("unexpected extra file argument: {a}")
-            } else {
-                parse_args(args, i + 1, n, cfg(has_doc = true, doc_path = a)):
-            }
-        } else if cfg.sub == "apply" {
-            if a == "--patch" {
+            ) :
+            str.starts_with(a, "--pointer="): ? parse_args(args, i + 1, n, cfg(has_ptr = true, ptr = str.slice(a, 10, str.len(a):):)): :
+            a != "-" && str.starts_with(a, "-"): ? result.err("unknown flag: {a}") :
+            cfg.has_doc ? result.err("unexpected extra file argument: {a}") :
+            parse_args(args, i + 1, n, cfg(has_doc = true, doc_path = a)):
+        ) :
+        cfg.sub == "apply" ? (
+            a == "--patch" ? (
                 !has_next ? result.err("--patch requires a file path") : parse_args(args, i + 2, n, cfg(patch_path = nxt)):
-            } else if str.starts_with(a, "--patch="): {
-                parse_args(args, i + 1, n, cfg(patch_path = str.slice(a, 8, str.len(a):):)):
-            } else if a == "--in-place" {
+            ) :
+            str.starts_with(a, "--patch="): ? parse_args(args, i + 1, n, cfg(patch_path = str.slice(a, 8, str.len(a):):)): :
+            a == "--in-place" ? (
                 !has_next ? result.err("--in-place requires a file path") : parse_args(args, i + 2, n, cfg(has_in_place = true, in_place_path = nxt)):
-            } else if str.starts_with(a, "--in-place="): {
-                parse_args(args, i + 1, n, cfg(has_in_place = true, in_place_path = str.slice(a, 11, str.len(a):):)):
-            } else if a != "-" && str.starts_with(a, "-"): {
-                result.err("unknown flag: {a}")
-            } else if cfg.has_doc {
-                result.err("unexpected extra file argument: {a}")
-            } else {
-                parse_args(args, i + 1, n, cfg(has_doc = true, doc_path = a)):
-            }
-        } else {
-            if a != "-" && str.starts_with(a, "-"): {
-                result.err("unknown flag: {a}")
-            } else if cfg.from_path == "" {
-                parse_args(args, i + 1, n, cfg(from_path = a)):
-            } else if cfg.to_path == "" {
-                parse_args(args, i + 1, n, cfg(to_path = a)):
-            } else {
-                result.err("unexpected extra argument: {a}")
-            }
-        }
+            ) :
+            str.starts_with(a, "--in-place="): ? parse_args(args, i + 1, n, cfg(has_in_place = true, in_place_path = str.slice(a, 11, str.len(a):):)): :
+            a != "-" && str.starts_with(a, "-"): ? result.err("unknown flag: {a}") :
+            cfg.has_doc ? result.err("unexpected extra file argument: {a}") :
+            parse_args(args, i + 1, n, cfg(has_doc = true, doc_path = a)):
+        ) :
+        a != "-" && str.starts_with(a, "-"): ? result.err("unknown flag: {a}") :
+        cfg.from_path == "" ? parse_args(args, i + 1, n, cfg(from_path = a)): :
+        cfg.to_path == "" ? parse_args(args, i + 1, n, cfg(to_path = a)): :
+        result.err("unexpected extra argument: {a}")
     }
 }
 
@@ -91,13 +79,9 @@ def run_get(cfg) {
     def on_doc(raw) {
         using jsonx.parse_default(raw): -> jr
         using jsonptr.get(jr.value, cfg.ptr): -> gr
-        if !is(jr, result.ok): {
-            io.fail(1, "json-patch: {jr.error}\n"):
-        } else if !is(gr, result.ok): {
-            io.fail(1, "json-patch: {gr.error}\n"):
-        } else {
-            host.write_stdout(bytes.push_byte(jsonx.to_minify(gr.value):, 0x0A):, host.flush(host.done()))
-        }
+        !is(jr, result.ok): ? io.fail(1, "json-patch: {jr.error}\n"): :
+        !is(gr, result.ok): ? io.fail(1, "json-patch: {gr.error}\n"): :
+        host.write_stdout(bytes.push_byte(jsonx.to_minify(gr.value):, 0x0A):, host.flush(host.done()))
     }
     read_source_bytes(cfg.doc_path, on_doc, on_err):
 }
@@ -118,15 +102,10 @@ def run_apply(cfg) {
                     ? io.fail(1, "json-patch: write {cfg.in_place_path}: {wr.error}\n"):
                     : host.flush(host.done())
             }
-            if !is(djr, result.ok): {
-                io.fail(1, "json-patch: invalid document JSON: {djr.error}\n"):
-            } else if !is(ar, result.ok): {
-                io.fail(1, "json-patch: {ar.error}\n"):
-            } else if cfg.has_in_place {
-                host.write_file(cfg.in_place_path, out_bytes, on_written)
-            } else {
-                host.write_stdout(out_bytes, host.flush(host.done()))
-            }
+            !is(djr, result.ok): ? io.fail(1, "json-patch: invalid document JSON: {djr.error}\n"): :
+            !is(ar, result.ok): ? io.fail(1, "json-patch: {ar.error}\n"): :
+            cfg.has_in_place ? host.write_file(cfg.in_place_path, out_bytes, on_written) :
+            host.write_stdout(out_bytes, host.flush(host.done()))
         }
         !is(pjr, result.ok):
             ? io.fail(1, "json-patch: invalid patch JSON: {pjr.error}\n"):
@@ -143,11 +122,8 @@ def run_diff(cfg) {
         def on_to(raw2) {
             using jsonx.parse_default(raw2): -> r2
             using jsonptr.diff(r1.value, r2.value): -> ops
-            if !is(r2, result.ok): {
-                io.fail(1, "json-patch: invalid target JSON: {r2.error}\n"):
-            } else {
-                host.write_stdout(bytes.push_byte(jsonx.to_minify(ops):, 0x0A):, host.flush(host.done()))
-            }
+            !is(r2, result.ok): ? io.fail(1, "json-patch: invalid target JSON: {r2.error}\n"): :
+            host.write_stdout(bytes.push_byte(jsonx.to_minify(ops):, 0x0A):, host.flush(host.done()))
         }
         !is(r1, result.ok):
             ? io.fail(1, "json-patch: invalid source JSON: {r1.error}\n"):
@@ -160,19 +136,12 @@ def on_args(args) {
     using list.len(args): -> n
     using list.get(args, 0): -> sub
     using patch_cli.parse_args(args, 1, n, PatchCfg(sub = sub)): -> cr
-    if n == 0 {
-        io.fail(2, "json-patch: missing subcommand (get|apply|diff)\n"):
-    } else if sub != "get" && sub != "apply" && sub != "diff" {
-        io.fail(2, "json-patch: unknown subcommand: {sub}\n"):
-    } else if !is(cr, result.ok): {
-        io.fail(2, "json-patch: {cr.error}\n"):
-    } else if sub == "get" {
-        run_get(cr.value):
-    } else if sub == "apply" {
-        run_apply(cr.value):
-    } else {
-        run_diff(cr.value):
-    }
+    n == 0 ? io.fail(2, "json-patch: missing subcommand (get|apply|diff)\n"): :
+    sub != "get" && sub != "apply" && sub != "diff" ? io.fail(2, "json-patch: unknown subcommand: {sub}\n"): :
+    !is(cr, result.ok): ? io.fail(2, "json-patch: {cr.error}\n"): :
+    sub == "get" ? run_get(cr.value): :
+    sub == "apply" ? run_apply(cr.value): :
+    run_diff(cr.value):
 }
 
 entry prod io.with_args(on_args):

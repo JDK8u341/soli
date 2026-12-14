@@ -11,7 +11,8 @@ def math {
         using abs(b):           -> bb;
         using gcd(bb, aa % bb)  -> rec;
     ) {
-        if bb == 0 { aa } else { rec: }
+        bb == 0 ? aa  :
+        rec: 
     }
 
     // Least common multiple built lazily on top of gcd.
@@ -20,14 +21,16 @@ def math {
         using abs(b):      -> bb;
         using gcd(aa, bb)  -> g;
     ) {
-        if aa == 0 || bb == 0 { 0 } else { (aa / g:) * bb }
+        aa == 0 || bb == 0 ? 0  :
+        (aa / g:) * bb 
     }
 
     // Factorial as an explicitly memoized parameterized def.
     memo def fact(n)(
         using fact(n - 1) -> prev;
     ) {
-        if n <= 1 { 1 } else { n * prev: }
+        n <= 1 ? 1  :
+        n * prev: 
     }
 
     // Fibonacci as an automatic O(n) memoized graph.
@@ -35,13 +38,9 @@ def math {
         using fib(n - 1) -> a;
         using fib(n - 2) -> b;
     ) {
-        if n <= 0 {
-            0
-        } else if n == 1 {
-            1
-        } else {
-            a: + b:
-        }
+        n <= 0 ? 0 :
+        n == 1 ? 1 :
+        a: + b:
     }
 
     // Primality test using 6k +/- 1 trial division.
@@ -51,28 +50,21 @@ def math {
         def has_divisor(d)(
             using has_divisor(d + 6) -> next;
         ) {
-            if d * d > n {
-                false
-            } else if n % d == 0 || n % (d + 2) == 0 {
-                true
-            } else {
-                next:
-            }
+            d * d > n ? false :
+            n % d == 0 || n % (d + 2) == 0 ? true :
+            next:
         }
 
-        if n < 2 {
-            false
-        } else if n == 2 || n == 3 {
-            true
-        } else if n % 2 == 0 || n % 3 == 0 {
-            false
-        } else {
-            !composite:
-        }
+        n < 2 ? false :
+        n == 2 || n == 3 ? true :
+        n % 2 == 0 || n % 3 == 0 ? false :
+        !composite:
     }
 
     def sign(x) {
-        if x > 0 { 1 } else if x < 0 { -1 } else { 0 }
+        x > 0 ? 1  :
+        x < 0 ? -1  :
+        0 
     }
 
     def lerp(a, b, t) {
@@ -80,6 +72,7 @@ def math {
     }
 
     def sum_to(n) {
-        if n <= 0 { 0 } else { n * (n + 1) / 2 }
+        n <= 0 ? 0  :
+        n * (n + 1) / 2 
     }
 }

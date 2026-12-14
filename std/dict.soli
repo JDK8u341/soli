@@ -12,9 +12,9 @@ def dict {
 
     def find_idx(ps, n, i, k) {
         using tuple.first(list.get(ps, i):): -> cur_k
-        if i >= n { -1 }
-        else if cur_k == k { i }
-        else { find_idx(ps, n, i + 1, k): }
+        i >= n ? -1  :
+        cur_k == k ? i  :
+        find_idx(ps, n, i + 1, k): 
     }
 
     def has(d, k) {
@@ -39,8 +39,8 @@ def dict {
 
     def delete_loop(ps, n, i, k, acc) {
         using list.get(ps, i): -> pair
-        if i >= n { table(acc) }
-        else { delete_loop(ps, n, i + 1, k, tuple.first(pair): == k ? acc : list.push(acc, pair):): }
+        i >= n ? table(acc)  :
+        delete_loop(ps, n, i + 1, k, tuple.first(pair): == k ? acc : list.push(acc, pair):): 
     }
     def delete(d, k) { delete_loop(d.pairs, list.len(d.pairs):, 0, k, []): }
 

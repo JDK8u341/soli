@@ -1,5 +1,5 @@
 // Challenge #13: TOML v1.0 Codec & Layered Config Merger (`toml-cfg`)
-// Idiomatic 7-keyword Pure Soli: `tomlx` + `jsonx` + `std/io`.
+// Idiomatic 5-keyword Pure Soli: `tomlx` + `jsonx` + `std/io`.
 import "../lib/coreio.soli"
 import "../lib/jsonx.soli"
 import "../lib/tomlx.soli"
@@ -21,45 +21,43 @@ def toml_cli {
         using split_eq(nxt): -> eq_nxt
         using split_eq(str.slice(a, 8, str.len(a):):): -> eq_layer
         using split_eq(str.slice(a, 6, str.len(a):):): -> eq_set
-        if i >= n {
+        i >= n ? (
             cfg.sub == "merge" && list.is_empty(cfg.layers):
                 ? result.err("merge requires at least one --layer NAME=FILE")
                 : result.ok(cfg)
-        } else if cfg.sub == "merge" {
-            if a == "--layer" {
-                if !has_next { result.err("--layer requires NAME=FILE") }
-                else if !is(eq_nxt, result.ok): { eq_nxt }
-                else { parse_args(args, i + 2, n, cfg(layers = list.push(cfg.layers, eq_nxt.value):)): }
-            } else if str.starts_with(a, "--layer="): {
+        ) :
+        cfg.sub == "merge" ? (
+            a == "--layer" ? (
+                !has_next ? result.err("--layer requires NAME=FILE") :
+                !is(eq_nxt, result.ok): ? eq_nxt :
+                parse_args(args, i + 2, n, cfg(layers = list.push(cfg.layers, eq_nxt.value):)):
+            ) :
+            str.starts_with(a, "--layer="): ? (
                 !is(eq_layer, result.ok):
                     ? eq_layer
                     : parse_args(args, i + 1, n, cfg(layers = list.push(cfg.layers, eq_layer.value):)):
-            } else if a == "--env-prefix" {
+            ) :
+            a == "--env-prefix" ? (
                 !has_next
                     ? result.err("--env-prefix requires a prefix")
                     : parse_args(args, i + 2, n, cfg(env_prefix = nxt)):
-            } else if str.starts_with(a, "--env-prefix="): {
-                parse_args(args, i + 1, n, cfg(env_prefix = str.slice(a, 13, str.len(a):):)):
-            } else if a == "--set" {
-                if !has_next { result.err("--set requires PATH=TOML_VAL") }
-                else if !is(eq_nxt, result.ok): { eq_nxt }
-                else { parse_args(args, i + 2, n, cfg(sets = list.push(cfg.sets, eq_nxt.value):)): }
-            } else if str.starts_with(a, "--set="): {
+            ) :
+            str.starts_with(a, "--env-prefix="): ? parse_args(args, i + 1, n, cfg(env_prefix = str.slice(a, 13, str.len(a):):)): :
+            a == "--set" ? (
+                !has_next ? result.err("--set requires PATH=TOML_VAL") :
+                !is(eq_nxt, result.ok): ? eq_nxt :
+                parse_args(args, i + 2, n, cfg(sets = list.push(cfg.sets, eq_nxt.value):)):
+            ) :
+            str.starts_with(a, "--set="): ? (
                 !is(eq_set, result.ok):
                     ? eq_set
                     : parse_args(args, i + 1, n, cfg(sets = list.push(cfg.sets, eq_set.value):)):
-            } else {
-                result.err("unknown argument for merge: {a}")
-            }
-        } else {
-            if a != "-" && str.starts_with(a, "-"): {
-                result.err("unknown flag: {a}")
-            } else if cfg.has_file {
-                result.err("at most one input file may be specified")
-            } else {
-                parse_args(args, i + 1, n, cfg(has_file = true, file_arg = a)):
-            }
-        }
+            ) :
+            result.err("unknown argument for merge: {a}")
+        ) :
+        a != "-" && str.starts_with(a, "-"): ? result.err("unknown flag: {a}") :
+        cfg.has_file ? result.err("at most one input file may be specified") :
+        parse_args(args, i + 1, n, cfg(has_file = true, file_arg = a)):
     }
 }
 
@@ -74,22 +72,21 @@ def read_all_stdin(acc, on_done) {
 
 def lower_segs(parts, i, n, acc) {
     using str.lower(list.get(parts, i):): -> seg
-    if i >= n { acc }
-    else if seg == "" { lower_segs(parts, i + 1, n, acc): }
-    else { lower_segs(parts, i + 1, n, list.push(acc, seg):): }
+    i >= n ? acc :
+    seg == "" ? lower_segs(parts, i + 1, n, acc): :
+    lower_segs(parts, i + 1, n, list.push(acc, seg):):
 }
 
 def parse_env_scalar(val_s) {
     using bytes.from_str(val_s): -> bs
     using tomlx.parse_single_value(bs): -> vr
     using tomlx.scal_typ(vr.value): -> t
-    if is(vr, result.ok): && tomlx.is_scal(vr.value): {
+    is(vr, result.ok): && tomlx.is_scal(vr.value): ? (
         t == "bool" || t == "integer" || t == "float" || t == "string"
             ? vr.value
             : tomlx.TScal("string", val_s):
-    } else {
-        tomlx.TScal("string", val_s):
-    }
+    ) :
+    tomlx.TScal("string", val_s):
 }
 
 def apply_env_overrides(pairs, i, n, prefix, tab, prov) {
@@ -99,13 +96,9 @@ def apply_env_overrides(pairs, i, n, prefix, tab, prov) {
     using str.slice(k, str.len(prefix):, str.len(k):): -> rest
     using lower_segs(str.split(rest, "__"):, 0, list.len(str.split(rest, "__"):):, []): -> segs
     using tomlx.merge_at_path(tab, prov, segs, parse_env_scalar(v):, "env:{k}"): -> mr
-    if i >= n {
-        (tab, prov)
-    } else if prefix == "" || !str.starts_with(k, prefix): || list.is_empty(segs): {
-        apply_env_overrides(pairs, i + 1, n, prefix, tab, prov):
-    } else {
-        apply_env_overrides(pairs, i + 1, n, prefix, tuple.first(mr):, tuple.second(mr):):
-    }
+    i >= n ? (tab, prov) :
+    prefix == "" || !str.starts_with(k, prefix): || list.is_empty(segs): ? apply_env_overrides(pairs, i + 1, n, prefix, tab, prov): :
+    apply_env_overrides(pairs, i + 1, n, prefix, tuple.first(mr):, tuple.second(mr):):
 }
 
 def apply_sets(sets, i, n, tab, prov) {
@@ -115,15 +108,10 @@ def apply_sets(sets, i, n, tab, prov) {
     using bytes.from_str(tuple.second(s):): -> vbs
     using tomlx.parse_single_value(vbs): -> vr
     using tomlx.merge_at_path(tab, prov, tuple.first(kr.value):, vr.value, "cli"): -> mr
-    if i >= n {
-        result.ok((tab, prov))
-    } else if !is(kr, result.ok): || tuple.second(kr.value): != bytes.len(pbs): {
-        result.err("invalid --set key path: {tuple.first(s):}")
-    } else if !is(vr, result.ok): {
-        result.err("invalid --set value for {tuple.first(s):}: {vr.error}")
-    } else {
-        apply_sets(sets, i + 1, n, tuple.first(mr):, tuple.second(mr):):
-    }
+    i >= n ? result.ok((tab, prov)) :
+    !is(kr, result.ok): || tuple.second(kr.value): != bytes.len(pbs): ? result.err("invalid --set key path: {tuple.first(s):}") :
+    !is(vr, result.ok): ? result.err("invalid --set value for {tuple.first(s):}: {vr.error}") :
+    apply_sets(sets, i + 1, n, tuple.first(mr):, tuple.second(mr):):
 }
 
 def run_decode_or_encode(cfg) {
@@ -132,21 +120,15 @@ def run_decode_or_encode(cfg) {
         using tomlx.encode_tagged_json_bytes(tr.value): -> out_dec
         using jsonx.parse_default(raw): -> jr
         using tomlx.from_tagged_json(jr.value): -> fr
-        if cfg.sub == "decode" {
+        cfg.sub == "decode" ? (
             !is(tr, result.ok):
                 ? io.fail(1, "toml-cfg: {tr.error}\n"):
                 : host.write_stdout(bytes.push_byte(out_dec, 0x0A):, host.flush(host.done()))
-        } else {
-            if !is(jr, result.ok): {
-                io.fail(1, "toml-cfg: invalid tagged JSON: {jr.error}\n"):
-            } else if !is(fr, result.ok): {
-                io.fail(1, "toml-cfg: {fr.error}\n"):
-            } else if !tomlx.is_tab(fr.value): {
-                io.fail(1, "toml-cfg: root of tagged JSON must be a table\n"):
-            } else {
-                host.write_stdout(tomlx.encode_toml(fr.value):, host.flush(host.done()))
-            }
-        }
+        ) :
+        !is(jr, result.ok): ? io.fail(1, "toml-cfg: invalid tagged JSON: {jr.error}\n"): :
+        !is(fr, result.ok): ? io.fail(1, "toml-cfg: {fr.error}\n"): :
+        !tomlx.is_tab(fr.value): ? io.fail(1, "toml-cfg: root of tagged JSON must be a table\n"): :
+        host.write_stdout(tomlx.encode_toml(fr.value):, host.flush(host.done()))
     }
 
     def on_file(r) {
@@ -180,13 +162,9 @@ def run_merge(cfg) {
         def on_read(r) {
             using tomlx.parse(r.value): -> pr
             using tomlx.merge_tables(tab, pr.value, [], prov, lname): -> mr
-            if !is(r, result.ok): {
-                io.fail(1, "toml-cfg: {lpath}: {r.error}\n"):
-            } else if !is(pr, result.ok): {
-                io.fail(1, "toml-cfg: {lpath}: {pr.error}\n"):
-            } else {
-                load_layer(i + 1, n, tuple.first(mr):, tuple.second(mr):):
-            }
+            !is(r, result.ok): ? io.fail(1, "toml-cfg: {lpath}: {r.error}\n"): :
+            !is(pr, result.ok): ? io.fail(1, "toml-cfg: {lpath}: {pr.error}\n"): :
+            load_layer(i + 1, n, tuple.first(mr):, tuple.second(mr):):
         }
         i >= n ? finish_merge(tab, prov): : host.read_file(lpath, on_read)
     }
@@ -198,17 +176,11 @@ def on_args(args) {
     using list.len(args): -> n
     using list.get(args, 0): -> sub
     using toml_cli.parse_args(args, 1, n, TomlCfg(sub = sub)): -> cr
-    if n == 0 {
-        io.fail(2, "toml-cfg: missing subcommand (decode|encode|merge)\n"):
-    } else if sub != "decode" && sub != "encode" && sub != "merge" {
-        io.fail(2, "toml-cfg: unknown subcommand: {sub}\n"):
-    } else if !is(cr, result.ok): {
-        io.fail(2, "toml-cfg: {cr.error}\n"):
-    } else if sub == "merge" {
-        run_merge(cr.value):
-    } else {
-        run_decode_or_encode(cr.value):
-    }
+    n == 0 ? io.fail(2, "toml-cfg: missing subcommand (decode|encode|merge)\n"): :
+    sub != "decode" && sub != "encode" && sub != "merge" ? io.fail(2, "toml-cfg: unknown subcommand: {sub}\n"): :
+    !is(cr, result.ok): ? io.fail(2, "toml-cfg: {cr.error}\n"): :
+    sub == "merge" ? run_merge(cr.value): :
+    run_decode_or_encode(cr.value):
 }
 
 entry prod io.with_args(on_args):

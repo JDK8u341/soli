@@ -144,7 +144,7 @@ func distinctKey(v Value) (string, bool) {
 		if x.Builtin != nil {
 			fmt.Fprintf(&sb, "B:%p:", x.Builtin)
 		}
-		if x.Parent != nil && !x.Parent.IsGlobal {
+		if x.Parent != nil {
 			pk, ok := distinctKey(x.Parent)
 			if !ok {
 				return "", false
@@ -165,6 +165,22 @@ func distinctKey(v Value) (string, bool) {
 			sb.WriteString(ak)
 		}
 		sb.WriteByte(')')
+		return sb.String(), true
+	case *DefRefVal:
+		var sb strings.Builder
+		if x.Builtin != nil {
+			fmt.Fprintf(&sb, "BDEF:B:%p", x.Builtin)
+		} else {
+			fmt.Fprintf(&sb, "BDEF:C:%p", x.Compiled)
+		}
+		if x.Parent != nil {
+			pk, ok := distinctKey(x.Parent)
+			if !ok {
+				return "", false
+			}
+			sb.WriteByte(':')
+			sb.WriteString(pk)
+		}
 		return sb.String(), true
 	default:
 		return v.CanonicalKey()

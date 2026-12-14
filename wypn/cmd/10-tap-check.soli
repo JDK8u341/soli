@@ -11,23 +11,20 @@ def tap_cli {
     def parse(args, i, n, cfg) {
         using list.get(args, i): -> a
         using !cfg.end_opts -> opts_on
-        if i >= n {
+        i >= n ? (
             cfg.format != "summary" && cfg.format != "json"
                 ? result.err("invalid --format value: {cfg.format} (expected summary or json)")
                 : result.ok(cfg)
-        } else if opts_on && a == "--" {
-            parse(args, i + 1, n, cfg(end_opts = true)):
-        } else if opts_on && a == "--format" {
+        ) :
+        opts_on && a == "--" ? parse(args, i + 1, n, cfg(end_opts = true)): :
+        opts_on && a == "--format" ? (
             i + 1 >= n
                 ? result.err("--format requires a value (summary or json)")
                 : parse(args, i + 2, n, cfg(format = list.get(args, i + 1):)):
-        } else if opts_on && str.starts_with(a, "--format="): {
-            parse(args, i + 1, n, cfg(format = str.slice(a, 9, str.len(a):):)):
-        } else if opts_on && str.starts_with(a, "-"): && a != "-" {
-            result.err("unknown flag: {a}")
-        } else {
-            parse(args, i + 1, n, cfg(files = list.push(cfg.files, a):)):
-        }
+        ) :
+        opts_on && str.starts_with(a, "--format="): ? parse(args, i + 1, n, cfg(format = str.slice(a, 9, str.len(a):):)): :
+        opts_on && str.starts_with(a, "-"): && a != "-" ? result.err("unknown flag: {a}") :
+        parse(args, i + 1, n, cfg(files = list.push(cfg.files, a):)):
     }
 }
 

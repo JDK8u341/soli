@@ -20,13 +20,9 @@ def utf8x {
     def init_state() { State() }
 
     def append_pending(out, p0, p1, p2, last_b, need) {
-        if need == 2 {
-            out |> bytes.push_byte(p0) |> bytes.push_byte(last_b)
-        } else if need == 3 {
-            out |> bytes.push_byte(p0) |> bytes.push_byte(p1) |> bytes.push_byte(last_b)
-        } else {
-            out |> bytes.push_byte(p0) |> bytes.push_byte(p1) |> bytes.push_byte(p2) |> bytes.push_byte(last_b)
-        }
+        need == 2 ? out |> bytes.push_byte(p0) |> bytes.push_byte(last_b) :
+        need == 3 ? out |> bytes.push_byte(p0) |> bytes.push_byte(p1) |> bytes.push_byte(last_b) :
+        out |> bytes.push_byte(p0) |> bytes.push_byte(p1) |> bytes.push_byte(p2) |> bytes.push_byte(last_b)
     }
 
     def flush_span(out, chunk, start, end) {
@@ -46,17 +42,12 @@ def utf8x {
             using bytes.get(chunk, pos): -> b
             using b == 0x0A ? lines + 1 : lines -> lines2
             using plen + 1 -> plen2
-            if pos >= n {
-                (s(p0 = p0, p1 = p1, p2 = p2, plen = plen, need = need, min_next = min_next, max_next = max_next, bytes = s.bytes + n, chars = chars, lines = lines, invalid = invalid), out)
-            } else if b >= min_next && b <= max_next {
-                if plen2 == need {
-                    scan(pos + 1, pos + 1, utf8x.append_pending(out, p0, p1, p2, b, need):, chars + 1, lines2, invalid):
-                } else {
-                    resume_prev(pos + 1, out, p0, plen == 1 ? b : p1, plen == 2 ? b : p2, plen2, need, 0x80, 0xBF, chars, lines2, invalid):
-                }
-            } else {
-                scan(pos, pos, bytes.concat(out, fffd):, chars + 1, lines, invalid + 1):
-            }
+            pos >= n ? (s(p0 = p0, p1 = p1, p2 = p2, plen = plen, need = need, min_next = min_next, max_next = max_next, bytes = s.bytes + n, chars = chars, lines = lines, invalid = invalid), out) :
+            b >= min_next && b <= max_next ? (
+                plen2 == need ? scan(pos + 1, pos + 1, utf8x.append_pending(out, p0, p1, p2, b, need):, chars + 1, lines2, invalid): :
+                resume_prev(pos + 1, out, p0, plen == 1 ? b : p1, plen == 2 ? b : p2, plen2, need, 0x80, 0xBF, chars, lines2, invalid):
+            ) :
+            scan(pos, pos, bytes.concat(out, fffd):, chars + 1, lines, invalid + 1):
         }
 
         // Main ground-state scanner: 6 params -> stack buffer + O(1) in-place tail reuse, zero tuple allocs!
@@ -69,57 +60,41 @@ def utf8x {
             using bytes.get(chunk, hit + 3): -> b3
             using utf8x.flush_span(out, chunk, clean_start, hit): -> flushed
 
-            if pos >= n {
+            pos >= n ? (
                 (
                     s(p0 = 0, p1 = 0, p2 = 0, plen = 0, need = 0, min_next = 0, max_next = 0, bytes = s.bytes + n, chars = chars, lines = lines, invalid = invalid),
                     utf8x.flush_span(out, chunk, clean_start, n):
                 )
-            } else if hit < 0 {
+            ) :
+            hit < 0 ? (
                 (
                     s(p0 = 0, p1 = 0, p2 = 0, plen = 0, need = 0, min_next = 0, max_next = 0, bytes = s.bytes + n, chars = chars + (n - pos), lines = lines, invalid = invalid),
                     utf8x.flush_span(out, chunk, clean_start, n):
                 )
-            } else if b == 0x0A {
-                scan(hit + 1, clean_start, out, chars + skipped + 1, lines + 1, invalid):
-            } else if b >= 0xC2 && b <= 0xDF {
-                if hit + 1 >= n {
-                    (s(p0 = b, p1 = 0, p2 = 0, plen = 1, need = 2, min_next = 0x80, max_next = 0xBF, bytes = s.bytes + n, chars = chars + skipped, lines = lines, invalid = invalid), flushed)
-                } else if b1 >= 0x80 && b1 <= 0xBF {
-                    scan(hit + 2, clean_start, out, chars + skipped + 1, lines, invalid):
-                } else {
-                    scan(hit + 1, hit + 1, bytes.concat(flushed, fffd):, chars + skipped + 1, lines, invalid + 1):
-                }
-            } else if b >= 0xE0 && b <= 0xEF {
-                if hit + 1 >= n {
-                    (s(p0 = b, p1 = 0, p2 = 0, plen = 1, need = 3, min_next = b == 0xE0 ? 0xA0 : 0x80, max_next = b == 0xED ? 0x9F : 0xBF, bytes = s.bytes + n, chars = chars + skipped, lines = lines, invalid = invalid), flushed)
-                } else if b1 < (b == 0xE0 ? 0xA0 : 0x80) || b1 > (b == 0xED ? 0x9F : 0xBF) {
-                    scan(hit + 1, hit + 1, bytes.concat(flushed, fffd):, chars + skipped + 1, lines, invalid + 1):
-                } else if hit + 2 >= n {
-                    (s(p0 = b, p1 = b1, p2 = 0, plen = 2, need = 3, min_next = 0x80, max_next = 0xBF, bytes = s.bytes + n, chars = chars + skipped, lines = lines, invalid = invalid), flushed)
-                } else if b2 >= 0x80 && b2 <= 0xBF {
-                    scan(hit + 3, clean_start, out, chars + skipped + 1, lines, invalid):
-                } else {
-                    scan(hit + 2, hit + 2, bytes.concat(flushed, fffd):, chars + skipped + 1, lines, invalid + 1):
-                }
-            } else if b >= 0xF0 && b <= 0xF4 {
-                if hit + 1 >= n {
-                    (s(p0 = b, p1 = 0, p2 = 0, plen = 1, need = 4, min_next = b == 0xF0 ? 0x90 : 0x80, max_next = b == 0xF4 ? 0x8F : 0xBF, bytes = s.bytes + n, chars = chars + skipped, lines = lines, invalid = invalid), flushed)
-                } else if b1 < (b == 0xF0 ? 0x90 : 0x80) || b1 > (b == 0xF4 ? 0x8F : 0xBF) {
-                    scan(hit + 1, hit + 1, bytes.concat(flushed, fffd):, chars + skipped + 1, lines, invalid + 1):
-                } else if hit + 2 >= n {
-                    (s(p0 = b, p1 = b1, p2 = 0, plen = 2, need = 4, min_next = 0x80, max_next = 0xBF, bytes = s.bytes + n, chars = chars + skipped, lines = lines, invalid = invalid), flushed)
-                } else if b2 < 0x80 || b2 > 0xBF {
-                    scan(hit + 2, hit + 2, bytes.concat(flushed, fffd):, chars + skipped + 1, lines, invalid + 1):
-                } else if hit + 3 >= n {
-                    (s(p0 = b, p1 = b1, p2 = b2, plen = 3, need = 4, min_next = 0x80, max_next = 0xBF, bytes = s.bytes + n, chars = chars + skipped, lines = lines, invalid = invalid), flushed)
-                } else if b3 >= 0x80 && b3 <= 0xBF {
-                    scan(hit + 4, clean_start, out, chars + skipped + 1, lines, invalid):
-                } else {
-                    scan(hit + 3, hit + 3, bytes.concat(flushed, fffd):, chars + skipped + 1, lines, invalid + 1):
-                }
-            } else {
+            ) :
+            b == 0x0A ? scan(hit + 1, clean_start, out, chars + skipped + 1, lines + 1, invalid): :
+            b >= 0xC2 && b <= 0xDF ? (
+                hit + 1 >= n ? (s(p0 = b, p1 = 0, p2 = 0, plen = 1, need = 2, min_next = 0x80, max_next = 0xBF, bytes = s.bytes + n, chars = chars + skipped, lines = lines, invalid = invalid), flushed) :
+                b1 >= 0x80 && b1 <= 0xBF ? scan(hit + 2, clean_start, out, chars + skipped + 1, lines, invalid): :
                 scan(hit + 1, hit + 1, bytes.concat(flushed, fffd):, chars + skipped + 1, lines, invalid + 1):
-            }
+            ) :
+            b >= 0xE0 && b <= 0xEF ? (
+                hit + 1 >= n ? (s(p0 = b, p1 = 0, p2 = 0, plen = 1, need = 3, min_next = b == 0xE0 ? 0xA0 : 0x80, max_next = b == 0xED ? 0x9F : 0xBF, bytes = s.bytes + n, chars = chars + skipped, lines = lines, invalid = invalid), flushed) :
+                b1 < (b == 0xE0 ? 0xA0 : 0x80) || b1 > (b == 0xED ? 0x9F : 0xBF) ? scan(hit + 1, hit + 1, bytes.concat(flushed, fffd):, chars + skipped + 1, lines, invalid + 1): :
+                hit + 2 >= n ? (s(p0 = b, p1 = b1, p2 = 0, plen = 2, need = 3, min_next = 0x80, max_next = 0xBF, bytes = s.bytes + n, chars = chars + skipped, lines = lines, invalid = invalid), flushed) :
+                b2 >= 0x80 && b2 <= 0xBF ? scan(hit + 3, clean_start, out, chars + skipped + 1, lines, invalid): :
+                scan(hit + 2, hit + 2, bytes.concat(flushed, fffd):, chars + skipped + 1, lines, invalid + 1):
+            ) :
+            b >= 0xF0 && b <= 0xF4 ? (
+                hit + 1 >= n ? (s(p0 = b, p1 = 0, p2 = 0, plen = 1, need = 4, min_next = b == 0xF0 ? 0x90 : 0x80, max_next = b == 0xF4 ? 0x8F : 0xBF, bytes = s.bytes + n, chars = chars + skipped, lines = lines, invalid = invalid), flushed) :
+                b1 < (b == 0xF0 ? 0x90 : 0x80) || b1 > (b == 0xF4 ? 0x8F : 0xBF) ? scan(hit + 1, hit + 1, bytes.concat(flushed, fffd):, chars + skipped + 1, lines, invalid + 1): :
+                hit + 2 >= n ? (s(p0 = b, p1 = b1, p2 = 0, plen = 2, need = 4, min_next = 0x80, max_next = 0xBF, bytes = s.bytes + n, chars = chars + skipped, lines = lines, invalid = invalid), flushed) :
+                b2 < 0x80 || b2 > 0xBF ? scan(hit + 2, hit + 2, bytes.concat(flushed, fffd):, chars + skipped + 1, lines, invalid + 1): :
+                hit + 3 >= n ? (s(p0 = b, p1 = b1, p2 = b2, plen = 3, need = 4, min_next = 0x80, max_next = 0xBF, bytes = s.bytes + n, chars = chars + skipped, lines = lines, invalid = invalid), flushed) :
+                b3 >= 0x80 && b3 <= 0xBF ? scan(hit + 4, clean_start, out, chars + skipped + 1, lines, invalid): :
+                scan(hit + 3, hit + 3, bytes.concat(flushed, fffd):, chars + skipped + 1, lines, invalid + 1):
+            ) :
+            scan(hit + 1, hit + 1, bytes.concat(flushed, fffd):, chars + skipped + 1, lines, invalid + 1):
         }
 
         s.need == 0

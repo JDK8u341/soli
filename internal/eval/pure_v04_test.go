@@ -26,7 +26,8 @@ func TestRemovedKeywordsAndImpureSyntaxRejected(t *testing.T) {
 		{"perform expr", `def main { : { perform IO:read() } }`},
 		{"handle expr", `def main { : { handle { 1 } with { Fail:fail(m) -> 0 } } }`},
 		{"run_st expr", `def main { : { run_st { 1 } } }`},
-		{"if without else", `def main { : { if true { 1 } } }`},
+		{"if else syntax removed", `def main { if true { 1 } else { 2 } }`},
+		{"if without else", `def main { if true { 1 } }`},
 		{"empty brace block", `def main { : {} }`},
 		{"multi expr brace block", `def main { : { 1; 2 } }`},
 	}
@@ -168,12 +169,12 @@ func TestRopeBytesDeepConcatAndStreaming(t *testing.T) {
 func TestPureTCO200kTopAndNestedDef(t *testing.T) {
 	src := `
 def def_loop(i, acc) {
-    if i <= 0 { acc } else { def_loop(i - 1, acc + 1): }
+    i <= 0 ? acc : def_loop(i - 1, acc + 1):
 }
 
 def fn_mod {
     def go(i, acc) {
-        if i <= 0 { acc } else { go(i - 1, acc + 2): }
+        i <= 0 ? acc : go(i - 1, acc + 2):
     }
 }
 
@@ -279,11 +280,9 @@ func TestDialogueChunkedStdinToStdout(t *testing.T) {
 	src := `
 def loop(total) {
     def on_chunk(chunk) {
-        if bytes.len(chunk): == 0 {
-                host.flush(host.done_val(total):)
-            } else {
-                host.write_stdout(chunk, loop(total + bytes.len(chunk):))
-            }
+        bytes.len(chunk): == 0
+            ? host.flush(host.done_val(total):)
+            : host.write_stdout(chunk, loop(total + bytes.len(chunk):))
     }
 
     host.read_stdin(17, on_chunk)
@@ -310,7 +309,7 @@ func TestNestedDefInEphemeralParentDoesNotLeakMemo(t *testing.T) {
 	src := `
 def step(i, acc) {
     def cont {
-        if i <= 0 { acc } else { step(i - 1, acc + 1): }
+        i <= 0 ? acc : step(i - 1, acc + 1):
     }
     cont:
 }
@@ -333,7 +332,7 @@ def flow(flag, x) {
     using x * 2 -> a
     using a -> flag ? b
     using b -> c
-    if flag { c + 1 } else { -1 }
+    flag ? c + 1 : -1
 }
 entry (flow(true, 20):, flow(false, 20):)
 `
@@ -656,5 +655,264 @@ entry loop(20000, Acc()):.total
 	_, _, v2 := runSource(t, src2, "")
 	if v2.Display() != "20000" {
 		t.Fatalf("strict-data loop got %s, want 20000", v2.Display())
+	}
+}
+
+func TestRightAssociativeAndNestedTernary(t *testing.T) {
+	src := `
+def Grade(score) {
+    score >= 90 ? "A" :
+    score >= 80 ? "B" :
+    score >= 70 ? "C" :
+    score >= 60 ? "D" :
+                  "F"
+}
+
+def A(x) { x + 1 }
+def B(x) { A(x) }
+
+def NestedParen(a, b, c) {
+    a ? (
+        b ? B(10):: :
+            A(20):
+    ) : (
+        c ? 30 : 40
+    )
+}
+
+def NestedUnparen(a, b) {
+    a ? b ? 1 : 2 : 3
+}
+
+def TriggerChain(k) {
+    k == 1 ? A(10): :
+    k == 2 ? B(20):: :
+             A(30):
+}
+
+def NoSpaceLitColon(k) {
+    k == 1 ? "A":
+    k == 2 ? "B":
+             to_str(A(41):):
+}
+
+def IdentsOk(if, else) {
+    if ? else : 0
+}
+
+def main {
+    (
+        Grade(95):, Grade(85):, Grade(75):, Grade(65):, Grade(55):,
+        NestedParen(true, true, false):,
+        NestedParen(true, false, false):,
+        NestedParen(false, false, true):,
+        NestedParen(false, false, false):,
+        NestedUnparen(true, true):,
+        NestedUnparen(true, false):,
+        NestedUnparen(false, true):,
+        TriggerChain(1):, TriggerChain(2):, TriggerChain(3):,
+        NoSpaceLitColon(1):, NoSpaceLitColon(2):, NoSpaceLitColon(3):,
+        IdentsOk(true, 99):
+    )
+}
+entry main():
+`
+	_, _, v := runSource(t, src, "")
+	want := `("A", "B", "C", "D", "F", 11, 21, 30, 40, 1, 2, 3, 11, 21, 31, "A", "B", "42", 99)`
+	if v.Display() != want {
+		t.Fatalf("got %s, want %s", v.Display(), want)
+	}
+}
+
+func TestColonAmbiguityRequiresParensAndMultilineUniform(t *testing.T) {
+	// Genuinely ambiguous `:` before same-line `-` must be rejected regardless of spaces or operand type.
+	ambiguous := []struct {
+		name string
+		src  string
+	}{
+		{"literal compact", `def F { 1 }; def A(c) { c?0:-F:-1 }; entry A(false):`},
+		{"var compact", `def F { 1 }; def B(c, x) { c?x:-F:-1 }; entry B(false, 0):`},
+		{"var spaced", `def F { 1 }; def C(c, x) { c ? x : -F: - 1 }; entry C(false, 0):`},
+		{"nested colon minus", `def F { 1 }; def G { 2 }; def T(a, b) { a ? b ? F: : G: : -G: - 1 }; entry T(true, true):`},
+		{"guard context", `def F { 1 }; def T(c, x) { using 42 -> (c?x:-F:-1) == -2 ? yes : no; yes }; entry T(false, 0):`},
+		{"using value context", `def F { 1 }; def T(c, x) { using c?x:-F:-1 -> y; y }; entry T(false, 0):`},
+		{"default param context", `def F { 1 }; def T(c, x, y=c?x:-F:-1) { y }; entry T(false, 0):`},
+		{"interpolation context", `def F { 1 }; def B(c, x) { "{c?x:-F:-1}" }; entry B(false, 0):`},
+		{"field access context", `def P(x); def F { 1 }; def T(c) { c?P(0).x:-F:-1 }; entry T(false):`},
+	}
+	for _, tc := range ambiguous {
+		t.Run("ambiguous/"+tc.name, func(t *testing.T) {
+			if _, err := parser.Parse(tc.src); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+				t.Fatalf("expected ambiguous `:` error for %s, got %v", tc.name, err)
+			}
+		})
+	}
+
+	// Unambiguous forms (parenthesized, identifier after `:`, newline before `-`, multiline using `?`) must pass.
+	okCases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{"explicit parens false branch", `def F { 1 }; def D(c, x) { c?x:-(F:)-1 }; entry (D(true, 0):, D(false, 0):)`, `(0, -2)`},
+		{"explicit parens true branch", `def F { 1 }; def D(c, x, y) { c?(x:)-y:-1 }; entry (D(true, F, 1):, D(false, F, 1):)`, `(0, -1)`},
+		{"spaced explicit parens", `def F { 1 }; def G(c, x) { c ? x : -(F:) - 1 }; entry (G(true, 0):, G(false, 0):)`, `(0, -2)`},
+		{"nested explicit parens", `def F { 1 }; def G { 2 }; def T(a, b) { a ? b ? F: : G: : -(G:) - 1 }; entry (T(true, true):, T(false, false):, T(true, false):)`, `(1, -3, 2)`},
+		{"ident after colon compact", `def B(x) { x }; def T(p, x) { p?x:B(1):-1 }; entry (T(true, 7):, T(false, 0):)`, `(7, 0)`},
+		{"multiline false branch minus", "def F { 1 }\ndef T(a, x) {\n a ? x:\n -F: - 1\n}\nentry (T(true, 9):, T(false, 0):)", `(9, -2)`},
+		{"multiline trigger then colon", "def F { 1 }\ndef G { 2 }\ndef T(a) {\n a ? F:\n : -G: - 1\n}\nentry (T(true):, T(false):)", `(1, -3)`},
+		{"multiline using target question", "def A(p, q) {\n using p ? 1 : 2 -> q\n  ? x : y\n q ? x : y\n}\nentry (A(false, true):, A(true, false):)", `(2, 1)`},
+		{"compact trigger on else", `def F(x) { x }; def T(c) { c?0:F(1): }; entry (T(true):, T(false):)`, `(0, 1)`},
+	}
+	for _, tc := range okCases {
+		t.Run("ok/"+tc.name, func(t *testing.T) {
+			_, _, v := runSource(t, tc.src, "")
+			if v.Display() != tc.want {
+				t.Fatalf("got %s, want %s", v.Display(), tc.want)
+			}
+		})
+	}
+}
+
+func TestSemanticAuditFixes_MemoBuiltinTriggerDistinctAndGuards(t *testing.T) {
+	// 1) memo parent environment preserved for nested child nodes in memo & distinct
+	srcParent := `
+memo def Env(k) {
+    def Child(x) { k + x }
+    Child(1)
+}
+memo def Get(n) { n: }
+def M {
+    using Env(10): -> a
+    using Env(20): -> b
+    (a:, b:, a == b, len(list.distinct([a, b]):):, Get(a):, Get(b):)
+}
+def MRev {
+    using Env(10): -> a
+    using Env(20): -> b
+    (Get(b):, Get(a):)
+}
+entry (M:, MRev:)
+`
+	_, _, vp := runSource(t, srcParent, "")
+	if vp.Display() != "((11, 21, false, 2, 11, 21), (21, 11))" {
+		t.Fatalf("memo parent isolation failed: got %s", vp.Display())
+	}
+
+	// 2) Builtin module equality & memo key isolation (list.len vs str.len, static vs dynamic)
+	srcBuiltin := `
+def Echo(x) { x }
+def F { list.len }
+memo def Id(f) { f }
+def M {
+    using list -> l
+    (
+        list.len == l.len,
+        list.len == Echo(list):.len,
+        list.len([1]) == l.len([1]),
+        F: == list.len,
+        Id(list.len): == list.len,
+        Id(str.len): == str.len,
+        Id(str.len): == list.len,
+        (Id(str.len):)("abc"):
+    )
+}
+entry M:
+`
+	_, _, vb := runSource(t, srcBuiltin, "")
+	if vb.Display() != "(true, true, true, true, true, true, false, 3)" {
+		t.Fatalf("builtin identity/memo failed: got %s", vb.Display())
+	}
+
+	// 3) Builtin NodeInstance single-node trigger caching (no duplicate callback evaluation)
+	srcCache := `
+def Incr(x) { using x + 1 -> y; y }
+def Once { using map([1, 2, 3], Incr) -> g; g: }
+def Twice { using map([1, 2, 3], Incr) -> g; (g:, g:) }
+entry once Once:
+entry twice Twice:
+`
+	_, rt1, v1 := runSource(t, srcCache, "once")
+	_, rt2, v2 := runSource(t, srcCache, "twice")
+	if v1.Display() != "[2, 3, 4]" || v2.Display() != "([2, 3, 4], [2, 3, 4])" {
+		t.Fatalf("builtin trigger values mismatch: %s / %s", v1.Display(), v2.Display())
+	}
+	if rt1.Stats.ThunksForced != 4 || rt2.Stats.ThunksForced != 4 {
+		t.Fatalf("expected builtin trigger caching (thunks_forced=4 once & twice), got %d and %d",
+			rt1.Stats.ThunksForced, rt2.Stats.ThunksForced)
+	}
+
+	// 4) Direct builtin NodeInstance callback re-entry raises CycleError instead of stack overflow
+	srcCycle := `
+def M {
+    def F(x) { g: }
+    using map([1], F) -> g
+    g:
+}
+entry M:
+`
+	prog, err := parser.Parse(srcCycle)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if err := checker.Check(prog); err != nil {
+		t.Fatalf("check: %v", err)
+	}
+	rtCyc := eval.New(prog)
+	_, err = rtCyc.RunEntry("")
+	var cyc *eval.CycleError
+	if !errors.As(err, &cyc) {
+		t.Fatalf("expected CycleError on builtin re-entry, got %v", err)
+	}
+
+	// 5) Equal blueprints deduplicated by list.distinct
+	srcBp := `
+def Env(k) { def Child(x) { k + x } }
+def M {
+    using Env(1).Child -> a
+    using Env(1.0).Child -> b
+    (a == b, len(list.distinct([a, b]):):)
+}
+entry M:
+`
+	_, _, vbp := runSource(t, srcBp, "")
+	if vbp.Display() != "(true, 1)" {
+		t.Fatalf("blueprint distinct failed: got %s, want (true, 1)", vbp.Display())
+	}
+
+	// 6) +0.0 vs -0.0 preserved distinctly in memo regardless of order, while distinct still deduplicates
+	srcZero := `
+memo def Id(x) { x }
+def PosFirst { (to_str(-0.0):, to_str(Id(0.0):):, to_str(Id(-0.0):):) }
+def NegFirst { (to_str(0.0):, to_str(Id(-0.0):):, to_str(Id(0.0):):) }
+def DistZero { len(list.distinct([0.0, -0.0, 0]):): }
+entry pos PosFirst:
+entry neg NegFirst:
+entry dist DistZero:
+`
+	_, _, vz1 := runSource(t, srcZero, "pos")
+	_, _, vz2 := runSource(t, srcZero, "neg")
+	_, _, vz3 := runSource(t, srcZero, "dist")
+	if vz1.Display() != `("-0", "0", "-0")` || vz2.Display() != `("0", "-0", "0")` || vz3.Display() != "1" {
+		t.Fatalf("signed zero memo/distinct failed: %s / %s / %s", vz1.Display(), vz2.Display(), vz3.Display())
+	}
+
+	// 7) Guard Hit Checker order independence: multi-hit conflict takes priority over guard error in any order
+	guardCases := []string{
+		"def X { using 1 -> true ? y\nusing 2 -> true ? y\nusing 3 -> 1/0 ? y\ny }\nentry X:",
+		"def X { using 3 -> 1/0 ? y\nusing 1 -> true ? y\nusing 2 -> true ? y\ny }\nentry X:",
+	}
+	for i, gsrc := range guardCases {
+		p, err := parser.Parse(gsrc)
+		if err != nil {
+			t.Fatalf("guard case %d parse: %v", i, err)
+		}
+		if err := checker.Check(p); err != nil {
+			t.Fatalf("guard case %d check: %v", i, err)
+		}
+		_, err = eval.New(p).RunEntry("")
+		if err == nil || !strings.Contains(err.Error(), "matched multiple branches") {
+			t.Fatalf("guard case %d: expected matched multiple branches, got %v", i, err)
+		}
 	}
 }

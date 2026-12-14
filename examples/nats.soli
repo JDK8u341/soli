@@ -6,7 +6,8 @@ def nats(head) {
 
 def take_stream(k, s) {
     using take_stream(k - 1, s.tail) -> rest
-    if k <= 0 { [] } else { concat([s.head], rest:): }
+    k <= 0 ? []  :
+    concat([s.head], rest:): 
 }
 
 def main {

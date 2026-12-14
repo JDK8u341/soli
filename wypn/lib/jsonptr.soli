@@ -1,5 +1,5 @@
 // jsonptr — Pure RFC 6901 JSON Pointer, URI fragment pointer, RFC 6902 Patch & Diff (#14, #15).
-// Idiomatic 7-keyword Pure Soli over persistent zero-wrapper `jsonx` values (O(1) rollback & copy!).
+// Idiomatic 5-keyword Pure Soli over persistent zero-wrapper `jsonx` values (O(1) rollback & copy!).
 import "./jsonx.soli"
 
 def jsonptr {
@@ -8,17 +8,11 @@ def jsonptr {
         using bytes.index_of(bs, 0x7E, pos): -> tilde
         using tilde > pos ? bytes.concat(acc, bytes.slice(bs, pos, tilde):): : acc -> pre
         using bytes.get(bs, tilde + 1): -> nxt
-        if tilde < 0 {
-            result.ok(bytes.to_str(pos < n ? bytes.concat(acc, bytes.slice(bs, pos, n):): : acc):)
-        } else if tilde + 1 >= n {
-            result.err("dangling '~' in JSON pointer")
-        } else if nxt == 0x30 {
-            unescape_loop(bs, tilde + 2, n, bytes.push_byte(pre, 0x7E):):
-        } else if nxt == 0x31 {
-            unescape_loop(bs, tilde + 2, n, bytes.push_byte(pre, 0x2F):):
-        } else {
-            result.err("invalid escape '~{bytes.to_str(bytes.slice(bs, tilde + 1, tilde + 2):):}' in JSON pointer")
-        }
+        tilde < 0 ? result.ok(bytes.to_str(pos < n ? bytes.concat(acc, bytes.slice(bs, pos, n):): : acc):) :
+        tilde + 1 >= n ? result.err("dangling '~' in JSON pointer") :
+        nxt == 0x30 ? unescape_loop(bs, tilde + 2, n, bytes.push_byte(pre, 0x7E):): :
+        nxt == 0x31 ? unescape_loop(bs, tilde + 2, n, bytes.push_byte(pre, 0x2F):): :
+        result.err("invalid escape '~{bytes.to_str(bytes.slice(bs, tilde + 1, tilde + 2):):}' in JSON pointer")
     }
 
     def unescape_token(s) {
@@ -36,20 +30,16 @@ def jsonptr {
 
     def parse_segs_loop(parts, i, n, acc) {
         using unescape_token(list.get(parts, i):): -> ur
-        if i >= n { result.ok(acc) }
-        else if !is(ur, result.ok): { ur }
-        else { parse_segs_loop(parts, i + 1, n, list.push(acc, ur.value):): }
+        i >= n ? result.ok(acc) :
+        !is(ur, result.ok): ? ur :
+        parse_segs_loop(parts, i + 1, n, list.push(acc, ur.value):):
     }
 
     def parse(ptr_str) {
         using str.split(str.slice(ptr_str, 1, str.len(ptr_str):):, "/"): -> parts
-        if ptr_str == "" {
-            result.ok([])
-        } else if !str.starts_with(ptr_str, "/"): {
-            result.err("non-empty JSON pointer must start with '/': {ptr_str}")
-        } else {
-            parse_segs_loop(parts, 0, list.len(parts):, []):
-        }
+        ptr_str == "" ? result.ok([]) :
+        !str.starts_with(ptr_str, "/"): ? result.err("non-empty JSON pointer must start with '/': {ptr_str}") :
+        parse_segs_loop(parts, 0, list.len(parts):, []):
     }
 
     // RFC 6901 §6 URI fragment decoding (%XX) for JSON Schema local `$ref` (#/...)
@@ -59,53 +49,43 @@ def jsonptr {
         using pos < n ? bytes.concat(acc, bytes.slice(bs, pos, n):): : acc -> out_done
         using jsonx.hex_val(bytes.get(bs, pct + 1):): -> h0
         using jsonx.hex_val(bytes.get(bs, pct + 2):): -> h1
-        if pct < 0 {
+        pct < 0 ? (
             bytes.is_valid_utf8(out_done):
                 ? result.ok(bytes.to_str(out_done):)
                 : result.err("invalid UTF-8 after percent-decoding URI fragment")
-        } else if pct + 2 >= n || h0 < 0 || h1 < 0 {
-            result.err("invalid percent-encoding in URI fragment")
-        } else {
-            percent_decode_loop(bs, pct + 3, n, bytes.push_byte(pre, (h0 << 4) | h1):):
-        }
+        ) :
+        pct + 2 >= n || h0 < 0 || h1 < 0 ? result.err("invalid percent-encoding in URI fragment") :
+        percent_decode_loop(bs, pct + 3, n, bytes.push_byte(pre, (h0 << 4) | h1):):
     }
 
     def parse_uri_fragment(ref_str) {
         using str.slice(ref_str, 1, str.len(ref_str):): -> body
         using bytes.from_str(body): -> bbs
         using percent_decode_loop(bbs, 0, bytes.len(bbs):, bytes.empty:): -> dr
-        if !str.starts_with(ref_str, "#"): {
-            result.err("only local '#' $ref supported, got: {ref_str}")
-        } else if !is(dr, result.ok): {
-            dr
-        } else {
-            parse(dr.value):
-        }
+        !str.starts_with(ref_str, "#"): ? result.err("only local '#' $ref supported, got: {ref_str}") :
+        !is(dr, result.ok): ? dr :
+        parse(dr.value):
     }
 
     // Strict RFC 6901 array index: "0" or [1-9][0-9]*
     def check_digits(bs, i, n) {
         using bytes.get(bs, i): -> b
-        if i >= n { true }
-        else if b >= 0x30 && b <= 0x39 { check_digits(bs, i + 1, n): }
-        else { false }
+        i >= n ? true :
+        b >= 0x30 && b <= 0x39 ? check_digits(bs, i + 1, n): :
+        false
     }
 
     def parse_arr_index(tok) {
         using bytes.from_str(tok): -> bs
         using bytes.len(bs): -> n
         using parse_int(tok): -> pi
-        if n == 0 {
-            -1
-        } else if n == 1 {
-            bytes.get(bs, 0): >= 0x30 && bytes.get(bs, 0): <= 0x39 ? bytes.get(bs, 0): - 0x30 : -1
-        } else if bytes.get(bs, 0): < 0x31 || bytes.get(bs, 0): > 0x39 || !check_digits(bs, 1, n): {
-            -1
-        } else if is(pi, result.ok): {
-            pi.value
-        } else {
-            -1
-        }
+        n == 0 ? -1 :
+        n == 1 ? (
+            bytes.get(bs, 0): >= 0x30 && bytes.get(bs, 0): <= 0x39 ? (bytes.get(bs, 0): - 0x30) : -1
+        ) :
+        bytes.get(bs, 0): < 0x31 || bytes.get(bs, 0): > 0x39 || !check_digits(bs, 1, n): ? -1 :
+        is(pi, result.ok): ? pi.value :
+        -1
     }
 
     // --- RFC 6901 Get ---
@@ -113,19 +93,18 @@ def jsonptr {
         using list.get(segs, i): -> seg
         using jsonx.obj_lookup(doc, seg): -> lu
         using parse_arr_index(seg): -> idx
-        if i >= n {
-            result.ok(doc)
-        } else if jsonx.is_obj(doc): {
+        i >= n ? result.ok(doc) :
+        jsonx.is_obj(doc): ? (
             tuple.first(lu):
                 ? get_segs(tuple.second(lu):, segs, i + 1, n):
                 : result.err("object key not found: {seg}")
-        } else if jsonx.is_arr(doc): {
+        ) :
+        jsonx.is_arr(doc): ? (
             idx < 0 || idx >= list.len(doc):
                 ? result.err("array index out of range or invalid: {seg}")
                 : get_segs(list.get(doc, idx):, segs, i + 1, n):
-        } else {
-            result.err("cannot traverse into non-container at segment '{seg}'")
-        }
+        ) :
+        result.err("cannot traverse into non-container at segment '{seg}'")
     }
 
     def get(doc, ptr_str) {
@@ -136,11 +115,8 @@ def jsonptr {
     // --- Persistent structural updates for RFC 6902 ---
     def arr_insert(arr, idx, val) {
         using list.len(arr): -> n
-        if idx == n {
-            list.push(arr, val):
-        } else {
-            concat(list.slice(arr, 0, idx):, [val], list.slice(arr, idx, n):):
-        }
+        idx == n ? list.push(arr, val): :
+        concat(list.slice(arr, 0, idx):, [val], list.slice(arr, idx, n):):
     }
 
     def arr_remove(arr, idx) {
@@ -154,33 +130,27 @@ def jsonptr {
         using jsonx.obj_lookup(doc, seg): -> lu
         using add_segs(tuple.second(lu):, segs, i + 1, n, val): -> sub_obj
         using add_segs(list.get(doc, idx):, segs, i + 1, n, val): -> sub_arr
-        if n == 0 {
-            result.ok(val)
-        } else if i + 1 == n {
-            if jsonx.is_obj(doc): {
-                result.ok(jsonx.obj_put(doc, seg, val):)
-            } else if jsonx.is_arr(doc): {
-                if seg == "-" {
-                    result.ok(list.push(doc, val):)
-                } else if idx < 0 || idx > list.len(doc): {
-                    result.err("add: invalid array index '{seg}'")
-                } else {
-                    result.ok(arr_insert(doc, idx, val):)
-                }
-            } else {
-                result.err("add: parent is not a container at '{seg}'")
-            }
-        } else if jsonx.is_obj(doc): {
-            if !tuple.first(lu): { result.err("add: missing parent key '{seg}'") }
-            else if !is(sub_obj, result.ok): { sub_obj }
-            else { result.ok(jsonx.obj_put(doc, seg, sub_obj.value):) }
-        } else if jsonx.is_arr(doc): {
-            if idx < 0 || idx >= list.len(doc): { result.err("add: invalid parent array index '{seg}'") }
-            else if !is(sub_arr, result.ok): { sub_arr }
-            else { result.ok(list.set(doc, idx, sub_arr.value):) }
-        } else {
-            result.err("add: cannot traverse non-container at '{seg}'")
-        }
+        n == 0 ? result.ok(val) :
+        i + 1 == n ? (
+            jsonx.is_obj(doc): ? result.ok(jsonx.obj_put(doc, seg, val):) :
+            jsonx.is_arr(doc): ? (
+                seg == "-" ? result.ok(list.push(doc, val):) :
+                idx < 0 || idx > list.len(doc): ? result.err("add: invalid array index '{seg}'") :
+                result.ok(arr_insert(doc, idx, val):)
+            ) :
+            result.err("add: parent is not a container at '{seg}'")
+        ) :
+        jsonx.is_obj(doc): ? (
+            !tuple.first(lu): ? result.err("add: missing parent key '{seg}'") :
+            !is(sub_obj, result.ok): ? sub_obj :
+            result.ok(jsonx.obj_put(doc, seg, sub_obj.value):)
+        ) :
+        jsonx.is_arr(doc): ? (
+            idx < 0 || idx >= list.len(doc): ? result.err("add: invalid parent array index '{seg}'") :
+            !is(sub_arr, result.ok): ? sub_arr :
+            result.ok(list.set(doc, idx, sub_arr.value):)
+        ) :
+        result.err("add: cannot traverse non-container at '{seg}'")
     }
 
     def remove_segs(doc, segs, i, n) {
@@ -189,31 +159,31 @@ def jsonptr {
         using jsonx.obj_lookup(doc, seg): -> lu
         using remove_segs(tuple.second(lu):, segs, i + 1, n): -> sub_obj
         using remove_segs(list.get(doc, idx):, segs, i + 1, n): -> sub_arr
-        if n == 0 {
-            result.err("remove: cannot remove root document")
-        } else if i + 1 == n {
-            if jsonx.is_obj(doc): {
+        n == 0 ? result.err("remove: cannot remove root document") :
+        i + 1 == n ? (
+            jsonx.is_obj(doc): ? (
                 tuple.first(lu):
                     ? result.ok(jsonx.obj_del(doc, seg):)
                     : result.err("remove: key not found '{seg}'")
-            } else if jsonx.is_arr(doc): {
+            ) :
+            jsonx.is_arr(doc): ? (
                 idx < 0 || idx >= list.len(doc):
                     ? result.err("remove: invalid array index '{seg}'")
                     : result.ok(arr_remove(doc, idx):)
-            } else {
-                result.err("remove: parent is not a container at '{seg}'")
-            }
-        } else if jsonx.is_obj(doc): {
-            if !tuple.first(lu): { result.err("remove: missing parent key '{seg}'") }
-            else if !is(sub_obj, result.ok): { sub_obj }
-            else { result.ok(jsonx.obj_put(doc, seg, sub_obj.value):) }
-        } else if jsonx.is_arr(doc): {
-            if idx < 0 || idx >= list.len(doc): { result.err("remove: invalid parent array index '{seg}'") }
-            else if !is(sub_arr, result.ok): { sub_arr }
-            else { result.ok(list.set(doc, idx, sub_arr.value):) }
-        } else {
-            result.err("remove: cannot traverse non-container at '{seg}'")
-        }
+            ) :
+            result.err("remove: parent is not a container at '{seg}'")
+        ) :
+        jsonx.is_obj(doc): ? (
+            !tuple.first(lu): ? result.err("remove: missing parent key '{seg}'") :
+            !is(sub_obj, result.ok): ? sub_obj :
+            result.ok(jsonx.obj_put(doc, seg, sub_obj.value):)
+        ) :
+        jsonx.is_arr(doc): ? (
+            idx < 0 || idx >= list.len(doc): ? result.err("remove: invalid parent array index '{seg}'") :
+            !is(sub_arr, result.ok): ? sub_arr :
+            result.ok(list.set(doc, idx, sub_arr.value):)
+        ) :
+        result.err("remove: cannot traverse non-container at '{seg}'")
     }
 
     def replace_segs(doc, segs, i, n, val) {
@@ -222,43 +192,43 @@ def jsonptr {
         using jsonx.obj_lookup(doc, seg): -> lu
         using replace_segs(tuple.second(lu):, segs, i + 1, n, val): -> sub_obj
         using replace_segs(list.get(doc, idx):, segs, i + 1, n, val): -> sub_arr
-        if n == 0 {
-            result.ok(val)
-        } else if i + 1 == n {
-            if jsonx.is_obj(doc): {
+        n == 0 ? result.ok(val) :
+        i + 1 == n ? (
+            jsonx.is_obj(doc): ? (
                 tuple.first(lu):
                     ? result.ok(jsonx.obj_put(doc, seg, val):)
                     : result.err("replace: key not found '{seg}'")
-            } else if jsonx.is_arr(doc): {
+            ) :
+            jsonx.is_arr(doc): ? (
                 idx < 0 || idx >= list.len(doc):
                     ? result.err("replace: invalid array index '{seg}'")
                     : result.ok(list.set(doc, idx, val):)
-            } else {
-                result.err("replace: parent is not a container at '{seg}'")
-            }
-        } else if jsonx.is_obj(doc): {
-            if !tuple.first(lu): { result.err("replace: missing parent key '{seg}'") }
-            else if !is(sub_obj, result.ok): { sub_obj }
-            else { result.ok(jsonx.obj_put(doc, seg, sub_obj.value):) }
-        } else if jsonx.is_arr(doc): {
-            if idx < 0 || idx >= list.len(doc): { result.err("replace: invalid parent array index '{seg}'") }
-            else if !is(sub_arr, result.ok): { sub_arr }
-            else { result.ok(list.set(doc, idx, sub_arr.value):) }
-        } else {
-            result.err("replace: cannot traverse non-container at '{seg}'")
-        }
+            ) :
+            result.err("replace: parent is not a container at '{seg}'")
+        ) :
+        jsonx.is_obj(doc): ? (
+            !tuple.first(lu): ? result.err("replace: missing parent key '{seg}'") :
+            !is(sub_obj, result.ok): ? sub_obj :
+            result.ok(jsonx.obj_put(doc, seg, sub_obj.value):)
+        ) :
+        jsonx.is_arr(doc): ? (
+            idx < 0 || idx >= list.len(doc): ? result.err("replace: invalid parent array index '{seg}'") :
+            !is(sub_arr, result.ok): ? sub_arr :
+            result.ok(list.set(doc, idx, sub_arr.value):)
+        ) :
+        result.err("replace: cannot traverse non-container at '{seg}'")
     }
 
     def is_proper_prefix(a, b, i, na) {
-        if i >= na { true }
-        else if list.get(a, i): != list.get(b, i): { false }
-        else { is_proper_prefix(a, b, i + 1, na): }
+        i >= na ? true :
+        list.get(a, i): != list.get(b, i): ? false :
+        is_proper_prefix(a, b, i + 1, na):
     }
 
     def segs_equal(a, b, i, n) {
-        if i >= n { true }
-        else if list.get(a, i): != list.get(b, i): { false }
-        else { segs_equal(a, b, i + 1, n): }
+        i >= n ? true :
+        list.get(a, i): != list.get(b, i): ? false :
+        segs_equal(a, b, i + 1, n):
     }
 
     def apply_move(doc, from_segs, path_segs) {
@@ -266,17 +236,11 @@ def jsonptr {
         using list.len(path_segs): -> np
         using get_segs(doc, from_segs, 0, nf): -> gr
         using remove_segs(doc, from_segs, 0, nf): -> rr
-        if nf < np && is_proper_prefix(from_segs, path_segs, 0, nf): {
-            result.err("move: cannot move location into its own proper descendant")
-        } else if !is(gr, result.ok): {
-            gr
-        } else if nf == np && segs_equal(from_segs, path_segs, 0, nf): {
-            result.ok(doc)
-        } else if !is(rr, result.ok): {
-            rr
-        } else {
-            add_segs(rr.value, path_segs, 0, np, gr.value):
-        }
+        nf < np && is_proper_prefix(from_segs, path_segs, 0, nf): ? result.err("move: cannot move location into its own proper descendant") :
+        !is(gr, result.ok): ? gr :
+        nf == np && segs_equal(from_segs, path_segs, 0, nf): ? result.ok(doc) :
+        !is(rr, result.ok): ? rr :
+        add_segs(rr.value, path_segs, 0, np, gr.value):
     }
 
     def apply_op(doc, op_obj, idx) {
@@ -293,47 +257,45 @@ def jsonptr {
         using replace_segs(doc, pr.value, 0, list.len(pr.value):, tuple.second(vlu):): -> rep_r
         using apply_move(doc, fr.value, pr.value): -> mov_r
         using add_segs(doc, pr.value, 0, list.len(pr.value):, cgr.value): -> cpy_r
-        if !jsonx.is_obj(op_obj): {
-            result.err("op {idx}: operation must be a JSON object")
-        } else if !jsonx.is_str(op_v): || !jsonx.is_str(path_v): {
-            result.err("op {idx}: missing string 'op' or 'path'")
-        } else if !is(pr, result.ok): {
-            result.err("op {idx}: {pr.error}")
-        } else if op_v == "add" {
-            if !tuple.first(vlu): { result.err("op {idx}: add requires 'value'") }
-            else { is(add_r, result.ok): ? add_r : result.err("op {idx}: {add_r.error}") }
-        } else if op_v == "remove" {
+        !jsonx.is_obj(op_obj): ? result.err("op {idx}: operation must be a JSON object") :
+        !jsonx.is_str(op_v): || !jsonx.is_str(path_v): ? result.err("op {idx}: missing string 'op' or 'path'") :
+        !is(pr, result.ok): ? result.err("op {idx}: {pr.error}") :
+        op_v == "add" ? (
+            !tuple.first(vlu): ? result.err("op {idx}: add requires 'value'") :
+            is(add_r, result.ok): ? add_r : result.err("op {idx}: {add_r.error}")
+        ) :
+        op_v == "remove" ? (
             is(rem_r, result.ok): ? rem_r : result.err("op {idx}: {rem_r.error}")
-        } else if op_v == "replace" {
-            if !tuple.first(vlu): { result.err("op {idx}: replace requires 'value'") }
-            else { is(rep_r, result.ok): ? rep_r : result.err("op {idx}: {rep_r.error}") }
-        } else if op_v == "move" {
-            if !jsonx.is_str(from_v): { result.err("op {idx}: move requires string 'from'") }
-            else if !is(fr, result.ok): { result.err("op {idx}: {fr.error}") }
-            else { is(mov_r, result.ok): ? mov_r : result.err("op {idx}: {mov_r.error}") }
-        } else if op_v == "copy" {
-            if !jsonx.is_str(from_v): { result.err("op {idx}: copy requires string 'from'") }
-            else if !is(fr, result.ok): { result.err("op {idx}: {fr.error}") }
-            else if !is(cgr, result.ok): { result.err("op {idx}: {cgr.error}") }
-            else { is(cpy_r, result.ok): ? cpy_r : result.err("op {idx}: {cpy_r.error}") }
-        } else if op_v == "test" {
-            if !tuple.first(vlu): { result.err("op {idx}: test requires 'value'") }
-            else if !is(tgr, result.ok): { result.err("op {idx}: {tgr.error}") }
-            else if !jsonx.deep_equal(tgr.value, tuple.second(vlu):): {
-                result.err("op {idx}: test failed at path '{path_v}'")
-            } else {
-                result.ok(doc)
-            }
-        } else {
-            result.err("op {idx}: unknown patch op '{op_v}'")
-        }
+        ) :
+        op_v == "replace" ? (
+            !tuple.first(vlu): ? result.err("op {idx}: replace requires 'value'") :
+            is(rep_r, result.ok): ? rep_r : result.err("op {idx}: {rep_r.error}")
+        ) :
+        op_v == "move" ? (
+            !jsonx.is_str(from_v): ? result.err("op {idx}: move requires string 'from'") :
+            !is(fr, result.ok): ? result.err("op {idx}: {fr.error}") :
+            is(mov_r, result.ok): ? mov_r : result.err("op {idx}: {mov_r.error}")
+        ) :
+        op_v == "copy" ? (
+            !jsonx.is_str(from_v): ? result.err("op {idx}: copy requires string 'from'") :
+            !is(fr, result.ok): ? result.err("op {idx}: {fr.error}") :
+            !is(cgr, result.ok): ? result.err("op {idx}: {cgr.error}") :
+            is(cpy_r, result.ok): ? cpy_r : result.err("op {idx}: {cpy_r.error}")
+        ) :
+        op_v == "test" ? (
+            !tuple.first(vlu): ? result.err("op {idx}: test requires 'value'") :
+            !is(tgr, result.ok): ? result.err("op {idx}: {tgr.error}") :
+            !jsonx.deep_equal(tgr.value, tuple.second(vlu):): ? result.err("op {idx}: test failed at path '{path_v}'") :
+            result.ok(doc)
+        ) :
+        result.err("op {idx}: unknown patch op '{op_v}'")
     }
 
     def apply_patch_loop(doc, ops, i, n) {
         using apply_op(doc, list.get(ops, i):, i): -> r
-        if i >= n { result.ok(doc) }
-        else if !is(r, result.ok): { r }
-        else { apply_patch_loop(r.value, ops, i + 1, n): }
+        i >= n ? result.ok(doc) :
+        !is(r, result.ok): ? r :
+        apply_patch_loop(r.value, ops, i + 1, n):
     }
 
     def apply_patch(doc, patch_val) {
@@ -354,13 +316,9 @@ def jsonptr {
     def diff_obj_removes(pairs, i, n, to_obj, prefix, acc) {
         using list.get(pairs, i): -> p
         using tuple.first(p): -> k
-        if i >= n {
-            acc
-        } else if !jsonx.obj_has(to_obj, k): {
-            diff_obj_removes(pairs, i + 1, n, to_obj, prefix, list.push(acc, mk_op2("remove", join_pointer(prefix, k):):):):
-        } else {
-            diff_obj_removes(pairs, i + 1, n, to_obj, prefix, acc):
-        }
+        i >= n ? acc :
+        !jsonx.obj_has(to_obj, k): ? diff_obj_removes(pairs, i + 1, n, to_obj, prefix, list.push(acc, mk_op2("remove", join_pointer(prefix, k):):):): :
+        diff_obj_removes(pairs, i + 1, n, to_obj, prefix, acc):
     }
 
     def diff_obj_adds_mods(pairs, i, n, from_obj, prefix, acc) {
@@ -369,13 +327,9 @@ def jsonptr {
         using tuple.second(p): -> tv
         using jsonx.obj_lookup(from_obj, k): -> lu
         using join_pointer(prefix, k): -> cpath
-        if i >= n {
-            acc
-        } else if !tuple.first(lu): {
-            diff_obj_adds_mods(pairs, i + 1, n, from_obj, prefix, list.push(acc, mk_op3("add", cpath, tv):):):
-        } else {
-            diff_obj_adds_mods(pairs, i + 1, n, from_obj, prefix, diff_into(tuple.second(lu):, tv, cpath, acc):):
-        }
+        i >= n ? acc :
+        !tuple.first(lu): ? diff_obj_adds_mods(pairs, i + 1, n, from_obj, prefix, list.push(acc, mk_op3("add", cpath, tv):):): :
+        diff_obj_adds_mods(pairs, i + 1, n, from_obj, prefix, diff_into(tuple.second(lu):, tv, cpath, acc):):
     }
 
     def diff_arr_shared(a, b, i, lim, prefix, acc) {
@@ -403,17 +357,14 @@ def jsonptr {
         using list.len(b): -> nb
         using na < nb ? na : nb -> lim
         using diff_arr_shared(a, b, 0, lim, prefix, acc): -> a1
-        if jsonx.deep_equal(a, b): {
-            acc
-        } else if jsonx.is_obj(a): && jsonx.is_obj(b): {
-            diff_obj_adds_mods(pb, 0, list.len(pb):, a, prefix, diff_obj_removes(pa, 0, list.len(pa):, b, prefix, acc):):
-        } else if jsonx.is_arr(a): && jsonx.is_arr(b): {
-            if na > nb { diff_arr_shrink(na - 1, nb, prefix, a1): }
-            else if nb > na { diff_arr_grow(b, na, nb, prefix, a1): }
-            else { a1 }
-        } else {
-            list.push(acc, mk_op3("replace", prefix, b):):
-        }
+        jsonx.deep_equal(a, b): ? acc :
+        jsonx.is_obj(a): && jsonx.is_obj(b): ? diff_obj_adds_mods(pb, 0, list.len(pb):, a, prefix, diff_obj_removes(pa, 0, list.len(pa):, b, prefix, acc):): :
+        jsonx.is_arr(a): && jsonx.is_arr(b): ? (
+            na > nb ? diff_arr_shrink(na - 1, nb, prefix, a1): :
+            nb > na ? diff_arr_grow(b, na, nb, prefix, a1): :
+            a1
+        ) :
+        list.push(acc, mk_op3("replace", prefix, b):):
     }
 
     def diff(from_doc, to_doc) {

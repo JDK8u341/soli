@@ -4,7 +4,7 @@
 memo def fib(n) {
     using fib(n - 1) -> left
     using fib(n - 2) -> right
-    if n <= 1 { n } else { left: + right: }
+    n <= 1 ? n : left: + right:
 }
 
 def main {

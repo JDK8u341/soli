@@ -5,13 +5,11 @@ def sortx {
     def cmp_multi(a, b, dirs, nkeys, d) {
         using list.get(a, d): -> av
         using list.get(b, d): -> bv
-        if d >= nkeys {
-            0
-        } else if av != bv {
+        d >= nkeys ? 0 :
+        av != bv ? (
             list.get(dirs, d): ? (av > bv ? -1 : 1) : (av < bv ? -1 : 1)
-        } else {
-            cmp_multi(a, b, dirs, nkeys, d + 1):
-        }
+        ) :
+        cmp_multi(a, b, dirs, nkeys, d + 1):
     }
 
     def pair_ordered2(prev, cur, rev0, rev1, strict_unique) {
@@ -19,24 +17,21 @@ def sortx {
         using tuple.first(cur): -> b0
         using tuple.second(prev): -> a1
         using tuple.second(cur): -> b1
-        if a0 != b0 {
+        a0 != b0 ? (
             rev0 ? a0 > b0 : a0 < b0
-        } else {
-            strict_unique ? (rev1 ? a1 > b1 : a1 < b1) : (rev1 ? a1 >= b1 : a1 <= b1)
-        }
+        ) :
+        strict_unique ? (rev1 ? a1 > b1 : a1 < b1) : (rev1 ? a1 >= b1 : a1 <= b1)
     }
 
     // Compare two keys for streaming online disorder check (`pair_ordered(prev, cur, ...)`).
     def pair_ordered(prev, cur, dirs, nkeys, single, rev0, strict_unique) {
-        if single {
+        single ? (
             strict_unique ? (rev0 ? prev > cur : prev < cur) : (rev0 ? prev >= cur : prev <= cur)
-        } else if nkeys == 2 {
-            pair_ordered2(prev, cur, rev0, list.get(dirs, 1):, strict_unique):
-        } else {
-            strict_unique
-                ? cmp_multi(prev, cur, dirs, nkeys, 0): < 0
-                : cmp_multi(prev, cur, dirs, nkeys, 0): <= 0
-        }
+        ) :
+        nkeys == 2 ? pair_ordered2(prev, cur, rev0, list.get(dirs, 1):, strict_unique): :
+        strict_unique
+            ? cmp_multi(prev, cur, dirs, nkeys, 0): < 0
+            : cmp_multi(prev, cur, dirs, nkeys, 0): <= 0
     }
 
     // Check sortedness over a persistent List of keys. Returns 0 if sorted, else 1-based disorder line.
@@ -44,9 +39,9 @@ def sortx {
         using list.get(keys, i - 1): -> prev
         using list.get(keys, i): -> cur
         using !pair_ordered(prev, cur, dirs, nkeys, single, rev0, strict_unique): -> bad
-        if i >= n { 0 }
-        else if bad { i + 1 }
-        else { check_step(keys, i + 1, n, dirs, nkeys, single, rev0, strict_unique): }
+        i >= n ? 0 :
+        bad ? i + 1 :
+        check_step(keys, i + 1, n, dirs, nkeys, single, rev0, strict_unique):
     }
 
     def check_sorted(keys, dirs, strict_unique) {
@@ -63,37 +58,31 @@ def sortx {
         using nkeys >= 2 ? list.get(dirs, 1): : false -> rev1
 
         def copy_tail(sk, sv, dk, dv, i, mid, j, right) {
-            if i < mid {
-                copy_tail(sk, sv, list.push(dk, list.get(sk, i):):, list.push(dv, list.get(sv, i):):, i + 1, mid, j, right):
-            } else if j < right {
-                copy_tail(sk, sv, list.push(dk, list.get(sk, j):):, list.push(dv, list.get(sv, j):):, i, mid, j + 1, right):
-            } else {
-                (dk, dv)
-            }
+            i < mid ? copy_tail(sk, sv, list.push(dk, list.get(sk, i):):, list.push(dv, list.get(sv, i):):, i + 1, mid, j, right): :
+            j < right ? copy_tail(sk, sv, list.push(dk, list.get(sk, j):):, list.push(dv, list.get(sv, j):):, i, mid, j + 1, right): :
+            (dk, dv)
         }
 
         def merge1_asc(sk, sv, dk, dv, i, mid, j, right) {
             using list.get(sk, i): -> ak
             using list.get(sk, j): -> bk
-            if i < mid && j < right {
+            i < mid && j < right ? (
                 ak <= bk
                     ? merge1_asc(sk, sv, list.push(dk, ak):, list.push(dv, list.get(sv, i):):, i + 1, mid, j, right):
                     : merge1_asc(sk, sv, list.push(dk, bk):, list.push(dv, list.get(sv, j):):, i, mid, j + 1, right):
-            } else {
-                copy_tail(sk, sv, dk, dv, i, mid, j, right):
-            }
+            ) :
+            copy_tail(sk, sv, dk, dv, i, mid, j, right):
         }
 
         def merge1_desc(sk, sv, dk, dv, i, mid, j, right) {
             using list.get(sk, i): -> ak
             using list.get(sk, j): -> bk
-            if i < mid && j < right {
+            i < mid && j < right ? (
                 ak >= bk
                     ? merge1_desc(sk, sv, list.push(dk, ak):, list.push(dv, list.get(sv, i):):, i + 1, mid, j, right):
                     : merge1_desc(sk, sv, list.push(dk, bk):, list.push(dv, list.get(sv, j):):, i, mid, j + 1, right):
-            } else {
-                copy_tail(sk, sv, dk, dv, i, mid, j, right):
-            }
+            ) :
+            copy_tail(sk, sv, dk, dv, i, mid, j, right):
         }
 
         def merge2(sk, sv, dk, dv, i, mid, j, right) {
@@ -104,25 +93,23 @@ def sortx {
             using a0 != b0
                 ? (rev0 ? a0 > b0 : a0 < b0)
                 : (rev1 ? tuple.second(ak): >= tuple.second(bk): : tuple.second(ak): <= tuple.second(bk):) -> take_left
-            if i < mid && j < right {
+            i < mid && j < right ? (
                 take_left
                     ? merge2(sk, sv, list.push(dk, ak):, list.push(dv, list.get(sv, i):):, i + 1, mid, j, right):
                     : merge2(sk, sv, list.push(dk, bk):, list.push(dv, list.get(sv, j):):, i, mid, j + 1, right):
-            } else {
-                copy_tail(sk, sv, dk, dv, i, mid, j, right):
-            }
+            ) :
+            copy_tail(sk, sv, dk, dv, i, mid, j, right):
         }
 
         def mergeN(sk, sv, dk, dv, i, mid, j, right) {
             using list.get(sk, i): -> ak
             using list.get(sk, j): -> bk
-            if i < mid && j < right {
+            i < mid && j < right ? (
                 sortx.cmp_multi(ak, bk, dirs, nkeys, 0): <= 0
                     ? mergeN(sk, sv, list.push(dk, ak):, list.push(dv, list.get(sv, i):):, i + 1, mid, j, right):
                     : mergeN(sk, sv, list.push(dk, bk):, list.push(dv, list.get(sv, j):):, i, mid, j + 1, right):
-            } else {
-                copy_tail(sk, sv, dk, dv, i, mid, j, right):
-            }
+            ) :
+            copy_tail(sk, sv, dk, dv, i, mid, j, right):
         }
 
         def pass(sk, sv, dk, dv, width, left) {
@@ -162,25 +149,20 @@ def sortx {
         using list.len(items): -> n
 
         def copy_tail(src, dst, i, mid, j, right) {
-            if i < mid {
-                copy_tail(src, list.push(dst, list.get(src, i):):, i + 1, mid, j, right):
-            } else if j < right {
-                copy_tail(src, list.push(dst, list.get(src, j):):, i, mid, j + 1, right):
-            } else {
-                dst
-            }
+            i < mid ? copy_tail(src, list.push(dst, list.get(src, i):):, i + 1, mid, j, right): :
+            j < right ? copy_tail(src, list.push(dst, list.get(src, j):):, i, mid, j + 1, right): :
+            dst
         }
 
         def merge_vals(src, dst, i, mid, j, right) {
             using list.get(src, i): -> a
             using list.get(src, j): -> b
-            if i < mid && j < right {
+            i < mid && j < right ? (
                 a <= b
                     ? merge_vals(src, list.push(dst, a):, i + 1, mid, j, right):
                     : merge_vals(src, list.push(dst, b):, i, mid, j + 1, right):
-            } else {
-                copy_tail(src, dst, i, mid, j, right):
-            }
+            ) :
+            copy_tail(src, dst, i, mid, j, right):
         }
 
         def pass(src, dst, width, left) {

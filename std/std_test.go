@@ -380,7 +380,7 @@ func TestStdOption(t *testing.T) {
 def inc(x) { x + 1 }
 def boom(x) { panic("should not be called"): }
 def half_even(x) {
-    if x % 2 == 0 { option.some(x / 2) } else { option.none }
+    x % 2 == 0 ? option.some(x / 2) : option.none
 }
 
 def main(
@@ -431,7 +431,7 @@ def boom(x) { panic("should not be called"): }
 def wrap_err(e) { "wrapped: {e}" }
 def div_by(d) {
     def apply(n) {
-        if d == 0 { result.err("div0") } else { result.ok(n / d) }
+        d == 0 ? result.err("div0") : result.ok(n / d)
     }
     apply
 }

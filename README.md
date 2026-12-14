@@ -1,12 +1,12 @@
 # Soli
 
-Soli is a pure lazy graph language implemented in Go with **7 keywords** (`import`, `def`, `memo`, `using`, `if`, `else`, `entry`), zero methods, and Dialogue I/O. Define nodes with `def`, wire lazy dependencies with `using`, navigate members with `.`, and trigger a node's lazy trailing expression with `:`.
+Soli is a pure lazy graph language implemented in Go with **5 keywords** (`import`, `def`, `memo`, `using`, `entry`), zero methods, and Dialogue I/O. Define nodes with `def`, wire lazy dependencies with `using`, navigate members with `.`, branch with right-associative `? :`, and trigger a node's lazy trailing expression with `:`.
 
 ```soli
 memo def Fib(n) {
     using Fib(n - 1) -> left
     using Fib(n - 2) -> right
-    if n <= 1 { n } else { left: + right: }
+    n <= 1 ? n : left: + right:
 }
 
 entry prod host.write_stdout("{Fib(40):}\n", host.done())

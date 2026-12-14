@@ -72,11 +72,7 @@ def Add(k) {
     using 1 / 0 -> unused
     using base * 2 -> bias
     def plus(x) { x + bias }
-    if k > 0 {
-        plus(2):
-    } else {
-        self.k
-    }
+    k > 0 ? plus(2): : self.k
 }
 entry (Add(19):, Add(0):, Add(3).base)
 `
@@ -117,10 +113,10 @@ func TestOutputForms(t *testing.T) {
         def Main { using F -> f
             42 |> f
         } entry Main:`, "42"},
-		{"fn and new are identifiers", `def fn(new) { new } entry fn(42):`, "42"},
-		{"tail does not overwrite visible field", `def Count(n){ if n == 0 {0} else {Count(n-1):} }
+		{"fn new if else are identifiers", `def fn(new, if, else) { new + if + else } entry fn(40, 1, 1):`, "42"},
+		{"tail does not overwrite visible field", `def Count(n){ n == 0 ? 0 : Count(n-1): }
             def Main { using Count(3) -> c
-                if c: == 0 { c.n } else { -1 }
+                c: == 0 ? c.n : -1
             } entry Main:`, "3"},
 		{"dialogue", `def Reply(args) { using 42 -> res
              host.done(res)

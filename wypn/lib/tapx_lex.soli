@@ -1,5 +1,5 @@
 // tapx_lex — Pure TAP v14 line lexer, prefix matcher, and directive parser (#10, module 1/3).
-// Idiomatic 7-keyword Pure Soli: `def` + lazy `using` chains on zero-copy Bytes slices.
+// Idiomatic 5-keyword Pure Soli: `def` + lazy `using` chains on zero-copy Bytes slices.
 
 def tapx_lex {
     def count_sp(line, i, n) {
@@ -10,9 +10,9 @@ def tapx_lex {
 
     def is_blank_from(line, i, n) {
         using bytes.get(line, i): -> b
-        if i >= n { true }
-        else if b != 0x20 && b != 0x09 { false }
-        else { is_blank_from(line, i + 1, n): }
+        i >= n ? true :
+        b != 0x20 && b != 0x09 ? false :
+        is_blank_from(line, i + 1, n):
     }
 
     def trim_right_ws(line, start, e) {
@@ -47,9 +47,9 @@ def tapx_lex {
             ? 1
             : (b0 == 0x74 && b1 == 0x6F && b2 == 0x64 && b3 == 0x6F ? 2 : 0) -> dir
         using bytes.get(line, p + 4): -> nxt
-        if n - p < 4 || dir == 0 { 0 }
-        else if p + 4 == n || nxt == 0x20 || nxt == 0x09 || nxt == 0x3A { dir }
-        else { 0 }
+        n - p < 4 || dir == 0 ? 0 :
+        p + 4 == n || nxt == 0x20 || nxt == 0x09 || nxt == 0x3A ? dir :
+        0
     }
 
     def skip_hws(line, p, n) {
@@ -59,17 +59,17 @@ def tapx_lex {
 
     def parse_directive(line, i, n) {
         using bytes.get(line, i): -> b
-        if i >= n { 0 }
-        else if b == 0x5C { parse_directive(line, i + 2, n): }
-        else if b == 0x23 { tapx_lex.match_directive_kw(line, tapx_lex.skip_hws(line, i + 1, n):, n): }
-        else { parse_directive(line, i + 1, n): }
+        i >= n ? 0 :
+        b == 0x5C ? parse_directive(line, i + 2, n): :
+        b == 0x23 ? tapx_lex.match_directive_kw(line, tapx_lex.skip_hws(line, i + 1, n):, n): :
+        parse_directive(line, i + 1, n):
     }
 
     def scan_plan_digits(line, i, e, acc, digits) {
         using bytes.get(line, i): -> b
-        if i >= e || b < 0x30 || b > 0x39 { (i, acc, digits) }
-        else if acc > 922337203685477580 { (i, -1, 0) }
-        else { scan_plan_digits(line, i + 1, e, acc * 10 + (b - 0x30), digits + 1): }
+        i >= e || b < 0x30 || b > 0x39 ? (i, acc, digits) :
+        acc > 922337203685477580 ? (i, -1, 0) :
+        scan_plan_digits(line, i + 1, e, acc * 10 + (b - 0x30), digits + 1):
     }
 
     def parse_plan_tail(line, p, n) {
@@ -79,18 +79,15 @@ def tapx_lex {
         using tuple.get(d, 1): -> acc
         using tuple.get(d, 2): -> digits
         using tapx_lex.skip_hws(line, i, e): -> i2
-        if p >= e || digits == 0 || acc < 0 || (i2 < e && bytes.get(line, i2): != 0x23) {
-            (2, -1, 0, 0)
-        } else {
-            (2, acc, 0, 0)
-        }
+        p >= e || digits == 0 || acc < 0 || (i2 < e && bytes.get(line, i2): != 0x23) ? (2, -1, 0, 0) :
+        (2, acc, 0, 0)
     }
 
     def scan_point_num(line, j, n, acc, overflow) {
         using bytes.get(line, j): -> c
-        if j >= n || c < 0x30 || c > 0x39 { (j, acc, overflow) }
-        else if overflow || acc > 922337203685477580 { scan_point_num(line, j + 1, n, acc, true): }
-        else { scan_point_num(line, j + 1, n, acc * 10 + (c - 0x30), false): }
+        j >= n || c < 0x30 || c > 0x39 ? (j, acc, overflow) :
+        overflow || acc > 922337203685477580 ? scan_point_num(line, j + 1, n, acc, true): :
+        scan_point_num(line, j + 1, n, acc * 10 + (c - 0x30), false):
     }
 
     def parse_point_tail(line, p, n, is_ok) {
@@ -101,11 +98,8 @@ def tapx_lex {
         using tuple.get(d, 1): -> acc
         using tuple.get(d, 2): -> ov
         using j == n || bytes.get(line, j): == 0x20 || bytes.get(line, j): == 0x09 || bytes.get(line, j): == 0x23 -> num_delim_ok
-        if i < n && b >= 0x30 && b <= 0x39 && num_delim_ok {
-            (3, is_ok, ov || acc <= 0 ? -2 : acc, tapx_lex.parse_directive(line, j, n):)
-        } else {
-            (3, is_ok, -1, tapx_lex.parse_directive(line, i, n):)
-        }
+        i < n && b >= 0x30 && b <= 0x39 && num_delim_ok ? (3, is_ok, ov || acc <= 0 ? -2 : acc, tapx_lex.parse_directive(line, j, n):) :
+        (3, is_ok, -1, tapx_lex.parse_directive(line, i, n):)
     }
 
     def classify(line, start, n) {
@@ -113,31 +107,26 @@ def tapx_lex {
         using n - start -> rem
         using tapx_lex.trim_right_ws(line, start + 12, n): -> ve
         using ve - (start + 12) -> vlen
-        if start >= n || b0 == 0x23 {
-            (0, 0, 0, 0)
-        } else if b0 == 0x6F && rem >= 2 && bytes.get(line, start + 1): == 0x6B &&
-            (rem == 2 || bytes.get(line, start + 2): == 0x20 || bytes.get(line, start + 2): == 0x09) {
-            tapx_lex.parse_point_tail(line, start + 2, n, 1):
-        } else if b0 == 0x6E && rem >= 6 &&
-            bytes.get(line, start + 1): == 0x6F && bytes.get(line, start + 2): == 0x74 &&
-            bytes.get(line, start + 3): == 0x20 && bytes.get(line, start + 4): == 0x6F &&
-            bytes.get(line, start + 5): == 0x6B &&
-            (rem == 6 || bytes.get(line, start + 6): == 0x20 || bytes.get(line, start + 6): == 0x09) {
-            tapx_lex.parse_point_tail(line, start + 6, n, 0):
-        } else if b0 == 0x31 && rem >= 3 && bytes.get(line, start + 1): == 0x2E && bytes.get(line, start + 2): == 0x2E {
-            tapx_lex.parse_plan_tail(line, start + 3, n):
-        } else if b0 == 0x54 && rem >= 12 &&
-            bytes.get(line, start + 1): == 0x41 && bytes.get(line, start + 2): == 0x50 &&
-            bytes.get(line, start + 3): == 0x20 && bytes.get(line, start + 4): == 0x76 &&
-            bytes.get(line, start + 5): == 0x65 && bytes.get(line, start + 6): == 0x72 &&
-            bytes.get(line, start + 7): == 0x73 && bytes.get(line, start + 8): == 0x69 &&
-            bytes.get(line, start + 9): == 0x6F && bytes.get(line, start + 10): == 0x6E &&
-            bytes.get(line, start + 11): == 0x20 {
+        start >= n || b0 == 0x23 ? (0, 0, 0, 0) :
+        b0 == 0x6F && rem >= 2 && bytes.get(line, start + 1): == 0x6B &&
+        (rem == 2 || bytes.get(line, start + 2): == 0x20 || bytes.get(line, start + 2): == 0x09) ? tapx_lex.parse_point_tail(line, start + 2, n, 1): :
+        b0 == 0x6E && rem >= 6 &&
+        bytes.get(line, start + 1): == 0x6F && bytes.get(line, start + 2): == 0x74 &&
+        bytes.get(line, start + 3): == 0x20 && bytes.get(line, start + 4): == 0x6F &&
+        bytes.get(line, start + 5): == 0x6B &&
+        (rem == 6 || bytes.get(line, start + 6): == 0x20 || bytes.get(line, start + 6): == 0x09) ? tapx_lex.parse_point_tail(line, start + 6, n, 0): :
+        b0 == 0x31 && rem >= 3 && bytes.get(line, start + 1): == 0x2E && bytes.get(line, start + 2): == 0x2E ? tapx_lex.parse_plan_tail(line, start + 3, n): :
+        b0 == 0x54 && rem >= 12 &&
+        bytes.get(line, start + 1): == 0x41 && bytes.get(line, start + 2): == 0x50 &&
+        bytes.get(line, start + 3): == 0x20 && bytes.get(line, start + 4): == 0x76 &&
+        bytes.get(line, start + 5): == 0x65 && bytes.get(line, start + 6): == 0x72 &&
+        bytes.get(line, start + 7): == 0x73 && bytes.get(line, start + 8): == 0x69 &&
+        bytes.get(line, start + 9): == 0x6F && bytes.get(line, start + 10): == 0x6E &&
+        bytes.get(line, start + 11): == 0x20 ? (
             vlen == 2 && bytes.get(line, start + 12): == 0x31 && (bytes.get(line, start + 13): == 0x34 || bytes.get(line, start + 13): == 0x33)
                 ? (1, 1, 0, 0)
                 : (1, 0, 0, 0)
-        } else {
-            (0, 0, 0, 0)
-        }
+        ) :
+        (0, 0, 0, 0)
     }
 }

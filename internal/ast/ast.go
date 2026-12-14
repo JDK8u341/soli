@@ -213,16 +213,16 @@ type PipeExpr struct {
 func (*PipeExpr) exprNode()             {}
 func (p *PipeExpr) Position() token.Pos { return p.Pos }
 
-// IfExpr represents `if Cond { Then } else (IfExpr | { Else })`.
-type IfExpr struct {
+// TernaryExpr represents right-associative conditional `Cond ? Then : Else`.
+type TernaryExpr struct {
 	Pos  token.Pos
 	Cond Expr
 	Then Expr
-	Else Expr // non-nil pure Expr (possibly nested *IfExpr)
+	Else Expr
 }
 
-func (*IfExpr) exprNode()             {}
-func (i *IfExpr) Position() token.Pos { return i.Pos }
+func (*TernaryExpr) exprNode()             {}
+func (t *TernaryExpr) Position() token.Pos { return t.Pos }
 
 // CallExpr represents `Callee(Args..., NamedArgs...)` (def instantiation or Node copy-update).
 type CallExpr struct {

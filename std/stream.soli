@@ -28,7 +28,8 @@ def stream {
     def take(k, s)(
         using take(k - 1, s.tail) -> rest;
     ) {
-        if k <= 0 { [] } else { concat([s.head], rest:): }
+        k <= 0 ? []  :
+        concat([s.head], rest:): 
     }
 
     // Skip the first `k` elements of stream `s` lazily.
@@ -38,7 +39,8 @@ def stream {
         using k <= 0 ? s.head : next.head -> head
         using k <= 0 ? s.tail : next.tail -> tail
 
-        if k <= 0 { s } else { next: }
+        k <= 0 ? s  :
+        next: 
     }
 
     // Lazily transform every element of stream `s` via `f`.
@@ -52,7 +54,8 @@ def stream {
         def advance(cur)(
             using advance(cur.tail) -> next_cur;
         ) {
-            if pred(cur.head): { cur } else { next_cur: }
+            pred(cur.head): ? cur  :
+            next_cur: 
         }
 
         using advance(s): -> matched

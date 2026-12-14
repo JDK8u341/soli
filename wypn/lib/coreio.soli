@@ -9,45 +9,30 @@ def coreio {
     def pad_prefix(s) { pad_prefix_len(s, str.len(s):): }
 
     def pad_prefix_len(s, n) {
-        if n >= 6 {
-            "{s}\t"
-        } else {
-            str.repeat(" ", 6 - n): + s + "\t"
-        }
+        n >= 6 ? "{s}\t" :
+        str.repeat(" ", 6 - n): + s + "\t"
     }
 
     // Parse a non-negative ASCII decimal integer string, returning -1 if invalid.
     def parse_uint_ascii(s) { parse_uint_bytes_all(bytes.from_str(s):): }
 
     def parse_uint_bytes_all(bs) {
-        if bytes.len(bs): == 0 {
-            -1
-        } else {
-            parse_uint_rec(bs, 0, bytes.len(bs):, 0):
-        }
+        bytes.len(bs): == 0 ? -1 :
+        parse_uint_rec(bs, 0, bytes.len(bs):, 0):
     }
 
     def parse_uint_bytes(bs, start, end) {
-        if start >= end {
-            -1
-        } else {
-            parse_uint_rec(bs, start, end, 0):
-        }
+        start >= end ? -1 :
+        parse_uint_rec(bs, start, end, 0):
     }
 
     def parse_uint_rec(bs, i, end, acc) {
-        if i >= end {
-            acc
-        } else {
-            parse_uint_byte(bs, i, end, acc, bytes.get(bs, i):):
-        }
+        i >= end ? acc :
+        parse_uint_byte(bs, i, end, acc, bytes.get(bs, i):):
     }
 
     def parse_uint_byte(bs, i, end, acc, b) {
-        if b < 0x30 || b > 0x39 {
-            -1
-        } else {
-            parse_uint_rec(bs, i + 1, end, acc * 10 + (b - 0x30)):
-        }
+        b < 0x30 || b > 0x39 ? -1 :
+        parse_uint_rec(bs, i + 1, end, acc * 10 + (b - 0x30)):
     }
 }

@@ -1,5 +1,5 @@
 // numx — Pure numerically stable online statistics, quantiles, and exact Decimal64 (#09).
-// Idiomatic 7-keyword Pure Soli: `def` records + Neumaier sum + shifted-origin Welford + Newton sqrt + Decimal64.
+// Idiomatic 5-keyword Pure Soli: `def` records + Neumaier sum + shifted-origin Welford + Newton sqrt + Decimal64.
 
 def numx {
     def Stats(
@@ -34,9 +34,9 @@ def numx {
         using ceil(idx): -> hi
         using list.get(sorted, lo): -> xlo
         using list.get(sorted, hi): -> xhi
-        if n == 1 { list.get(sorted, 0): }
-        else if lo == hi { xlo }
-        else { xlo + (idx - to_float(lo):) * (xhi - xlo) }
+        n == 1 ? list.get(sorted, 0): :
+        lo == hi ? xlo :
+        xlo + (idx - to_float(lo):) * (xhi - xlo)
     }
 
     // --- Pure OnlineStats ---
@@ -91,13 +91,13 @@ def numx {
 
     // --- Decimal64 exact fixed-point arithmetic ---
     def pow10(scale) {
-        if scale == 0 { 1 }
-        else if scale == 1 { 10 }
-        else if scale == 2 { 100 }
-        else if scale == 3 { 1000 }
-        else if scale == 4 { 10000 }
-        else if scale == 5 { 100000 }
-        else { 1000000 }
+        scale == 0 ? 1 :
+        scale == 1 ? 10 :
+        scale == 2 ? 100 :
+        scale == 3 ? 1000 :
+        scale == 4 ? 10000 :
+        scale == 5 ? 100000 :
+        1000000
     }
 
     def trim_left(bs, s, e) {
@@ -115,43 +115,38 @@ def numx {
     }
 
     def parse_dec_pad(acc, pad, neg, min_i64, min_div10) {
-        if pad <= 0 {
-            if neg { result.ok(acc) }
-            else if acc == min_i64 { result.err("signed 64-bit integer overflow (exceeds INT64_MAX)") }
-            else { result.ok(-acc) }
-        } else if acc < min_div10 {
-            result.err("signed 64-bit integer overflow while scaling decimal")
-        } else {
-            parse_dec_pad(acc * 10, pad - 1, neg, min_i64, min_div10):
-        }
+        pad <= 0 ? (
+            neg ? result.ok(acc) :
+            acc == min_i64 ? result.err("signed 64-bit integer overflow (exceeds INT64_MAX)") :
+            result.ok(-acc)
+        ) :
+        acc < min_div10 ? result.err("signed 64-bit integer overflow while scaling decimal") :
+        parse_dec_pad(acc * 10, pad - 1, neg, min_i64, min_div10):
     }
 
     def parse_dec_scan(bs, i, e, scale, neg, acc, int_d, frac_d, seen_dot, min_i64, min_div10) {
         using bytes.get(bs, i): -> b
         using b - 0x30 -> d
         using acc * 10 -> acc10
-        if i >= e {
+        i >= e ? (
             int_d + frac_d == 0
                 ? result.err("decimal has no digits")
                 : parse_dec_pad(acc, scale - frac_d, neg, min_i64, min_div10):
-        } else if b == 0x2E {
+        ) :
+        b == 0x2E ? (
             seen_dot
                 ? result.err("multiple decimal points")
                 : parse_dec_scan(bs, i + 1, e, scale, neg, acc, int_d, frac_d, true, min_i64, min_div10):
-        } else if b < 0x30 || b > 0x39 {
-            result.err("invalid character in decimal value")
-        } else if seen_dot && frac_d + 1 > scale {
-            result.err("too many fractional digits for scale")
-        } else if acc < min_div10 || acc10 < min_i64 + d {
-            result.err("signed 64-bit integer overflow in decimal parse")
-        } else {
-            parse_dec_scan(
-                bs, i + 1, e, scale, neg, acc10 - d,
-                seen_dot ? int_d : int_d + 1,
-                seen_dot ? frac_d + 1 : frac_d,
-                seen_dot, min_i64, min_div10
-            ):
-        }
+        ) :
+        b < 0x30 || b > 0x39 ? result.err("invalid character in decimal value") :
+        seen_dot && frac_d + 1 > scale ? result.err("too many fractional digits for scale") :
+        acc < min_div10 || acc10 < min_i64 + d ? result.err("signed 64-bit integer overflow in decimal parse") :
+        parse_dec_scan(
+            bs, i + 1, e, scale, neg, acc10 - d,
+            seen_dot ? int_d : int_d + 1,
+            seen_dot ? frac_d + 1 : frac_d,
+            seen_dot, min_i64, min_div10
+        ):
     }
 
     def parse_dec64_bytes(bs, scale) {
@@ -161,25 +156,17 @@ def numx {
         using bytes.get(bs, s0): -> first
         using first == 0x2D -> neg
         using first == 0x2D || first == 0x2B ? s0 + 1 : s0 -> s
-        if s0 >= e {
-            result.err("empty decimal value")
-        } else if s >= e {
-            result.err("sign without digits")
-        } else {
-            parse_dec_scan(bs, s, e, scale, neg, 0, 0, 0, false, 0x8000000000000000, -922337203685477580):
-        }
+        s0 >= e ? result.err("empty decimal value") :
+        s >= e ? result.err("sign without digits") :
+        parse_dec_scan(bs, s, e, scale, neg, 0, 0, 0, false, 0x8000000000000000, -922337203685477580):
     }
 
     def checked_add(a, b) {
         using 0x7fffffffffffffff -> max_i64
         using 0x8000000000000000 -> min_i64
-        if b > 0 && a > max_i64 - b {
-            result.err("signed 64-bit integer overflow in addition")
-        } else if b < 0 && a < min_i64 - b {
-            result.err("signed 64-bit integer underflow in addition")
-        } else {
-            result.ok(a + b)
-        }
+        b > 0 && a > max_i64 - b ? result.err("signed 64-bit integer overflow in addition") :
+        b < 0 && a < min_i64 - b ? result.err("signed 64-bit integer underflow in addition") :
+        result.ok(a + b)
     }
 
     def mul_div_half_even(total, bps, denom) {
@@ -195,33 +182,25 @@ def numx {
         using rem * 2 -> twice_rem
         using twice_rem > denom || (twice_rem == denom && (q_val % 2) != 0) -> round_away
 
-        if total == 0 || bps == 0 {
-            result.ok(0)
-        } else if total < 0 {
-            if q0 < min_i64 / bps {
-                result.err("signed 64-bit integer overflow in tax multiply")
-            } else if q_base < min_i64 + q_add {
-                result.err("signed 64-bit integer overflow in tax add")
-            } else if round_away {
+        total == 0 || bps == 0 ? result.ok(0) :
+        total < 0 ? (
+            q0 < min_i64 / bps ? result.err("signed 64-bit integer overflow in tax multiply") :
+            q_base < min_i64 + q_add ? result.err("signed 64-bit integer overflow in tax add") :
+            round_away ? (
                 q_val == min_i64
                     ? result.err("signed 64-bit integer overflow in tax rounding")
                     : result.ok(q_val - 1)
-            } else {
-                result.ok(q_val)
-            }
-        } else {
-            if q0 > max_i64 / bps {
-                result.err("signed 64-bit integer overflow in tax multiply")
-            } else if q_base > max_i64 - q_add {
-                result.err("signed 64-bit integer overflow in tax add")
-            } else if round_away {
-                q_val == max_i64
-                    ? result.err("signed 64-bit integer overflow in tax rounding")
-                    : result.ok(q_val + 1)
-            } else {
-                result.ok(q_val)
-            }
-        }
+            ) :
+            result.ok(q_val)
+        ) :
+        q0 > max_i64 / bps ? result.err("signed 64-bit integer overflow in tax multiply") :
+        q_base > max_i64 - q_add ? result.err("signed 64-bit integer overflow in tax add") :
+        round_away ? (
+            q_val == max_i64
+                ? result.err("signed 64-bit integer overflow in tax rounding")
+                : result.ok(q_val + 1)
+        ) :
+        result.ok(q_val)
     }
 
     def format_dec64(v, scale) {

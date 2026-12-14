@@ -1,5 +1,5 @@
 // Challenge #03: Pure Streaming Environment Variable Template Substitutor (`envsubst`)
-// Idiomatic 7-keyword Pure Soli: `def` records + `std/dict` + lazy `using` chains + Dialogue I/O.
+// Idiomatic 5-keyword Pure Soli: `def` records + `std/dict` + lazy `using` chains + Dialogue I/O.
 import "../lib/envx.soli"
 
 def EnvCfg(strict = false, overrides = dict.empty():)
@@ -9,21 +9,14 @@ def envsubst_cli {
         using list.get(args, ai): -> a
         using list.get(args, ai + 1): -> kv
         using str.index_of(kv, "="): -> eq
-        if ai >= argc {
-            result.ok(cfg)
-        } else if a == "--strict" {
-            parse(args, argc, ai + 1, cfg(strict = true)):
-        } else if a == "-e" {
-            if ai + 1 >= argc {
-                result.err("envsubst: -e requires KEY=VAL argument\n")
-            } else if eq <= 0 {
-                result.err("envsubst: invalid -e argument (expected KEY=VAL): {kv}\n")
-            } else {
-                parse(args, argc, ai + 2, cfg(overrides = dict.set(cfg.overrides, str.slice(kv, 0, eq):, str.slice(kv, eq + 1, str.len(kv):):):)):
-            }
-        } else {
-            result.err("envsubst: unexpected argument or unknown flag: {a}\n")
-        }
+        ai >= argc ? result.ok(cfg) :
+        a == "--strict" ? parse(args, argc, ai + 1, cfg(strict = true)): :
+        a == "-e" ? (
+            ai + 1 >= argc ? result.err("envsubst: -e requires KEY=VAL argument\n") :
+            eq <= 0 ? result.err("envsubst: invalid -e argument (expected KEY=VAL): {kv}\n") :
+            parse(args, argc, ai + 2, cfg(overrides = dict.set(cfg.overrides, str.slice(kv, 0, eq):, str.slice(kv, eq + 1, str.len(kv):):):)):
+        ) :
+        result.err("envsubst: unexpected argument or unknown flag: {a}\n")
     }
 }
 
@@ -33,17 +26,12 @@ def run_envsubst(cfg) {
 
     def read_loop(mode, expr_buf, env_cache) {
         def on_chunk(chunk) {
-            if bytes.len(chunk): == 0 {
-                if mode == 1 {
-                    host.write_stdout(dollar_byte, host.flush(host.done()))
-                } else if mode == 2 {
-                    io.fail(1, "envsubst: unclosed $\{ expression\n"):
-                } else {
-                    host.flush(host.done())
-                }
-            } else {
-                scan_chunk(chunk, bytes.len(chunk):, 0, mode, expr_buf, empty, env_cache):
-            }
+            bytes.len(chunk): == 0 ? (
+                mode == 1 ? host.write_stdout(dollar_byte, host.flush(host.done())) :
+                mode == 2 ? io.fail(1, "envsubst: unclosed $\{ expression\n"): :
+                host.flush(host.done())
+            ) :
+            scan_chunk(chunk, bytes.len(chunk):, 0, mode, expr_buf, empty, env_cache):
         }
 
         host.read_stdin(io.chunk_size():, on_chunk)
@@ -73,40 +61,30 @@ def run_envsubst(cfg) {
             ):
         }
 
-        if pos >= n {
+        pos >= n ? (
             bytes.is_empty(out_acc):
                 ? read_loop(mode, expr_buf, env_cache):
                 : host.write_stdout(out_acc, read_loop(mode, expr_buf, env_cache))
-        } else if mode == 0 {
-            if d < 0 {
-                host.write_stdout(bytes.concat(out_acc, bytes.slice(chunk, pos, n):):, read_loop(0, empty, env_cache))
-            } else {
-                scan_chunk(chunk, n, d + 1, 1, empty, d > pos ? bytes.concat(out_acc, bytes.slice(chunk, pos, d):): : out_acc, env_cache):
-            }
-        } else if mode == 1 {
-            if b == 0x24 {
-                scan_chunk(chunk, n, pos + 1, 0, empty, bytes.concat(out_acc, dollar_byte):, env_cache):
-            } else if b == 0x7B {
-                scan_chunk(chunk, n, pos + 1, 2, empty, out_acc, env_cache):
-            } else {
-                scan_chunk(chunk, n, pos, 0, empty, bytes.concat(out_acc, dollar_byte):, env_cache):
-            }
-        } else {
-            // mode == 2: scanning inside `${...}`
-            if close < 0 {
-                bytes.is_empty(out_acc):
-                    ? read_loop(2, bytes.concat(expr_buf, bytes.slice(chunk, pos, n):):, env_cache):
-                    : host.write_stdout(out_acc, read_loop(2, bytes.concat(expr_buf, bytes.slice(chunk, pos, n):):, env_cache))
-            } else if id_len == 0 {
-                io.fail(1, "envsubst: invalid variable name in $\{{bytes.to_str(expr):}\}\n"):
-            } else if dict.has(cfg.overrides, name): {
-                emit_and_continue(true, dict.get(cfg.overrides, name):, env_cache):
-            } else if dict.has(env_cache, name): {
-                after_env_get(dict.get(env_cache, name):):
-            } else {
-                host.env_get(name, after_env_get)
-            }
-        }
+        ) :
+        mode == 0 ? (
+            d < 0 ? host.write_stdout(bytes.concat(out_acc, bytes.slice(chunk, pos, n):):, read_loop(0, empty, env_cache)) :
+            scan_chunk(chunk, n, d + 1, 1, empty, d > pos ? bytes.concat(out_acc, bytes.slice(chunk, pos, d):): : out_acc, env_cache):
+        ) :
+        mode == 1 ? (
+            b == 0x24 ? scan_chunk(chunk, n, pos + 1, 0, empty, bytes.concat(out_acc, dollar_byte):, env_cache): :
+            b == 0x7B ? scan_chunk(chunk, n, pos + 1, 2, empty, out_acc, env_cache): :
+            scan_chunk(chunk, n, pos, 0, empty, bytes.concat(out_acc, dollar_byte):, env_cache):
+        ) :
+        // mode == 2: scanning inside `${...}`
+        close < 0 ? (
+            bytes.is_empty(out_acc):
+                ? read_loop(2, bytes.concat(expr_buf, bytes.slice(chunk, pos, n):):, env_cache):
+                : host.write_stdout(out_acc, read_loop(2, bytes.concat(expr_buf, bytes.slice(chunk, pos, n):):, env_cache))
+        ) :
+        id_len == 0 ? io.fail(1, "envsubst: invalid variable name in $\{{bytes.to_str(expr):}\}\n"): :
+        dict.has(cfg.overrides, name): ? emit_and_continue(true, dict.get(cfg.overrides, name):, env_cache): :
+        dict.has(env_cache, name): ? after_env_get(dict.get(env_cache, name):): :
+        host.env_get(name, after_env_get)
     }
 
     read_loop(0, empty, dict.empty():):

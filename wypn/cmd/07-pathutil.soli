@@ -1,5 +1,5 @@
 // Challenge #07: Pure Semantic Path Normalizer & RFC 3986 URL Parser (`pathutil`)
-// Idiomatic 7-keyword Pure Soli: pure `pathurl` + `def` + `using` + `std/io`.
+// Idiomatic 5-keyword Pure Soli: pure `pathurl` + `def` + `using` + `std/io`.
 import "../lib/pathurl.soli"
 
 def pathutil_out {
@@ -37,43 +37,38 @@ def on_args(args) {
     using pathurl.parse_url(bytes.from_str(list.get(args, 1):):): -> ures
     using pathurl.parse_query(bytes.from_str(list.get(args, 1):):): -> qres
 
-    if argc == 0 {
-        io.fail(2, "pathutil: missing subcommand\n"):
-    } else if sub == "norm" {
+    argc == 0 ? io.fail(2, "pathutil: missing subcommand\n"): :
+    sub == "norm" ? (
         argc != 2
             ? io.fail(2, "pathutil: usage: pathutil norm <PATH>\n"):
             : pathutil_out.emit_bytes_result(pathurl.norm_posix(bytes.from_str(list.get(args, 1):):):, lf):
-    } else if sub == "rel" {
+    ) :
+    sub == "rel" ? (
         argc != 3
             ? io.fail(2, "pathutil: usage: pathutil rel <BASE> <TARGET>\n"):
             : pathutil_out.emit_bytes_result(pathurl.rel_posix(bytes.from_str(list.get(args, 1):):, bytes.from_str(list.get(args, 2):):):, lf):
-    } else if sub == "jail" {
+    ) :
+    sub == "jail" ? (
         argc != 3
             ? io.fail(2, "pathutil: usage: pathutil jail <ROOT> <REL>\n"):
             : pathutil_out.emit_bytes_result(pathurl.jail_resolve(bytes.from_str(list.get(args, 1):):, bytes.from_str(list.get(args, 2):):):, lf):
-    } else if sub == "url-parse" {
-        if argc != 2 {
-            io.fail(2, "pathutil: usage: pathutil url-parse <URL>\n"):
-        } else if !is(ures, result.ok): {
-            io.fail(1, "pathutil: {ures.error}\n"):
-        } else {
-            host.write_stdout(pathutil_out.format_url_fields(ures.value, lf):, host.flush(host.done()))
-        }
-    } else if sub == "url-resolve" {
+    ) :
+    sub == "url-parse" ? (
+        argc != 2 ? io.fail(2, "pathutil: usage: pathutil url-parse <URL>\n"): :
+        !is(ures, result.ok): ? io.fail(1, "pathutil: {ures.error}\n"): :
+        host.write_stdout(pathutil_out.format_url_fields(ures.value, lf):, host.flush(host.done()))
+    ) :
+    sub == "url-resolve" ? (
         argc != 3
             ? io.fail(2, "pathutil: usage: pathutil url-resolve <BASE> <REF>\n"):
             : pathutil_out.emit_bytes_result(pathurl.resolve_url(bytes.from_str(list.get(args, 1):):, bytes.from_str(list.get(args, 2):):):, lf):
-    } else if sub == "query-parse" {
-        if argc != 2 {
-            io.fail(2, "pathutil: usage: pathutil query-parse <QUERY>\n"):
-        } else if !is(qres, result.ok): {
-            io.fail(1, "pathutil: {qres.error}\n"):
-        } else {
-            host.write_stdout(pathutil_out.format_pairs(qres.value, 0, list.len(qres.value):, tab, lf, bytes.empty:):, host.flush(host.done()))
-        }
-    } else {
-        io.fail(2, "pathutil: unknown subcommand: {sub}\n"):
-    }
+    ) :
+    sub == "query-parse" ? (
+        argc != 2 ? io.fail(2, "pathutil: usage: pathutil query-parse <QUERY>\n"): :
+        !is(qres, result.ok): ? io.fail(1, "pathutil: {qres.error}\n"): :
+        host.write_stdout(pathutil_out.format_pairs(qres.value, 0, list.len(qres.value):, tab, lf, bytes.empty:):, host.flush(host.done()))
+    ) :
+    io.fail(2, "pathutil: unknown subcommand: {sub}\n"):
 }
 
 entry prod io.with_args(on_args):

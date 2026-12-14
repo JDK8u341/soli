@@ -1,5 +1,5 @@
 // envx — Pure POSIX parameter template expander & modifier evaluator (#03).
-// Idiomatic 7-keyword Pure Soli: `def` + lazy `using` + `std/result`.
+// Idiomatic 5-keyword Pure Soli: `def` + lazy `using` + `std/result`.
 
 def envx {
     def is_ident_start(b) {
@@ -28,30 +28,20 @@ def envx {
         using rest |> bytes.slice(2, rlen) |> bytes.to_str -> msg2
         using rest |> bytes.slice(1, rlen) |> bytes.to_str -> msg1
 
-        if rlen == 0 {
-            if !exists && strict {
-                result.err("unset variable: {name}")
-            } else {
-                result.ok(exists ? val_bytes : bytes.empty:)
-            }
-        } else if b0 == 0x3A && rlen >= 2 && b1 == 0x2D {
-            result.ok(exists && bytes.len(val_bytes): > 0 ? val_bytes : bytes.slice(rest, 2, rlen):)
-        } else if b0 == 0x3A && rlen >= 2 && b1 == 0x3F {
-            if exists && bytes.len(val_bytes): > 0 {
-                result.ok(val_bytes)
-            } else {
-                result.err(str.len(msg2): > 0 ? "{name}: {msg2}" : "{name}: parameter null or not set")
-            }
-        } else if b0 == 0x2D {
-            result.ok(exists ? val_bytes : bytes.slice(rest, 1, rlen):)
-        } else if b0 == 0x3F {
-            if exists {
-                result.ok(val_bytes)
-            } else {
-                result.err(str.len(msg1): > 0 ? "{name}: {msg1}" : "{name}: parameter not set")
-            }
-        } else {
-            result.err("unsupported operator in parameter expression for {name}")
-        }
+        rlen == 0 ? (
+            !exists && strict ? result.err("unset variable: {name}") :
+            result.ok(exists ? val_bytes : bytes.empty:)
+        ) :
+        b0 == 0x3A && rlen >= 2 && b1 == 0x2D ? result.ok(exists && bytes.len(val_bytes): > 0 ? val_bytes : bytes.slice(rest, 2, rlen):) :
+        b0 == 0x3A && rlen >= 2 && b1 == 0x3F ? (
+            exists && bytes.len(val_bytes): > 0 ? result.ok(val_bytes) :
+            result.err(str.len(msg2): > 0 ? "{name}: {msg2}" : "{name}: parameter null or not set")
+        ) :
+        b0 == 0x2D ? result.ok(exists ? val_bytes : bytes.slice(rest, 1, rlen):) :
+        b0 == 0x3F ? (
+            exists ? result.ok(val_bytes) :
+            result.err(str.len(msg1): > 0 ? "{name}: {msg1}" : "{name}: parameter not set")
+        ) :
+        result.err("unsupported operator in parameter expression for {name}")
     }
 }

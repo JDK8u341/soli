@@ -33,54 +33,32 @@ def csv_parser {
             using bytes.index_of(chunk, 0x22, pos): -> q
             using q > pos ? bytes.concat(cur_field, bytes.slice(chunk, pos, q):): : cur_field -> q_field
 
-            if pos >= n {
-                Ok(st(mode = mode, cur_field = cur_field, cur_row = cur_row, seen_any = seen_any), rows)
-            } else if mode == 4 {
-                loop(0, cur_field, cur_row, seen_any, b == 0x0A ? pos + 1 : pos, rows):
-            } else if mode == 0 {
-                if b == 0x22 {
-                    loop(2, empty, cur_row, true, pos + 1, rows):
-                } else if b == delim {
-                    loop(0, empty, list.push(cur_row, empty):, true, pos + 1, rows):
-                } else if b == 0x0A {
-                    loop(0, empty, [], false, pos + 1, list.push(rows, list.push(cur_row, empty):):):
-                } else if b == 0x0D {
-                    loop(4, empty, [], false, pos + 1, list.push(rows, list.push(cur_row, empty):):):
-                } else {
-                    loop(1, empty, cur_row, true, pos, rows):
-                }
-            } else if mode == 1 {
-                if hit < 0 {
-                    Ok(st(mode = 1, cur_field = bytes.concat(cur_field, bytes.slice(chunk, pos, n):):, cur_row = cur_row, seen_any = true), rows)
-                } else if hb == delim {
-                    loop(0, empty, list.push(cur_row, unq_field):, true, hit + 1, rows):
-                } else if hb == 0x0A {
-                    loop(0, empty, [], false, hit + 1, list.push(rows, list.push(cur_row, unq_field):):):
-                } else if hb == 0x0D {
-                    loop(4, empty, [], false, hit + 1, list.push(rows, list.push(cur_row, unq_field):):):
-                } else {
-                    result.err("bare quote inside unquoted field")
-                }
-            } else if mode == 2 {
-                if q < 0 {
-                    Ok(st(mode = 2, cur_field = bytes.concat(cur_field, bytes.slice(chunk, pos, n):):, cur_row = cur_row, seen_any = true), rows)
-                } else {
-                    loop(3, q_field, cur_row, true, q + 1, rows):
-                }
-            } else {
-                // mode == 3 (AFTER_QUOTE)
-                if b == 0x22 {
-                    loop(2, bytes.push_byte(cur_field, 0x22):, cur_row, true, pos + 1, rows):
-                } else if b == delim {
-                    loop(0, empty, list.push(cur_row, cur_field):, true, pos + 1, rows):
-                } else if b == 0x0A {
-                    loop(0, empty, [], false, pos + 1, list.push(rows, list.push(cur_row, cur_field):):):
-                } else if b == 0x0D {
-                    loop(4, empty, [], false, pos + 1, list.push(rows, list.push(cur_row, cur_field):):):
-                } else {
-                    result.err("unexpected character after closing quote")
-                }
-            }
+            pos >= n ? Ok(st(mode = mode, cur_field = cur_field, cur_row = cur_row, seen_any = seen_any), rows) :
+            mode == 4 ? loop(0, cur_field, cur_row, seen_any, b == 0x0A ? pos + 1 : pos, rows): :
+            mode == 0 ? (
+                b == 0x22 ? loop(2, empty, cur_row, true, pos + 1, rows): :
+                b == delim ? loop(0, empty, list.push(cur_row, empty):, true, pos + 1, rows): :
+                b == 0x0A ? loop(0, empty, [], false, pos + 1, list.push(rows, list.push(cur_row, empty):):): :
+                b == 0x0D ? loop(4, empty, [], false, pos + 1, list.push(rows, list.push(cur_row, empty):):): :
+                loop(1, empty, cur_row, true, pos, rows):
+            ) :
+            mode == 1 ? (
+                hit < 0 ? Ok(st(mode = 1, cur_field = bytes.concat(cur_field, bytes.slice(chunk, pos, n):):, cur_row = cur_row, seen_any = true), rows) :
+                hb == delim ? loop(0, empty, list.push(cur_row, unq_field):, true, hit + 1, rows): :
+                hb == 0x0A ? loop(0, empty, [], false, hit + 1, list.push(rows, list.push(cur_row, unq_field):):): :
+                hb == 0x0D ? loop(4, empty, [], false, hit + 1, list.push(rows, list.push(cur_row, unq_field):):): :
+                result.err("bare quote inside unquoted field")
+            ) :
+            mode == 2 ? (
+                q < 0 ? Ok(st(mode = 2, cur_field = bytes.concat(cur_field, bytes.slice(chunk, pos, n):):, cur_row = cur_row, seen_any = true), rows) :
+                loop(3, q_field, cur_row, true, q + 1, rows):
+            ) :
+            // mode == 3 (AFTER_QUOTE)
+            b == 0x22 ? loop(2, bytes.push_byte(cur_field, 0x22):, cur_row, true, pos + 1, rows): :
+            b == delim ? loop(0, empty, list.push(cur_row, cur_field):, true, pos + 1, rows): :
+            b == 0x0A ? loop(0, empty, [], false, pos + 1, list.push(rows, list.push(cur_row, cur_field):):): :
+            b == 0x0D ? loop(4, empty, [], false, pos + 1, list.push(rows, list.push(cur_row, cur_field):):): :
+            result.err("unexpected character after closing quote")
         }
 
         loop(st.mode, st.cur_field, st.cur_row, st.seen_any, 0, []):
@@ -90,13 +68,9 @@ def csv_parser {
         using bytes.concat(st.bom_buf, chunk): -> comb
         using bytes.len(comb): >= 3 && bytes.get(comb, 0): == 0xEF && bytes.get(comb, 1): == 0xBB && bytes.get(comb, 2): == 0xBF -> has_bom
         using has_bom ? bytes.slice(comb, 3, bytes.len(comb):): : comb -> rest
-        if st.bom_done {
-            feed_chunk(st, chunk):
-        } else if bytes.len(comb): < 3 {
-            Ok(st(bom_buf = comb), [])
-        } else {
-            feed_chunk(st(bom_done = true, bom_buf = bytes.empty:), rest):
-        }
+        st.bom_done ? feed_chunk(st, chunk): :
+        bytes.len(comb): < 3 ? Ok(st(bom_buf = comb), []) :
+        feed_chunk(st(bom_done = true, bom_buf = bytes.empty:), rest):
     }
 
     def finish(st) {
@@ -104,15 +78,10 @@ def csv_parser {
         using feed_chunk(st(bom_done = true, bom_buf = bytes.empty:), st.bom_buf): -> pres
         using has_bom_tail ? pres.state : st -> fst
         using has_bom_tail ? pres.rows : [] -> frows
-        if has_bom_tail && !is(pres, Ok): {
-            pres
-        } else if fst.mode == 2 {
-            result.err("unclosed quoted field at EOF")
-        } else if fst.seen_any {
-            result.ok(list.push(frows, list.push(fst.cur_row, fst.cur_field):):)
-        } else {
-            result.ok(frows)
-        }
+        has_bom_tail && !is(pres, Ok): ? pres :
+        fst.mode == 2 ? result.err("unclosed quoted field at EOF") :
+        fst.seen_any ? result.ok(list.push(frows, list.push(fst.cur_row, fst.cur_field):):) :
+        result.ok(frows)
     }
 }
 
@@ -131,13 +100,9 @@ def csv_writer {
     def append_quoted(w, f, pos, n, acc) {
         using bytes.index_of(f, 0x22, pos): -> q
         using q > pos ? bytes.concat(acc, bytes.slice(f, pos, q):): : acc -> pre
-        if pos >= n {
-            acc
-        } else if q < 0 {
-            bytes.concat(acc, bytes.slice(f, pos, n):):
-        } else {
-            append_quoted(w, f, q + 1, n, bytes.concat(pre, w.dquote_bs):):
-        }
+        pos >= n ? acc :
+        q < 0 ? bytes.concat(acc, bytes.slice(f, pos, n):): :
+        append_quoted(w, f, q + 1, n, bytes.concat(pre, w.dquote_bs):):
     }
 
     def append_field(w, f, acc) {

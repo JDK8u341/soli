@@ -12,7 +12,8 @@ def list {
     ) {
         def lt_pivot(x) { x < pivot }
 
-        if list.len(xs): <= 1 { xs } else { concat(left:, [pivot], right:): }
+        list.len(xs): <= 1 ? xs  :
+        concat(left:, [pivot], right:): 
     }
 
     // Deduplicate elements while preserving first-occurrence order.
@@ -23,7 +24,8 @@ def list {
     ) {
         def neq_h(x) { x != h }
 
-        if list.is_empty(xs): { [] } else { concat([h], tail_uniq:): }
+        list.is_empty(xs): ? []  :
+        concat([h], tail_uniq:): 
     }
 
     // Flatten one level of nested lists.
@@ -31,13 +33,9 @@ def list {
         using list.uncons(xs): -> (h, t);
         using flatten(t)       -> rest;
     ) {
-        if list.is_empty(xs): {
-            []
-        } else if type_of(h): == "List" {
-            concat(h, rest:):
-        } else {
-            concat([h], rest:):
-        }
+        list.is_empty(xs): ? [] :
+        type_of(h): == "List" ? concat(h, rest:): :
+        concat([h], rest:):
     }
 
     // Insert `sep` between consecutive elements of `xs`.
@@ -45,18 +43,16 @@ def list {
         using list.uncons(xs):    -> (h, t);
         using intersperse(sep, t) -> rest;
     ) {
-        if list.len(xs): <= 1 { xs } else { concat([h, sep], rest:): }
+        list.len(xs): <= 1 ? xs  :
+        concat([h, sep], rest:): 
     }
 
     // Build an integer range [start, end) advancing by `step` (positive or negative).
     def range_step(start, end, step)(
         using range_step(start + step, end, step) -> rest;
     ) {
-        if step == 0 || (step > 0 && start >= end) || (step < 0 && start <= end) {
-            []
-        } else {
-            concat([start], rest:):
-        }
+        step == 0 || (step > 0 && start >= end) || (step < 0 && start <= end) ? [] :
+        concat([start], rest:):
     }
 
     // Pair each element with its 0-based index as (index, element) tuples.
@@ -67,7 +63,8 @@ def list {
             using list.uncons(ys): -> (h, t);
             using go(i + 1, t)     -> rest;
         ) {
-            if list.is_empty(ys): { [] } else { concat([(i, h)], rest:): }
+            list.is_empty(ys): ? []  :
+            concat([(i, h)], rest:): 
         }
 
         pairs:

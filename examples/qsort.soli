@@ -8,7 +8,8 @@ def qsort(arr) {
 
     def lt_pivot(x) { x < pivot }
 
-    if list.len(arr): <= 1 { arr } else { concat(left:, [pivot], right:): }
+    list.len(arr): <= 1 ? arr  :
+    concat(left:, [pivot], right:): 
 }
 
 def main {

@@ -1,6 +1,6 @@
 # Soli Language Specification (v0.4-pure)
 
-Soli is a pure lazy graph language with Dialogue I/O. The **seven keywords** are `import`, `def`, `memo`, `using`, `if`, `else`, and `entry`. The literals `true`, `false`, and `nil` are reserved. (`fn` and `new` are ordinary identifiers.)
+Soli is a pure lazy graph language with Dialogue I/O. The **five keywords** are `import`, `def`, `memo`, `using`, and `entry`. The literals `true`, `false`, and `nil` are reserved. (`fn`, `new`, `if`, and `else` are ordinary identifiers.)
 
 ## 1. Nodes, outputs and scope
 
@@ -39,20 +39,29 @@ body         = "{" { usingBinding | defDecl } [ expression ] "}"
 - Multiple sequential expressions or declarations after the trailing expression are invalid. Legacy `: { ... }` blocks are not supported.
 - The special receiver `self` denotes the current `def` node unless shadowed. A nested definition can escape as a blueprint and retain its lexical environment.
 - Default parameter expressions may reference outer lexical scopes or earlier parameters only; they cannot reference `self`, their own/later parameters, own `using` slots, or own nested `def`s.
-- `if cond { expr } else { expr }` and `cond ? expr : expr` evaluate only the chosen branch.
+- Right-associative ternary `cond ? expr : expr` is the sole conditional expression (evaluating only the chosen branch); multi-way chains, newlines before `?` / `:` (uniformly in both ternary expressions and `using` conditional targets), and parenthesized nesting are supported directly:
+  ```soli
+  score >= 90 ? "A" :
+  score >= 80 ? "B" :
+  score >= 70 ? "C" :
+  score >= 60 ? "D" :
+                "F"
+  ```
+- **Exact colon disambiguation (no whitespace/operand guessing)**: Inside the `then` branch of `? :`, `:` followed on the same line by `-` is the only grammatical overlap between postfix `expr:` (followed by binary `-`) and ternary delimiter `:` (followed by unary `-`). Whenever both parses are syntactically valid (e.g. `c?x:-F:-1`, `c?0:-F:-1`, `c ? x : -F: - 1`), the parser rejects the expression as ambiguous and requires explicit parentheses (such as `c ? x : -(F:) - 1` or `c ? (x:) - F : -1`). Unambiguous forms (`c?x:y`, `c ? F: : y`, `p?x:B(1):-1`, `a ? x:\n -F: - 1`) parse uniquely regardless of spacing.
 - `=` is used in parameter defaults, named arguments, and immutable copy-updates. There is no assignment.
 - **Zero methods & unified `.` access**: Soli has no method syntax (`x:m(...)`). Every member—parameter field, lazy `using` slot, nested `def`, or module primitive—is accessed with `.` (`rect.scale(2):`, `option.some(42)`, `list.len(xs):`, `bytes.slice(b, 0, 4):`). Postfix `:` is strictly 0-arg `__getvalue__` on a `Node` or `Def` blueprint (applying `:` to primitive values such as `Int`, `Str`, `List`, `Bytes`, `Tuple`, `Bool`, or `Nil` is an error) and may be chained (`B(1)::`).
 
 ### Binding and evaluation
 
 - `using expr -> target` wires a lazy dependency. It can appear in a definition header or body. The target is mandatory. The expression is evaluated on demand (call-by-need) and the slot shares its result.
-- **Exclusive Hit Checker for guarded targets**: Guarded targets support `using a -> cond ? b`, `using a -> cond ? b : c`, and multiple guarded rules for the same slot. Duplicate unconditional rules targeting the same slot are rejected statically. At runtime, when a slot is demanded, all candidate guards for that slot are evaluated:
-  - `0` matching guards: raises an uncreated-target runtime error.
-  - `1` matching guard: lazily evaluates only that single matched rule (order-independent).
-  - `>= 2` matching guards: raises an ambiguous multi-branch runtime error.
-- Cyclic lazy slots (including alias cycles `using b -> a; using a -> b`) and cyclic `self:` re-entry raise `CycleError` when demanded; unreferenced cycles remain lazy.
+- **Exclusive Hit Checker for guarded targets**: Guarded targets support `using a -> cond ? b`, `using a -> cond ? b : c` (including newlines before `?` and `:`), and multiple guarded rules for the same slot. Duplicate unconditional rules targeting the same slot are rejected statically. At runtime, when a slot is demanded, all candidate guards for that slot are evaluated with order-independent error priority:
+  - `>= 2` matching guards: raises an ambiguous multi-branch runtime error (takes priority over errors in other guards of the same slot).
+  - Else any guard evaluation error: propagates that error.
+  - Else `0` matching guards: raises an uncreated-target runtime error.
+  - Else `1` matching guard: lazily evaluates only that single matched rule (order-independent).
+- Cyclic lazy slots (including alias cycles `using b -> a; using a -> b`) and cyclic `:` re-entry on both user-defined and built-in nodes raise `CycleError` when demanded; unreferenced cycles remain lazy.
 - Constructing any node, list, or tuple forces parameter fields to weak head normal form. Passing `Fib(40)` as a field does not trigger `Fib(40):`. Local dependencies remain lazy. A bare parameterized definition such as `using Fib -> f` passes a blueprint without instantiation.
-- **Pure structural values**: All nodes are pure immutable values comparing structurally (`==` compares def identity, parent, and fields, with numeric `1 == 1.0`). Top-level zero-argument nodes are lazy singletons. Ordinary parameterized nodes are lightweight and garbage-collectible. `memo def` caches shared instances keyed by canonical arguments under a global parent or at the top level. Triggering `g:` on any retained node memoizes its `:` output on `g`.
+- **Pure structural values**: All nodes are pure immutable values comparing structurally (`==` compares def identity, parent, and fields, with numeric `1 == 1.0`). Top-level zero-argument nodes are lazy singletons. Ordinary parameterized nodes are lightweight and garbage-collectible. `memo def` caches shared instances keyed by def identity, lexical parent, and exact canonical arguments (keeping `Int` vs `Float` and `+0.0` vs `-0.0` distinct to preserve referential transparency). Triggering `g:` on any retained user or built-in node memoizes its `:` output on `g`.
 - Direct tail calls can reuse private transient execution storage. Nodes retained by the graph preserve their original parameter fields.
 - All I/O is described by data. The host trampoline recognizes only the canonical `std/host` command constructors returned by `entry` and resumes their continuations.
 

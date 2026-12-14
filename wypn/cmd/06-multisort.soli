@@ -1,5 +1,5 @@
 // Challenge #06: Pure Stable Multi-Key Comparator & Deduplication Sorter (`multisort`)
-// Idiomatic 7-keyword Pure Soli: `def` records + lazy `using` chains + pure `sortx` + `std/io`.
+// Idiomatic 5-keyword Pure Soli: `def` records + lazy `using` chains + pure `sortx` + `std/io`.
 import "../lib/coreio.soli"
 import "../lib/sortx.soli"
 
@@ -22,19 +22,14 @@ def multisort_pure {
 
     def scan_mods(bs, pos, n, sp, s) {
         using bytes.get(bs, pos): -> b
-        if pos >= n {
+        pos >= n ? (
             sp.num && sp.gen ? result.err("cannot combine n and g in -k {s}") : result.ok(sp)
-        } else if b == 0x6E {
-            scan_mods(bs, pos + 1, n, sp(has_mods = true, num = true), s):
-        } else if b == 0x67 {
-            scan_mods(bs, pos + 1, n, sp(has_mods = true, gen = true), s):
-        } else if b == 0x72 {
-            scan_mods(bs, pos + 1, n, sp(has_mods = true, rev = true), s):
-        } else if b == 0x66 {
-            scan_mods(bs, pos + 1, n, sp(has_mods = true, fold = true), s):
-        } else {
-            result.err("unknown -k modifier in {s}")
-        }
+        ) :
+        b == 0x6E ? scan_mods(bs, pos + 1, n, sp(has_mods = true, num = true), s): :
+        b == 0x67 ? scan_mods(bs, pos + 1, n, sp(has_mods = true, gen = true), s): :
+        b == 0x72 ? scan_mods(bs, pos + 1, n, sp(has_mods = true, rev = true), s): :
+        b == 0x66 ? scan_mods(bs, pos + 1, n, sp(has_mods = true, fold = true), s): :
+        result.err("unknown -k modifier in {s}")
     }
 
     def parse_key_spec(s) {
@@ -47,22 +42,17 @@ def multisort_pure {
         using scan_uint(bs, pos1 + 1, n, 0, false): -> ed
         using has_end ? tuple.get(ed, 0): : start_num -> end_num
         using has_end ? tuple.get(ed, 1): : pos1 -> pos2
-        if n == 0 {
-            result.err("empty -k spec")
-        } else if !tuple.get(st, 2): || start_num <= 0 {
-            result.err("invalid -k start field in {s}")
-        } else if has_end && (!tuple.get(ed, 2): || tuple.get(ed, 0): < start_num) {
-            result.err("invalid -k end field in {s}")
-        } else {
-            scan_mods(bs, pos2, n, KeySpec(start = start_num, end = end_num), s):
-        }
+        n == 0 ? result.err("empty -k spec") :
+        !tuple.get(st, 2): || start_num <= 0 ? result.err("invalid -k start field in {s}") :
+        has_end && (!tuple.get(ed, 2): || tuple.get(ed, 0): < start_num) ? result.err("invalid -k end field in {s}") :
+        scan_mods(bs, pos2, n, KeySpec(start = start_num, end = end_num), s):
     }
 
     def has_upper(bs, i, n) {
         using bytes.get(bs, i): -> b
-        if i >= n { false }
-        else if b >= 0x41 && b <= 0x5A { true }
-        else { has_upper(bs, i + 1, n): }
+        i >= n ? false :
+        b >= 0x41 && b <= 0x5A ? true :
+        has_upper(bs, i + 1, n):
     }
 
     def fold_loop(bs, i, n, out) {
@@ -78,23 +68,17 @@ def multisort_pure {
     def convert_key(raw, is_num, is_gen, is_fold) {
         using parse_int(raw): -> ri
         using parse_float(raw): -> rf
-        if is_num {
+        is_num ? (
             is(ri, result.ok): ? ri.value : 0
-        } else if is_gen {
-            if !is(rf, result.ok): {
-                (1, 0.0)
-            } else if float.is_nan(rf.value): {
-                (0, 0.0)
-            } else if rf.value == 0.0 {
-                (1, 0.0)
-            } else {
-                (1, rf.value)
-            }
-        } else if is_fold {
-            multisort_pure.fold_ascii(raw):
-        } else {
-            raw
-        }
+        ) :
+        is_gen ? (
+            !is(rf, result.ok): ? (1, 0.0) :
+            float.is_nan(rf.value): ? (0, 0.0) :
+            rf.value == 0.0 ? (1, 0.0) :
+            (1, rf.value)
+        ) :
+        is_fold ? multisort_pure.fold_ascii(raw): :
+        raw
     }
 
     def skip_ws(line, pos, n) {
@@ -155,25 +139,21 @@ def multisort_pure {
 
     def extract_row_key(line, need_split, has_sep, sep_byte, join_byte, specs, nkeys, sp0, sp1) {
         using need_split ? multisort_pure.split_fields(line, has_sep, sep_byte): : [] -> fields
-        if nkeys == 1 {
-            extract_single_key(line, join_byte, sp0, fields):
-        } else if nkeys == 2 {
-            (extract_single_key(line, join_byte, sp0, fields):, extract_single_key(line, join_byte, sp1, fields):)
-        } else {
-            extract_n_keys(line, join_byte, specs, 0, nkeys, fields, []):
-        }
+        nkeys == 1 ? extract_single_key(line, join_byte, sp0, fields): :
+        nkeys == 2 ? (extract_single_key(line, join_byte, sp0, fields):, extract_single_key(line, join_byte, sp1, fields):) :
+        extract_n_keys(line, join_byte, specs, 0, nkeys, fields, []):
     }
 
     def parse_short_flags(fb, fi, flen, a, cfg) {
         using bytes.get(fb, fi): -> ch
-        if fi >= flen { result.ok(cfg) }
-        else if ch == 0x6E { parse_short_flags(fb, fi + 1, flen, a, cfg(g_num = true)): }
-        else if ch == 0x67 { parse_short_flags(fb, fi + 1, flen, a, cfg(g_gen = true)): }
-        else if ch == 0x72 { parse_short_flags(fb, fi + 1, flen, a, cfg(g_rev = true)): }
-        else if ch == 0x66 { parse_short_flags(fb, fi + 1, flen, a, cfg(g_fold = true)): }
-        else if ch == 0x75 { parse_short_flags(fb, fi + 1, flen, a, cfg(opt_uniq = true)): }
-        else if ch == 0x63 { parse_short_flags(fb, fi + 1, flen, a, cfg(opt_check = true)): }
-        else { result.err("unknown flag: {a}") }
+        fi >= flen ? result.ok(cfg) :
+        ch == 0x6E ? parse_short_flags(fb, fi + 1, flen, a, cfg(g_num = true)): :
+        ch == 0x67 ? parse_short_flags(fb, fi + 1, flen, a, cfg(g_gen = true)): :
+        ch == 0x72 ? parse_short_flags(fb, fi + 1, flen, a, cfg(g_rev = true)): :
+        ch == 0x66 ? parse_short_flags(fb, fi + 1, flen, a, cfg(g_fold = true)): :
+        ch == 0x75 ? parse_short_flags(fb, fi + 1, flen, a, cfg(opt_uniq = true)): :
+        ch == 0x63 ? parse_short_flags(fb, fi + 1, flen, a, cfg(opt_check = true)): :
+        result.err("unknown flag: {a}")
     }
 
     def parse_cli(args, argc, ai, cfg) {
@@ -185,37 +165,36 @@ def multisort_pure {
         using bytes.from_str(a): -> fb
         using parse_short_flags(fb, 1, bytes.len(fb):, a, cfg): -> sres
 
-        if ai >= argc {
+        ai >= argc ? (
             cfg.g_num && cfg.g_gen ? result.err("cannot specify both -n and -g") : result.ok(cfg)
-        } else if a == "-t" {
-            if !has_next { result.err("-t requires a single-byte separator") }
-            else if bytes.len(sep_bs): != 1 { result.err("-t separator must be exactly 1 byte") }
-            else { parse_cli(args, argc, ai + 2, cfg(has_sep = true, sep_byte = bytes.get(sep_bs, 0):)): }
-        } else if a == "-k" {
-            if !has_next { result.err("-k requires a key spec") }
-            else if !is(sp, result.ok): { sp }
-            else { parse_cli(args, argc, ai + 2, cfg(raw_specs = list.push(cfg.raw_specs, sp.value):)): }
-        } else if str.starts_with(a, "-t"): && str.len(a): > 2 {
+        ) :
+        a == "-t" ? (
+            !has_next ? result.err("-t requires a single-byte separator") :
+            bytes.len(sep_bs): != 1 ? result.err("-t separator must be exactly 1 byte") :
+            parse_cli(args, argc, ai + 2, cfg(has_sep = true, sep_byte = bytes.get(sep_bs, 0):)):
+        ) :
+        a == "-k" ? (
+            !has_next ? result.err("-k requires a key spec") :
+            !is(sp, result.ok): ? sp :
+            parse_cli(args, argc, ai + 2, cfg(raw_specs = list.push(cfg.raw_specs, sp.value):)):
+        ) :
+        str.starts_with(a, "-t"): && str.len(a): > 2 ? (
             bytes.len(sep_bs): != 1
                 ? result.err("-t separator must be exactly 1 byte")
                 : parse_cli(args, argc, ai + 1, cfg(has_sep = true, sep_byte = bytes.get(sep_bs, 0):)):
-        } else if str.starts_with(a, "-k"): && str.len(a): > 2 {
+        ) :
+        str.starts_with(a, "-k"): && str.len(a): > 2 ? (
             !is(sp, result.ok):
                 ? sp
                 : parse_cli(args, argc, ai + 1, cfg(raw_specs = list.push(cfg.raw_specs, sp.value):)):
-        } else if a != "-" && str.starts_with(a, "-"): {
-            if bytes.len(fb): < 2 || bytes.get(fb, 1): == 0x2D {
-                result.err("unknown flag: {a}")
-            } else if !is(sres, result.ok): {
-                sres
-            } else {
-                parse_cli(args, argc, ai + 1, sres.value):
-            }
-        } else if cfg.has_file {
-            result.err("at most one input file may be specified")
-        } else {
-            parse_cli(args, argc, ai + 1, cfg(has_file = true, file_arg = a)):
-        }
+        ) :
+        a != "-" && str.starts_with(a, "-"): ? (
+            bytes.len(fb): < 2 || bytes.get(fb, 1): == 0x2D ? result.err("unknown flag: {a}") :
+            !is(sres, result.ok): ? sres :
+            parse_cli(args, argc, ai + 1, sres.value):
+        ) :
+        cfg.has_file ? result.err("at most one input file may be specified") :
+        parse_cli(args, argc, ai + 1, cfg(has_file = true, file_arg = a)):
     }
 
     def resolve_specs(raw_specs, si, n, cfg, specs, dirs) {

@@ -124,7 +124,7 @@ def sub_op(a, b) { a - b }
 def prepend_op(el, acc) { concat([el], acc): }
 def neg(x) { -x }
 def str_len(s) { len(s): }
-def mod2_label(x) { if x % 2 == 0 { "even" } else { "odd" } }
+def mod2_label(x) { x % 2 == 0 ? "even" : "odd" }
 def Item(k, id)
 def item_key(r) { r.k }
 
@@ -597,7 +597,7 @@ def seq_mod {
     def take_n(k, s)(
         using take_n(k - 1, s.tail) -> rest;
     ) {
-        if k <= 0 { [] } else { concat([s.head], rest:): }
+        k <= 0 ? [] : concat([s.head], rest:):
     }
 }
 
@@ -682,14 +682,14 @@ func TestSelfNamedUsingCallBinding(t *testing.T) {
 def sum_down(n)(
     using sum_down(n - 1) -> sum_down;
 ) {
-    if n <= 0 { 0 } else { n + sum_down: }
+    n <= 0 ? 0 : n + sum_down:
 }
 
 def mod {
     def nested_sum(n)(
         using nested_sum(n - 1) -> nested_sum;
     ) {
-        if n <= 0 { 0 } else { n + nested_sum: }
+        n <= 0 ? 0 : n + nested_sum:
     }
 }
 

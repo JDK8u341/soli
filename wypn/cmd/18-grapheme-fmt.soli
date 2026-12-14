@@ -39,43 +39,37 @@ def gfmt_cli {
             using strip_eq(a, "--ellipsis="): -> eq_e
             using strip_eq(a, "--delim="): -> eq_d
             using strip_eq(a, "--pad="): -> eq_p
-            if i >= n {
-                if (mode == 2 || mode == 3) && !has_cols {
-                    result.err("{sub} requires --cols <W>")
-                } else {
-                    result.ok((mode, cols, ell_bs, delim_b, pad, file_path))
-                }
-            } else if a == "--cols" && (mode == 2 || mode == 3) {
+            i >= n ? (
+                (mode == 2 || mode == 3) && !has_cols ? result.err("{sub} requires --cols <W>") :
+                result.ok((mode, cols, ell_bs, delim_b, pad, file_path))
+            ) :
+            a == "--cols" && (mode == 2 || mode == 3) ? (
                 i + 1 >= n
                     ? result.err("--cols requires a value")
                     : set_cols(i + 2, list.get(args, i + 1):, ell_bs, delim_b, pad, file_path, has_file):
-            } else if is(eq_c, result.ok): && (mode == 2 || mode == 3) {
-                set_cols(i + 1, eq_c.value, ell_bs, delim_b, pad, file_path, has_file):
-            } else if a == "--ellipsis" && mode == 3 {
+            ) :
+            is(eq_c, result.ok): && (mode == 2 || mode == 3) ? set_cols(i + 1, eq_c.value, ell_bs, delim_b, pad, file_path, has_file): :
+            a == "--ellipsis" && mode == 3 ? (
                 i + 1 >= n
                     ? result.err("--ellipsis requires a value")
                     : set_ell(i + 2, cols, has_cols, list.get(args, i + 1):, delim_b, pad, file_path, has_file):
-            } else if is(eq_e, result.ok): && mode == 3 {
-                set_ell(i + 1, cols, has_cols, eq_e.value, delim_b, pad, file_path, has_file):
-            } else if a == "--delim" && mode == 4 {
+            ) :
+            is(eq_e, result.ok): && mode == 3 ? set_ell(i + 1, cols, has_cols, eq_e.value, delim_b, pad, file_path, has_file): :
+            a == "--delim" && mode == 4 ? (
                 i + 1 >= n
                     ? result.err("--delim requires a value")
                     : set_delim(i + 2, cols, has_cols, ell_bs, list.get(args, i + 1):, pad, file_path, has_file):
-            } else if is(eq_d, result.ok): && mode == 4 {
-                set_delim(i + 1, cols, has_cols, ell_bs, eq_d.value, pad, file_path, has_file):
-            } else if a == "--pad" && mode == 4 {
+            ) :
+            is(eq_d, result.ok): && mode == 4 ? set_delim(i + 1, cols, has_cols, ell_bs, eq_d.value, pad, file_path, has_file): :
+            a == "--pad" && mode == 4 ? (
                 i + 1 >= n
                     ? result.err("--pad requires a value")
                     : set_pad(i + 2, cols, has_cols, ell_bs, delim_b, list.get(args, i + 1):, file_path, has_file):
-            } else if is(eq_p, result.ok): && mode == 4 {
-                set_pad(i + 1, cols, has_cols, ell_bs, delim_b, eq_p.value, file_path, has_file):
-            } else if a != "-" && bytes.starts_with(bytes.from_str(a):, "-"): {
-                result.err("unknown option: {a}")
-            } else if has_file {
-                result.err("unexpected extra positional argument: {a}")
-            } else {
-                loop(i + 1, cols, has_cols, ell_bs, delim_b, pad, a, true):
-            }
+            ) :
+            is(eq_p, result.ok): && mode == 4 ? set_pad(i + 1, cols, has_cols, ell_bs, delim_b, eq_p.value, file_path, has_file): :
+            a != "-" && bytes.starts_with(bytes.from_str(a):, "-"): ? result.err("unknown option: {a}") :
+            has_file ? result.err("unexpected extra positional argument: {a}") :
+            loop(i + 1, cols, has_cols, ell_bs, delim_b, pad, a, true):
         }
 
         def set_cols(next_i, raw, ell_bs, delim_b, pad, file_path, has_file) {
@@ -102,13 +96,9 @@ def gfmt_cli {
             !is(r, result.ok): ? r : loop(next_i, cols, has_cols, ell_bs, delim_b, r.value, file_path, has_file):
         }
 
-        if n == 0 {
-            result.err("usage: grapheme-fmt <segment|width|wrap|truncate|table> [FLAGS] [FILE]")
-        } else if mode < 0 {
-            result.err("unknown subcommand: {sub}")
-        } else {
-            loop(1, 0, false, def_ell, 0x09, 2, "-", false):
-        }
+        n == 0 ? result.err("usage: grapheme-fmt <segment|width|wrap|truncate|table> [FLAGS] [FILE]") :
+        mode < 0 ? result.err("unknown subcommand: {sub}") :
+        loop(1, 0, false, def_ell, 0x09, 2, "-", false):
     }
 
     // --- Subcommand: segment ---
@@ -143,15 +133,10 @@ def gfmt_cli {
         def process_line(raw_line, out) {
             using strip_cr(raw_line): -> line
             using unicodex.line_metrics(line): -> m
-            if !bytes.is_valid_utf8(line): {
-                result.err("invalid UTF-8 input")
-            } else if mode == 1 {
-                result.ok(bytes.concat(out, "{tuple.get(m, 0):}\t{tuple.get(m, 1):}\t{tuple.get(m, 2):}\t{bytes.len(line):}\n"):)
-            } else if mode == 2 {
-                result.ok(bytes.concat(out, unicodex.wrap_line(line, cols):):)
-            } else {
-                result.ok(bytes.push_byte(bytes.concat(out, unicodex.truncate_line(line, cols, ell_bs, ell_w):):, 0x0A):)
-            }
+            !bytes.is_valid_utf8(line): ? result.err("invalid UTF-8 input") :
+            mode == 1 ? result.ok(bytes.concat(out, "{tuple.get(m, 0):}\t{tuple.get(m, 1):}\t{tuple.get(m, 2):}\t{bytes.len(line):}\n"):) :
+            mode == 2 ? result.ok(bytes.concat(out, unicodex.wrap_line(line, cols):):) :
+            result.ok(bytes.push_byte(bytes.concat(out, unicodex.truncate_line(line, cols, ell_bs, ell_w):):, 0x0A):)
         }
 
         def on_chunk(carry, chunk) {
@@ -161,28 +146,22 @@ def gfmt_cli {
                 using bytes.slice(chunk, pos, nl >= 0 ? nl : n): -> seg
                 using bytes.is_empty(cur_carry): ? seg : bytes.concat(cur_carry, seg): -> line
                 using nl >= 0 ? process_line(line, out): : result.ok(out) -> pr
-                if pos >= n {
-                    io.write(out, cur_carry)
-                } else if nl >= 0 {
+                pos >= n ? io.write(out, cur_carry) :
+                nl >= 0 ? (
                     !is(pr, result.ok):
                         ? io.err(1, "grapheme-fmt: {pr.error}\n")
                         : scan(nl + 1, bytes.empty:, pr.value):
-                } else {
-                    io.write(out, line)
-                }
+                ) :
+                io.write(out, line)
             }
             scan(0, carry, bytes.empty:):
         }
 
         def on_eof(carry) {
             using process_line(carry, bytes.empty:): -> pr
-            if bytes.is_empty(carry): {
-                host.flush(host.done())
-            } else if !is(pr, result.ok): {
-                io.fail(1, "grapheme-fmt: {pr.error}\n"):
-            } else {
-                host.write_stdout(pr.value, host.flush(host.done()))
-            }
+            bytes.is_empty(carry): ? host.flush(host.done()) :
+            !is(pr, result.ok): ? io.fail(1, "grapheme-fmt: {pr.error}\n"): :
+            host.write_stdout(pr.value, host.flush(host.done()))
         }
 
         def on_open_err(msg) {
@@ -210,15 +189,10 @@ def gfmt_cli {
     def update_max_widths(maxw, widths, i, n) {
         using list.get(widths, i): -> w
         using list.len(maxw): -> mn
-        if i >= n {
-            maxw
-        } else if i >= mn {
-            update_max_widths(list.push(maxw, w):, widths, i + 1, n):
-        } else if w > list.get(maxw, i): {
-            update_max_widths(list.set(maxw, i, w):, widths, i + 1, n):
-        } else {
-            update_max_widths(maxw, widths, i + 1, n):
-        }
+        i >= n ? maxw :
+        i >= mn ? update_max_widths(list.push(maxw, w):, widths, i + 1, n): :
+        w > list.get(maxw, i): ? update_max_widths(list.set(maxw, i, w):, widths, i + 1, n): :
+        update_max_widths(maxw, widths, i + 1, n):
     }
 
     def run_table(data, delim_b, pad) {
@@ -232,44 +206,30 @@ def gfmt_cli {
             using tuple.first(cw): -> cells
             using tuple.second(cw): -> widths
             using update_max_widths(maxw, widths, 0, list.len(widths):): -> maxw2
-            if pos >= n {
-                (rows, maxw)
-            } else {
-                parse_rows(nl < 0 ? n : nl + 1, list.push(rows, (cells, widths)):, maxw2):
-            }
+            pos >= n ? (rows, maxw) :
+            parse_rows(nl < 0 ? n : nl + 1, list.push(rows, (cells, widths)):, maxw2):
         }
 
         def render_row(cells, widths, maxw, i, cn, out) {
             using list.get(cells, i): -> cell
             using list.get(widths, i): -> cw
             using list.get(maxw, i): - cw + pad -> sp
-            if i >= cn {
-                bytes.push_byte(out, 0x0A):
-            } else if i + 1 == cn {
-                render_row(cells, widths, maxw, i + 1, cn, bytes.concat(out, cell):):
-            } else {
-                render_row(cells, widths, maxw, i + 1, cn, bytes.concat(out, cell, bytes.repeat(0x20, sp):):):
-            }
+            i >= cn ? bytes.push_byte(out, 0x0A): :
+            i + 1 == cn ? render_row(cells, widths, maxw, i + 1, cn, bytes.concat(out, cell):): :
+            render_row(cells, widths, maxw, i + 1, cn, bytes.concat(out, cell, bytes.repeat(0x20, sp):):):
         }
 
         def render_rows(rows, maxw, i, rn, out) {
             using list.get(rows, i): -> r
             using tuple.first(r): -> cells
-            if i >= rn {
-                out
-            } else {
-                render_rows(rows, maxw, i + 1, rn, render_row(cells, tuple.second(r):, maxw, 0, list.len(cells):, out):):
-            }
+            i >= rn ? out :
+            render_rows(rows, maxw, i + 1, rn, render_row(cells, tuple.second(r):, maxw, 0, list.len(cells):, out):):
         }
 
         using parse_rows(0, [], []): -> pr
-        if !bytes.is_valid_utf8(data): {
-            result.err("invalid UTF-8 input")
-        } else if n == 0 {
-            result.ok(bytes.empty:)
-        } else {
-            result.ok(render_rows(tuple.first(pr):, tuple.second(pr):, 0, list.len(tuple.first(pr):):, bytes.empty:):)
-        }
+        !bytes.is_valid_utf8(data): ? result.err("invalid UTF-8 input") :
+        n == 0 ? result.ok(bytes.empty:) :
+        result.ok(render_rows(tuple.first(pr):, tuple.second(pr):, 0, list.len(tuple.first(pr):):, bytes.empty:):)
     }
 
     def read_all_and_run(path, on_data) {
@@ -295,29 +255,19 @@ def gfmt_cli {
 
         def on_full_data(data) {
             using mode == 0 ? run_segment(data): : run_table(data, delim_b, pad): -> res
-            if !is(res, result.ok): {
-                io.fail(1, "grapheme-fmt: {res.error}\n"):
-            } else if bytes.is_empty(res.value): {
-                host.flush(host.done())
-            } else {
-                host.write_stdout(res.value, host.flush(host.done()))
-            }
+            !is(res, result.ok): ? io.fail(1, "grapheme-fmt: {res.error}\n"): :
+            bytes.is_empty(res.value): ? host.flush(host.done()) :
+            host.write_stdout(res.value, host.flush(host.done()))
         }
 
-        if mode == 1 || mode == 2 || mode == 3 {
-            run_streaming_lines(path, mode, cols, ell_bs):
-        } else {
-            read_all_and_run(path, on_full_data):
-        }
+        mode == 1 || mode == 2 || mode == 3 ? run_streaming_lines(path, mode, cols, ell_bs): :
+        read_all_and_run(path, on_full_data):
     }
 
     def on_args(args) {
         using parse_args(args): -> pr
-        if !is(pr, result.ok): {
-            io.fail(2, "grapheme-fmt: {pr.error}\n"):
-        } else {
-            run_parsed(pr.value):
-        }
+        !is(pr, result.ok): ? io.fail(2, "grapheme-fmt: {pr.error}\n"): :
+        run_parsed(pr.value):
     }
 
     def main {

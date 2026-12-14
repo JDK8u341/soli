@@ -1,5 +1,5 @@
 // Challenge #15: JSON Schema Draft 2020-12 Core Validator (`json-schema`)
-// Idiomatic 7-keyword Pure Soli: explicit-stack iterative validator + `jsonx` + `jsonptr` + `std/io`.
+// Idiomatic 5-keyword Pure Soli: explicit-stack iterative validator + `jsonx` + `jsonptr` + `std/io`.
 import "../lib/coreio.soli"
 import "../lib/jsonx.soli"
 import "../lib/jsonptr.soli"
@@ -14,26 +14,26 @@ def jschema {
     }
 
     def list_has_str(xs, i, n, want) {
-        if i >= n { false }
-        else if list.get(xs, i): == want { true }
-        else { list_has_str(xs, i + 1, n, want): }
+        i >= n ? false :
+        list.get(xs, i): == want ? true :
+        list_has_str(xs, i + 1, n, want):
     }
 
     def matches_single_type(inst, t) {
-        if t == "null" { jsonx.is_null(inst): }
-        else if t == "boolean" { jsonx.is_bool(inst): }
-        else if t == "string" { jsonx.is_str(inst): }
-        else if t == "array" { jsonx.is_arr(inst): }
-        else if t == "object" { jsonx.is_obj(inst): }
-        else if t == "number" { jsonx.is_num(inst): }
-        else if t == "integer" { jsonx.is_num(inst): && jsonx.num_is_int(inst): }
-        else { false }
+        t == "null" ? jsonx.is_null(inst): :
+        t == "boolean" ? jsonx.is_bool(inst): :
+        t == "string" ? jsonx.is_str(inst): :
+        t == "array" ? jsonx.is_arr(inst): :
+        t == "object" ? jsonx.is_obj(inst): :
+        t == "number" ? jsonx.is_num(inst): :
+        t == "integer" ? jsonx.is_num(inst): && jsonx.num_is_int(inst): :
+        false
     }
 
     def matches_type_arr(inst, arr, i, n) {
-        if i >= n { false }
-        else if matches_single_type(inst, list.get(arr, i):): { true }
-        else { matches_type_arr(inst, arr, i + 1, n): }
+        i >= n ? false :
+        matches_single_type(inst, list.get(arr, i):): ? true :
+        matches_type_arr(inst, arr, i + 1, n):
     }
 
     def matches_type(inst, type_val) {
@@ -43,9 +43,9 @@ def jschema {
     }
 
     def enum_contains(arr, i, n, inst) {
-        if i >= n { false }
-        else if jsonx.deep_equal(list.get(arr, i):, inst): { true }
-        else { enum_contains(arr, i + 1, n, inst): }
+        i >= n ? false :
+        jsonx.deep_equal(list.get(arr, i):, inst): ? true :
+        enum_contains(arr, i + 1, n, inst):
     }
 
     // Exact decimal multipleOf (avoids binary FP error like 0.3 / 0.1), with float fallback for huge ints.
@@ -71,37 +71,26 @@ def jschema {
         using jsonx.num_to_float(mult_raw): -> fm
         using fi.value / fm.value -> q
         using float.abs(q - to_float(float.round(q):):): -> rem
-        if s2 <= 0 {
-            false
-        } else if s1 == 0 {
-            true
-        } else if bytes.len(d1): + sh1 <= 18 && bytes.len(d2): + sh2 <= 18 && is(pi1, result.ok): && is(pi2, result.ok): {
-            (pi1.value * pow10_i64(sh1, 1):) % (pi2.value * pow10_i64(sh2, 1):) == 0
-        } else if is(fi, result.ok): && is(fm, result.ok): && fm.value > 0.0 {
-            rem <= 0.000000001
-        } else {
-            false
-        }
+        s2 <= 0 ? false :
+        s1 == 0 ? true :
+        bytes.len(d1): + sh1 <= 18 && bytes.len(d2): + sh2 <= 18 && is(pi1, result.ok): && is(pi2, result.ok): ? (pi1.value * pow10_i64(sh1, 1):) % (pi2.value * pow10_i64(sh2, 1):) == 0 :
+        is(fi, result.ok): && is(fm, result.ok): && fm.value > 0.0 ? rem <= 0.000000001 :
+        false
     }
 
     def check_unique_linear(arr, i, j, n) {
-        if i >= n { true }
-        else if j >= n { check_unique_linear(arr, i + 1, i + 2, n): }
-        else if jsonx.deep_equal(list.get(arr, i):, list.get(arr, j):): { false }
-        else { check_unique_linear(arr, i, j + 1, n): }
+        i >= n ? true :
+        j >= n ? check_unique_linear(arr, i + 1, i + 2, n): :
+        jsonx.deep_equal(list.get(arr, i):, list.get(arr, j):): ? false :
+        check_unique_linear(arr, i, j + 1, n):
     }
 
     def check_unique_hash(arr, i, n, seen) {
         using jsonx.to_canonical(list.get(arr, i):): -> cr
-        if i >= n {
-            true
-        } else if !is(cr, result.ok): {
-            check_unique_linear(arr, 0, 1, n):
-        } else if !is_nil(mapx.get(seen, cr.value):): {
-            false
-        } else {
-            check_unique_hash(arr, i + 1, n, mapx.put(seen, cr.value, true):):
-        }
+        i >= n ? true :
+        !is(cr, result.ok): ? check_unique_linear(arr, 0, 1, n): :
+        !is_nil(mapx.get(seen, cr.value):): ? false :
+        check_unique_hash(arr, i + 1, n, mapx.put(seen, cr.value, true):):
     }
 
     def check_unique(arr) {
@@ -112,38 +101,26 @@ def jschema {
     // Check required & dependentRequired
     def check_required_loop(req_arr, i, n, inst, sptr, iptr, errs) {
         using list.get(req_arr, i): -> rk
-        if i >= n {
-            errs
-        } else if !jsonx.obj_has(inst, rk): {
-            check_required_loop(req_arr, i + 1, n, inst, sptr, iptr, list.push(errs, ValErr(iptr, "{sptr}/required", "required", "missing required property '{rk}'")):):
-        } else {
-            check_required_loop(req_arr, i + 1, n, inst, sptr, iptr, errs):
-        }
+        i >= n ? errs :
+        !jsonx.obj_has(inst, rk): ? check_required_loop(req_arr, i + 1, n, inst, sptr, iptr, list.push(errs, ValErr(iptr, "{sptr}/required", "required", "missing required property '{rk}'")):): :
+        check_required_loop(req_arr, i + 1, n, inst, sptr, iptr, errs):
     }
 
     def check_dep_list(deps, i, n, owner_k, inst, sptr, iptr, errs) {
         using list.get(deps, i): -> dk
         using jsonptr.escape_token(owner_k): -> ek
-        if i >= n {
-            errs
-        } else if !jsonx.obj_has(inst, dk): {
-            check_dep_list(deps, i + 1, n, owner_k, inst, sptr, iptr, list.push(errs, ValErr(iptr, "{sptr}/dependentRequired/{ek}", "dependentRequired", "property '{owner_k}' requires '{dk}'")):):
-        } else {
-            check_dep_list(deps, i + 1, n, owner_k, inst, sptr, iptr, errs):
-        }
+        i >= n ? errs :
+        !jsonx.obj_has(inst, dk): ? check_dep_list(deps, i + 1, n, owner_k, inst, sptr, iptr, list.push(errs, ValErr(iptr, "{sptr}/dependentRequired/{ek}", "dependentRequired", "property '{owner_k}' requires '{dk}'")):): :
+        check_dep_list(deps, i + 1, n, owner_k, inst, sptr, iptr, errs):
     }
 
     def check_dep_req(pairs, i, n, inst, sptr, iptr, errs) {
         using list.get(pairs, i): -> p
         using tuple.first(p): -> k
         using tuple.second(p): -> dep_arr
-        if i >= n {
-            errs
-        } else if jsonx.obj_has(inst, k): && jsonx.is_arr(dep_arr): {
-            check_dep_req(pairs, i + 1, n, inst, sptr, iptr, check_dep_list(dep_arr, 0, list.len(dep_arr):, k, inst, sptr, iptr, errs):):
-        } else {
-            check_dep_req(pairs, i + 1, n, inst, sptr, iptr, errs):
-        }
+        i >= n ? errs :
+        jsonx.obj_has(inst, k): && jsonx.is_arr(dep_arr): ? check_dep_req(pairs, i + 1, n, inst, sptr, iptr, check_dep_list(dep_arr, 0, list.len(dep_arr):, k, inst, sptr, iptr, errs):): :
+        check_dep_req(pairs, i + 1, n, inst, sptr, iptr, errs):
     }
 
     // Push child validation tasks onto worklist stack
@@ -170,13 +147,9 @@ def jschema {
         using tuple.first(p): -> pk
         using jsonx.obj_lookup(inst, pk): -> lu
         using jsonptr.escape_token(pk): -> epk
-        if i >= n {
-            work
-        } else if tuple.first(lu): {
-            push_properties(ppairs, i + 1, n, inst, sptr, iptr, list.push(work, ValTask(tuple.second(p):, tuple.second(lu):, "{sptr}/properties/{epk}", "{iptr}/{epk}", [])):):
-        } else {
-            push_properties(ppairs, i + 1, n, inst, sptr, iptr, work):
-        }
+        i >= n ? work :
+        tuple.first(lu): ? push_properties(ppairs, i + 1, n, inst, sptr, iptr, list.push(work, ValTask(tuple.second(p):, tuple.second(lu):, "{sptr}/properties/{epk}", "{iptr}/{epk}", [])):): :
+        push_properties(ppairs, i + 1, n, inst, sptr, iptr, work):
     }
 
     def push_additional_props(ipairs, i, n, props_obj, add_s, sptr, iptr, work, errs) {
@@ -185,40 +158,29 @@ def jschema {
         using tuple.second(p): -> iv
         using jsonptr.escape_token(ik): -> eik
         using !is_nil(props_obj): && jsonx.obj_has(props_obj, ik): -> covered
-        if i >= n {
-            (work, errs)
-        } else if covered {
-            push_additional_props(ipairs, i + 1, n, props_obj, add_s, sptr, iptr, work, errs):
-        } else if jsonx.is_bool(add_s): {
+        i >= n ? (work, errs) :
+        covered ? push_additional_props(ipairs, i + 1, n, props_obj, add_s, sptr, iptr, work, errs): :
+        jsonx.is_bool(add_s): ? (
             add_s
                 ? push_additional_props(ipairs, i + 1, n, props_obj, add_s, sptr, iptr, work, errs):
                 : push_additional_props(ipairs, i + 1, n, props_obj, add_s, sptr, iptr, work, list.push(errs, ValErr("{iptr}/{eik}", "{sptr}/additionalProperties", "additionalProperties", "additional property '{ik}' not allowed")):):
-        } else {
-            push_additional_props(ipairs, i + 1, n, props_obj, add_s, sptr, iptr, list.push(work, ValTask(add_s, iv, "{sptr}/additionalProperties", "{iptr}/{eik}", [])):, errs):
-        }
+        ) :
+        push_additional_props(ipairs, i + 1, n, props_obj, add_s, sptr, iptr, list.push(work, ValTask(add_s, iv, "{sptr}/additionalProperties", "{iptr}/{eik}", [])):, errs):
     }
 
     // Speculative branch counter (for anyOf / oneOf / not / if / contains)
     def count_passing_branches(root_schema, branches, i, n, inst, sptr_pfx, iptr, refs, passed) {
         using run_worklist(root_schema, [ValTask(list.get(branches, i):, inst, "{sptr_pfx}/{i}", iptr, refs)], []): -> br
-        if i >= n {
-            result.ok(passed)
-        } else if !is(br, result.ok): {
-            br
-        } else {
-            count_passing_branches(root_schema, branches, i + 1, n, inst, sptr_pfx, iptr, refs, list.is_empty(br.value): ? passed + 1 : passed):
-        }
+        i >= n ? result.ok(passed) :
+        !is(br, result.ok): ? br :
+        count_passing_branches(root_schema, branches, i + 1, n, inst, sptr_pfx, iptr, refs, list.is_empty(br.value): ? passed + 1 : passed):
     }
 
     def count_contains(root_schema, cschema, arr, i, n, sptr, iptr, passed) {
         using run_worklist(root_schema, [ValTask(cschema, list.get(arr, i):, "{sptr}/contains", "{iptr}/{i}", [])], []): -> br
-        if i >= n {
-            result.ok(passed)
-        } else if !is(br, result.ok): {
-            br
-        } else {
-            count_contains(root_schema, cschema, arr, i + 1, n, sptr, iptr, list.is_empty(br.value): ? passed + 1 : passed):
-        }
+        i >= n ? result.ok(passed) :
+        !is(br, result.ok): ? br :
+        count_contains(root_schema, cschema, arr, i + 1, n, sptr, iptr, list.is_empty(br.value): ? passed + 1 : passed):
     }
 
     // Evaluate all local scalar/string/array/object/combinator keywords of an object schema.
@@ -305,15 +267,10 @@ def jschema {
         using tuple.first(maxc_lu): && jsonx.is_num(tuple.second(maxc_lu):): && is(pmaxc, result.ok): && cr.value > pmaxc.value
             ? list.push(e4, ValErr(iptr, "{sptr}/maxContains", "maxContains", "array contains more matching items than maxContains")):
             : e4 -> e5
-        if !jsonx.is_arr(inst): {
-            result.ok((work, errs))
-        } else if !tuple.first(cont_lu): {
-            result.ok((w2, e3))
-        } else if !is(cr, result.ok): {
-            cr
-        } else {
-            result.ok((w2, e5))
-        }
+        !jsonx.is_arr(inst): ? result.ok((work, errs)) :
+        !tuple.first(cont_lu): ? result.ok((w2, e3)) :
+        !is(cr, result.ok): ? cr :
+        result.ok((w2, e5))
     }
 
     def eval_obj_keywords(schema, inst, sptr, iptr, work, errs) {
@@ -372,30 +329,23 @@ def jschema {
                 ? (tuple.first(then_lu): ? list.push(w1, ValTask(tuple.second(then_lu):, inst, "{sptr}/then", iptr, refs)): : w1)
                 : (tuple.first(else_lu): ? list.push(w1, ValTask(tuple.second(else_lu):, inst, "{sptr}/else", iptr, refs)): : w1)
         ) : w1 -> w2
-        if !is(any_r, result.ok): { any_r }
-        else if !is(one_r, result.ok): { one_r }
-        else if !is(not_r, result.ok): { not_r }
-        else if !is(if_r, result.ok): { if_r }
-        else { result.ok((w2, e3)) }
+        !is(any_r, result.ok): ? any_r :
+        !is(one_r, result.ok): ? one_r :
+        !is(not_r, result.ok): ? not_r :
+        !is(if_r, result.ok): ? if_r :
+        result.ok((w2, e3))
     }
 
     def eval_ref_keyword(root_schema, schema, inst, sptr, iptr, refs, work, errs) {
         using jsonx.obj_get(schema, "$ref"): -> ref_v
         using jsonptr.parse_uri_fragment(ref_v): -> pr
         using jsonptr.get_segs(root_schema, pr.value, 0, list.len(pr.value):): -> gr
-        if !jsonx.is_str(ref_v): {
-            result.ok((work, errs))
-        } else if !is(pr, result.ok): {
-            result.err(SchemaErr("invalid $ref '{ref_v}': {pr.error}"))
-        } else if !is(gr, result.ok): {
-            result.err(SchemaErr("dangling $ref '{ref_v}': {gr.error}"))
-        } else if !is_valid_schema_node(gr.value): {
-            result.err(SchemaErr("$ref '{ref_v}' target is not a valid schema"))
-        } else if list_has_str(refs, 0, list.len(refs):, ref_v): {
-            result.ok((work, list.push(errs, ValErr(iptr, "{sptr}/$ref", "$ref_cycle", "non-productive $ref cycle: {ref_v}")):))
-        } else {
-            result.ok((list.push(work, ValTask(gr.value, inst, ref_v, iptr, list.push(refs, ref_v):)):, errs))
-        }
+        !jsonx.is_str(ref_v): ? result.ok((work, errs)) :
+        !is(pr, result.ok): ? result.err(SchemaErr("invalid $ref '{ref_v}': {pr.error}")) :
+        !is(gr, result.ok): ? result.err(SchemaErr("dangling $ref '{ref_v}': {gr.error}")) :
+        !is_valid_schema_node(gr.value): ? result.err(SchemaErr("$ref '{ref_v}' target is not a valid schema")) :
+        list_has_str(refs, 0, list.len(refs):, ref_v): ? result.ok((work, list.push(errs, ValErr(iptr, "{sptr}/$ref", "$ref_cycle", "non-productive $ref cycle: {ref_v}")):)) :
+        result.ok((list.push(work, ValTask(gr.value, inst, ref_v, iptr, list.push(refs, ref_v):)):, errs))
     }
 
     // Main explicit-stack worklist loop (100% tail-recursive -> O(1) Go stack on 1500-deep trees!)
@@ -426,44 +376,35 @@ def jschema {
         using eval_obj_keywords(sc, inst, sptr, iptr, tuple.first(ar.value):, tuple.second(ar.value):): -> ores
         using eval_combinators(root_schema, sc, inst, sptr, iptr, refs, tuple.first(ores):, tuple.second(ores):): -> cr
         using eval_ref_keyword(root_schema, sc, inst, sptr, iptr, refs, tuple.first(cr.value):, tuple.second(cr.value):): -> rr
-        if list.is_empty(work): {
-            result.ok(errs)
-        } else if jsonx.is_bool(sc): {
+        list.is_empty(work): ? result.ok(errs) :
+        jsonx.is_bool(sc): ? (
             sc
                 ? run_worklist(root_schema, rest, errs):
                 : run_worklist(root_schema, rest, list.push(errs, ValErr(iptr, sptr, "false", "value disallowed by false schema")):):
-        } else if !jsonx.is_obj(sc): {
-            result.err(SchemaErr("subschema at '{sptr}' must be boolean or object"))
-        } else if !is(ar, result.ok): {
-            ar
-        } else if !is(cr, result.ok): {
-            cr
-        } else if !is(rr, result.ok): {
-            rr
-        } else {
-            run_worklist(root_schema, tuple.first(rr.value):, tuple.second(rr.value):):
-        }
+        ) :
+        !jsonx.is_obj(sc): ? result.err(SchemaErr("subschema at '{sptr}' must be boolean or object")) :
+        !is(ar, result.ok): ? ar :
+        !is(cr, result.ok): ? cr :
+        !is(rr, result.ok): ? rr :
+        run_worklist(root_schema, tuple.first(rr.value):, tuple.second(rr.value):):
     }
 
     // Deterministic sort of ValErr by (inst_loc, kw_loc, kw) bytewise ascending
     def err_le(a, b) {
-        if a.inst_loc != b.inst_loc { a.inst_loc < b.inst_loc }
-        else if a.kw_loc != b.kw_loc { a.kw_loc < b.kw_loc }
-        else { a.kw <= b.kw }
+        a.inst_loc != b.inst_loc ? a.inst_loc < b.inst_loc :
+        a.kw_loc != b.kw_loc ? a.kw_loc < b.kw_loc :
+        a.kw <= b.kw
     }
 
     def merge_errs(a, ia, na, b, ib, nb, out) {
         using list.get(a, ia): -> ea
         using list.get(b, ib): -> eb
-        if ia >= na {
+        ia >= na ? (
             ib >= nb ? out : merge_errs(a, ia, na, b, ib + 1, nb, list.push(out, eb):):
-        } else if ib >= nb {
-            merge_errs(a, ia + 1, na, b, ib, nb, list.push(out, ea):):
-        } else if err_le(ea, eb): {
-            merge_errs(a, ia + 1, na, b, ib, nb, list.push(out, ea):):
-        } else {
-            merge_errs(a, ia, na, b, ib + 1, nb, list.push(out, eb):):
-        }
+        ) :
+        ib >= nb ? merge_errs(a, ia + 1, na, b, ib, nb, list.push(out, ea):): :
+        err_le(ea, eb): ? merge_errs(a, ia + 1, na, b, ib, nb, list.push(out, ea):): :
+        merge_errs(a, ia, na, b, ib + 1, nb, list.push(out, eb):):
     }
 
     def sort_errs(errs, lo, hi) {
@@ -488,13 +429,9 @@ def jschema {
     def validate(root_schema, inst) {
         using run_worklist(root_schema, [ValTask(root_schema, inst, "#", "", [])], []): -> vr
         using sort_errs(vr.value, 0, list.len(vr.value):): -> sorted
-        if !is_valid_schema_node(root_schema): {
-            result.err(SchemaErr("root schema must be boolean or object"))
-        } else if !is(vr, result.ok): {
-            vr
-        } else {
-            result.ok(sorted)
-        }
+        !is_valid_schema_node(root_schema): ? result.err(SchemaErr("root schema must be boolean or object")) :
+        !is(vr, result.ok): ? vr :
+        result.ok(sorted)
     }
 }
 
@@ -504,19 +441,16 @@ def parse_cli(args, i, n, cfg) {
     using list.get(args, i): -> a
     using i + 1 < n -> has_next
     using list.get(args, i + 1): -> nxt
-    if i >= n {
+    i >= n ? (
         cfg.schema_path == "" ? result.err("missing required --schema <SCHEMA.json>") : result.ok(cfg)
-    } else if a == "--schema" {
+    ) :
+    a == "--schema" ? (
         !has_next ? result.err("--schema requires a file path") : parse_cli(args, i + 2, n, cfg(schema_path = nxt)):
-    } else if str.starts_with(a, "--schema="): {
-        parse_cli(args, i + 1, n, cfg(schema_path = str.slice(a, 9, str.len(a):):)):
-    } else if a != "-" && str.starts_with(a, "-"): {
-        result.err("unknown flag: {a}")
-    } else if cfg.has_data {
-        result.err("unexpected extra argument: {a}")
-    } else {
-        parse_cli(args, i + 1, n, cfg(has_data = true, data_path = a)):
-    }
+    ) :
+    str.starts_with(a, "--schema="): ? parse_cli(args, i + 1, n, cfg(schema_path = str.slice(a, 9, str.len(a):):)): :
+    a != "-" && str.starts_with(a, "-"): ? result.err("unknown flag: {a}") :
+    cfg.has_data ? result.err("unexpected extra argument: {a}") :
+    parse_cli(args, i + 1, n, cfg(has_data = true, data_path = a)):
 }
 
 def read_all_stdin(acc, on_done) {
@@ -547,15 +481,10 @@ def run_schema(cfg) {
             using list.is_empty(vr.value): -> is_valid
             using jsonx.obj_put(jsonx.obj_put(jsonx.obj_empty:, "valid", is_valid):, "errors", jschema.errs_to_json(vr.value, 0, list.len(vr.value):, []):): -> doc
             using bytes.push_byte(jsonx.to_minify(doc):, 0x0A): -> out_bytes
-            if !is(dr, result.ok): {
-                io.fail(2, "json-schema: invalid instance JSON: {dr.error}\n"):
-            } else if !is(vr, result.ok): {
-                io.fail(2, "json-schema: {vr.error.msg}\n"):
-            } else if is_valid {
-                host.write_stdout(out_bytes, host.flush(host.done()))
-            } else {
-                host.write_stdout(out_bytes, host.flush(io.fail(1, "json-schema: validation failed\n"):))
-            }
+            !is(dr, result.ok): ? io.fail(2, "json-schema: invalid instance JSON: {dr.error}\n"): :
+            !is(vr, result.ok): ? io.fail(2, "json-schema: {vr.error.msg}\n"): :
+            is_valid ? host.write_stdout(out_bytes, host.flush(host.done())) :
+            host.write_stdout(out_bytes, host.flush(io.fail(1, "json-schema: validation failed\n"):))
         }
         !is(sr, result.ok):
             ? io.fail(2, "json-schema: invalid schema JSON: {sr.error}\n"):

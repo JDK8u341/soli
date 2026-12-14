@@ -61,19 +61,15 @@ def io {
 
         def after_chunk(chunk) {
             using on_chunk(state, chunk): -> step
-            if bytes.len(chunk): == 0 {
-                io.close_if_open(fd, at_eof):
-            } else if is(step, io.next): {
-                io.fold_chunks(fd, size, step.state, on_chunk, on_eof):
-            } else if is(step, io.write): {
+            bytes.len(chunk): == 0 ? io.close_if_open(fd, at_eof): :
+            is(step, io.next): ? io.fold_chunks(fd, size, step.state, on_chunk, on_eof): :
+            is(step, io.write): ? (
                 bytes.is_empty(step.data):
                     ? io.fold_chunks(fd, size, step.state, on_chunk, on_eof):
                     : host.write_stdout(step.data, io.fold_chunks(fd, size, step.state, on_chunk, on_eof))
-            } else if is(step, io.err): {
-                io.fail_close(fd, step.code, step.msg):
-            } else {
-                io.close_if_open(fd, step.value):
-            }
+            ) :
+            is(step, io.err): ? io.fail_close(fd, step.code, step.msg): :
+            io.close_if_open(fd, step.value):
         }
 
         host.read_source(fd, size, after_chunk):
@@ -95,13 +91,9 @@ def io {
                 using bytes.index_of(chunk, 0x0A, pos): -> nl
                 using bytes.slice(chunk, pos, nl >= 0 ? nl : n): -> seg
                 using bytes.is_empty(carry): ? seg : bytes.concat(carry, seg): -> raw
-                if pos >= n {
-                    (carry, st)
-                } else if nl >= 0 {
-                    scan(chunk, n, nl + 1, bytes.empty:, on_line(st, raw):):
-                } else {
-                    (raw, st)
-                }
+                pos >= n ? (carry, st) :
+                nl >= 0 ? scan(chunk, n, nl + 1, bytes.empty:, on_line(st, raw):): :
+                (raw, st)
             }
 
             io.next(scan(chunk, bytes.len(chunk):, 0, tuple.first(pair):, tuple.second(pair):):)
@@ -118,11 +110,8 @@ def io {
     def write_batches(total, batch_size, format_slice, after_cmd) {
         def loop(i) {
             using i + batch_size < total ? i + batch_size : total -> end
-            if i >= total {
-                io.run_next(after_cmd):
-            } else {
-                host.write_stdout(format_slice(i, end):, loop(end))
-            }
+            i >= total ? io.run_next(after_cmd): :
+            host.write_stdout(format_slice(i, end):, loop(end))
         }
 
         loop(0):

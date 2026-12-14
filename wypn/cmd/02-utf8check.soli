@@ -1,5 +1,5 @@
 // Challenge #02: Strict RFC 3629 UTF-8 Validator & Sanitizer (`utf8check`)
-// Idiomatic 7-keyword Pure Soli: pure `utf8x` DFA + `std/io.fold_chunks`.
+// Idiomatic 5-keyword Pure Soli: pure `utf8x` DFA + `std/io.fold_chunks`.
 import "../lib/utf8x.soli"
 
 def on_chunk(s, chunk) {

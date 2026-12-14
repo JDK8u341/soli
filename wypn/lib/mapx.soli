@@ -1,5 +1,5 @@
 // mapx — Pure clean-room open-addressing hash map with FNV-1a 64-bit avalanche mixing (#05).
-// Idiomatic 7-keyword Pure Soli: `def` data records + nested `def` + lazy `using` chains + Vector Trie.
+// Idiomatic 5-keyword Pure Soli: `def` data records + nested `def` + lazy `using` chains + Vector Trie.
 
 def mapx_hash {
     // FNV-1a 64-bit with SplitMix-style avalanche finalizer to defeat prefix-similar keys.
@@ -8,11 +8,8 @@ def mapx_hash {
     }
 
     def hash_step(bs, i, n, h, prime) {
-        if i >= n {
-            avalanche(h):
-        } else {
-            hash_step(bs, i + 1, n, (h ^ bytes.get(bs, i):) * prime, prime):
-        }
+        i >= n ? avalanche(h): :
+        hash_step(bs, i + 1, n, (h ^ bytes.get(bs, i):) * prime, prime):
     }
 
     def avalanche(h) {
@@ -43,13 +40,9 @@ def mapx {
 
     def rehash_loop(old_slots, i, old_cap, new_slots, mask) {
         using list.get(old_slots, i): -> ent
-        if i >= old_cap {
-            new_slots
-        } else if is_nil(ent): {
-            rehash_loop(old_slots, i + 1, old_cap, new_slots, mask):
-        } else {
-            rehash_loop(old_slots, i + 1, old_cap, insert_rehash(new_slots, mask, tuple.get(ent, 1): & mask, ent):, mask):
-        }
+        i >= old_cap ? new_slots :
+        is_nil(ent): ? rehash_loop(old_slots, i + 1, old_cap, new_slots, mask): :
+        rehash_loop(old_slots, i + 1, old_cap, insert_rehash(new_slots, mask, tuple.get(ent, 1): & mask, ent):, mask):
     }
 
     def resize(m, new_cap) {
@@ -59,13 +52,9 @@ def mapx {
     // Increment integer counter for Bytes key `k` by 1, returning updated pure Table.
     def inc_probe(m, slots, mask, idx, k, h) {
         using list.get(slots, idx): -> ent
-        if is_nil(ent): {
-            Table(m.cap, m.len + 1, list.set(slots, idx, (k, h, 1)):)
-        } else if tuple.get(ent, 1): == h && tuple.get(ent, 0): == k {
-            Table(m.cap, m.len, list.set(slots, idx, (k, h, tuple.get(ent, 2): + 1)):)
-        } else {
-            inc_probe(m, slots, mask, (idx + 1) & mask, k, h):
-        }
+        is_nil(ent): ? Table(m.cap, m.len + 1, list.set(slots, idx, (k, h, 1)):) :
+        tuple.get(ent, 1): == h && tuple.get(ent, 0): == k ? Table(m.cap, m.len, list.set(slots, idx, (k, h, tuple.get(ent, 2): + 1)):) :
+        inc_probe(m, slots, mask, (idx + 1) & mask, k, h):
     }
 
     def inc(m, k) {
@@ -78,13 +67,9 @@ def mapx {
     // Pure put/get (reused by #08 csvkit hash join).
     def put_probe(m, slots, mask, idx, k, h, v) {
         using list.get(slots, idx): -> ent
-        if is_nil(ent): {
-            Table(m.cap, m.len + 1, list.set(slots, idx, (k, h, v)):)
-        } else if tuple.get(ent, 1): == h && tuple.get(ent, 0): == k {
-            Table(m.cap, m.len, list.set(slots, idx, (k, h, v)):)
-        } else {
-            put_probe(m, slots, mask, (idx + 1) & mask, k, h, v):
-        }
+        is_nil(ent): ? Table(m.cap, m.len + 1, list.set(slots, idx, (k, h, v)):) :
+        tuple.get(ent, 1): == h && tuple.get(ent, 0): == k ? Table(m.cap, m.len, list.set(slots, idx, (k, h, v)):) :
+        put_probe(m, slots, mask, (idx + 1) & mask, k, h, v):
     }
 
     def put(m, k, v) {
@@ -96,13 +81,9 @@ def mapx {
 
     def get_probe(slots, mask, idx, k, h) {
         using list.get(slots, idx): -> ent
-        if is_nil(ent): {
-            nil
-        } else if tuple.get(ent, 1): == h && tuple.get(ent, 0): == k {
-            tuple.get(ent, 2):
-        } else {
-            get_probe(slots, mask, (idx + 1) & mask, k, h):
-        }
+        is_nil(ent): ? nil :
+        tuple.get(ent, 1): == h && tuple.get(ent, 0): == k ? tuple.get(ent, 2): :
+        get_probe(slots, mask, (idx + 1) & mask, k, h):
     }
 
     def get(m, k) {
@@ -114,13 +95,9 @@ def mapx {
     // Collect all surviving entries as persistent List of (-count, key) tuples.
     def collect_loop(slots, i, cap_n, min_count, out) {
         using list.get(slots, i): -> ent
-        if i >= cap_n {
-            out
-        } else if !is_nil(ent): && tuple.get(ent, 2): >= min_count {
-            collect_loop(slots, i + 1, cap_n, min_count, list.push(out, (-tuple.get(ent, 2):, tuple.get(ent, 0):)):):
-        } else {
-            collect_loop(slots, i + 1, cap_n, min_count, out):
-        }
+        i >= cap_n ? out :
+        !is_nil(ent): && tuple.get(ent, 2): >= min_count ? collect_loop(slots, i + 1, cap_n, min_count, list.push(out, (-tuple.get(ent, 2):, tuple.get(ent, 0):)):): :
+        collect_loop(slots, i + 1, cap_n, min_count, out):
     }
 
     def collect_sorted_keys(m, min_count) {
@@ -164,17 +141,11 @@ def mapx {
         using tuple.get(ent, 0): -> key
         using tuple.get(ent, 2): -> cnt
         using list.get(heap, 0): -> root
-        if i >= cap_n {
-            heap
-        } else if is_nil(ent): || cnt < min_count {
-            top_scan(slots, i + 1, cap_n, min_count, k, heap, hlen):
-        } else if hlen < k {
-            top_scan(slots, i + 1, cap_n, min_count, k, top_sift_up(list.push(heap, (cnt, key)):, hlen):, hlen + 1):
-        } else if cnt > tuple.first(root): || (cnt == tuple.first(root): && key < tuple.second(root):) {
-            top_scan(slots, i + 1, cap_n, min_count, k, top_sift_down(list.set(heap, 0, (cnt, key)):, 0, hlen):, hlen):
-        } else {
-            top_scan(slots, i + 1, cap_n, min_count, k, heap, hlen):
-        }
+        i >= cap_n ? heap :
+        is_nil(ent): || cnt < min_count ? top_scan(slots, i + 1, cap_n, min_count, k, heap, hlen): :
+        hlen < k ? top_scan(slots, i + 1, cap_n, min_count, k, top_sift_up(list.push(heap, (cnt, key)):, hlen):, hlen + 1): :
+        cnt > tuple.first(root): || (cnt == tuple.first(root): && key < tuple.second(root):) ? top_scan(slots, i + 1, cap_n, min_count, k, top_sift_down(list.set(heap, 0, (cnt, key)):, 0, hlen):, hlen): :
+        top_scan(slots, i + 1, cap_n, min_count, k, heap, hlen):
     }
 
     def collect_top_k(m, min_count, k) {

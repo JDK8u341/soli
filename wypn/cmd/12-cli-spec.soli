@@ -1,5 +1,5 @@
 // Challenge #12: Declarative POSIX/GNU CLI & Subcommand Parser (`cli-spec`)
-// Idiomatic 7-keyword Pure Soli: pure `jsonx` + `mapx` + `std/io`.
+// Idiomatic 5-keyword Pure Soli: pure `jsonx` + `mapx` + `std/io`.
 import "../lib/coreio.soli"
 import "../lib/mapx.soli"
 import "../lib/jsonx.soli"
@@ -29,13 +29,9 @@ def clispec {
 
     def parse_enum_list(arr, i, n, acc) {
         using list.get(arr, i): -> el
-        if i >= n {
-            result.ok(acc)
-        } else if !jsonx.is_str(el): {
-            result.err("enum entries must be strings")
-        } else {
-            parse_enum_list(arr, i + 1, n, list.push(acc, el):):
-        }
+        i >= n ? result.ok(acc) :
+        !jsonx.is_str(el): ? result.err("enum entries must be strings") :
+        parse_enum_list(arr, i + 1, n, list.push(acc, el):):
     }
 
     def parse_flag(obj) {
@@ -49,32 +45,23 @@ def clispec {
         using str_or(obj, "description", ""): -> desc
         using jsonx.obj_get(obj, "enum"): -> raw_enum
         using parse_enum_list(raw_enum, 0, list.len(raw_enum):, []): -> er
-        if !jsonx.is_obj(obj): {
-            result.err("flag entry must be a JSON object")
-        } else if str.len(name): == 0 {
-            result.err("flag missing non-empty name")
-        } else if !validate_type(typ): {
-            result.err("invalid flag type '{typ}' for --{name}")
-        } else if str.len(short): > 1 {
-            result.err("short flag must be 1 char for --{name}")
-        } else if typ == "enum" {
-            if !jsonx.is_arr(raw_enum): {
-                result.err("enum flag --{name} requires enum array")
-            } else if !is(er, result.ok): {
-                er
-            } else {
-                result.ok(FlagSpec(name, short, typ, tuple.first(def_lu):, tuple.second(def_lu):, req, rep, env_k, er.value, desc))
-            }
-        } else {
-            result.ok(FlagSpec(name, short, typ, tuple.first(def_lu):, tuple.second(def_lu):, req, rep, env_k, [], desc))
-        }
+        !jsonx.is_obj(obj): ? result.err("flag entry must be a JSON object") :
+        str.len(name): == 0 ? result.err("flag missing non-empty name") :
+        !validate_type(typ): ? result.err("invalid flag type '{typ}' for --{name}") :
+        str.len(short): > 1 ? result.err("short flag must be 1 char for --{name}") :
+        typ == "enum" ? (
+            !jsonx.is_arr(raw_enum): ? result.err("enum flag --{name} requires enum array") :
+            !is(er, result.ok): ? er :
+            result.ok(FlagSpec(name, short, typ, tuple.first(def_lu):, tuple.second(def_lu):, req, rep, env_k, er.value, desc))
+        ) :
+        result.ok(FlagSpec(name, short, typ, tuple.first(def_lu):, tuple.second(def_lu):, req, rep, env_k, [], desc))
     }
 
     def parse_flags(arr, i, n, acc) {
         using parse_flag(list.get(arr, i):): -> fr
-        if i >= n { result.ok(acc) }
-        else if !is(fr, result.ok): { fr }
-        else { parse_flags(arr, i + 1, n, list.push(acc, fr.value):): }
+        i >= n ? result.ok(acc) :
+        !is(fr, result.ok): ? fr :
+        parse_flags(arr, i + 1, n, list.push(acc, fr.value):):
     }
 
     def parse_pos(obj) {
@@ -86,37 +73,29 @@ def clispec {
         using str_or(obj, "description", ""): -> desc
         using jsonx.obj_get(obj, "enum"): -> raw_enum
         using parse_enum_list(raw_enum, 0, list.len(raw_enum):, []): -> er
-        if !jsonx.is_obj(obj): {
-            result.err("positional entry must be a JSON object")
-        } else if str.len(name): == 0 {
-            result.err("positional missing non-empty name")
-        } else if !validate_type(typ): {
-            result.err("invalid positional type '{typ}' for {name}")
-        } else if typ == "enum" {
-            if !jsonx.is_arr(raw_enum): {
-                result.err("enum positional {name} requires enum array")
-            } else if !is(er, result.ok): {
-                er
-            } else {
-                result.ok(PosSpec(name, typ, req, tuple.first(def_lu):, tuple.second(def_lu):, variadic, er.value, desc))
-            }
-        } else {
-            result.ok(PosSpec(name, typ, req, tuple.first(def_lu):, tuple.second(def_lu):, variadic, [], desc))
-        }
+        !jsonx.is_obj(obj): ? result.err("positional entry must be a JSON object") :
+        str.len(name): == 0 ? result.err("positional missing non-empty name") :
+        !validate_type(typ): ? result.err("invalid positional type '{typ}' for {name}") :
+        typ == "enum" ? (
+            !jsonx.is_arr(raw_enum): ? result.err("enum positional {name} requires enum array") :
+            !is(er, result.ok): ? er :
+            result.ok(PosSpec(name, typ, req, tuple.first(def_lu):, tuple.second(def_lu):, variadic, er.value, desc))
+        ) :
+        result.ok(PosSpec(name, typ, req, tuple.first(def_lu):, tuple.second(def_lu):, variadic, [], desc))
     }
 
     def parse_positionals(arr, i, n, acc) {
         using parse_pos(list.get(arr, i):): -> pr
-        if i >= n { result.ok(acc) }
-        else if !is(pr, result.ok): { pr }
-        else { parse_positionals(arr, i + 1, n, list.push(acc, pr.value):): }
+        i >= n ? result.ok(acc) :
+        !is(pr, result.ok): ? pr :
+        parse_positionals(arr, i + 1, n, list.push(acc, pr.value):):
     }
 
     def parse_subcommands(arr, i, n, acc) {
         using parse_cmd(list.get(arr, i):): -> cr
-        if i >= n { result.ok(acc) }
-        else if !is(cr, result.ok): { cr }
-        else { parse_subcommands(arr, i + 1, n, list.push(acc, cr.value):): }
+        i >= n ? result.ok(acc) :
+        !is(cr, result.ok): ? cr :
+        parse_subcommands(arr, i + 1, n, list.push(acc, cr.value):):
     }
 
     def parse_cmd(obj) {
@@ -128,44 +107,30 @@ def clispec {
         using jsonx.is_arr(raw_f): ? parse_flags(raw_f, 0, list.len(raw_f):, []): : (is_nil(raw_f): ? result.ok([]) : result.err("flags must be array")) -> fr
         using jsonx.is_arr(raw_p): ? parse_positionals(raw_p, 0, list.len(raw_p):, []): : (is_nil(raw_p): ? result.ok([]) : result.err("positionals must be array")) -> pr
         using jsonx.is_arr(raw_s): ? parse_subcommands(raw_s, 0, list.len(raw_s):, []): : (is_nil(raw_s): ? result.ok([]) : result.err("subcommands must be array")) -> sr
-        if !jsonx.is_obj(obj): {
-            result.err("command schema must be a JSON object")
-        } else if str.len(name): == 0 {
-            result.err("command schema missing non-empty name")
-        } else if !is(fr, result.ok): {
-            fr
-        } else if !is(pr, result.ok): {
-            pr
-        } else if !is(sr, result.ok): {
-            sr
-        } else {
-            result.ok(CmdSpec(name, desc, fr.value, pr.value, sr.value))
-        }
+        !jsonx.is_obj(obj): ? result.err("command schema must be a JSON object") :
+        str.len(name): == 0 ? result.err("command schema missing non-empty name") :
+        !is(fr, result.ok): ? fr :
+        !is(pr, result.ok): ? pr :
+        !is(sr, result.ok): ? sr :
+        result.ok(CmdSpec(name, desc, fr.value, pr.value, sr.value))
     }
 
     // --- Visible flag merging (child shadows parent by name or short) ---
     def clear_short_in_list(flags, i, n, sh, out) {
         using list.get(flags, i): -> f
-        if i >= n {
-            out
-        } else if sh != "" && f.short == sh {
-            clear_short_in_list(flags, i + 1, n, sh, list.push(out, f(short = "")):):
-        } else {
-            clear_short_in_list(flags, i + 1, n, sh, list.push(out, f):):
-        }
+        i >= n ? out :
+        sh != "" && f.short == sh ? clear_short_in_list(flags, i + 1, n, sh, list.push(out, f(short = "")):): :
+        clear_short_in_list(flags, i + 1, n, sh, list.push(out, f):):
     }
 
     def replace_or_append_flag(flags, i, n, nf, found, out) {
         using list.get(flags, i): -> f
-        if i >= n {
+        i >= n ? (
             found ? out : list.push(out, nf):
-        } else if f.name == nf.name {
-            replace_or_append_flag(flags, i + 1, n, nf, true, list.push(out, nf):):
-        } else if nf.short != "" && f.short == nf.short {
-            replace_or_append_flag(flags, i + 1, n, nf, found, list.push(out, f(short = "")):):
-        } else {
-            replace_or_append_flag(flags, i + 1, n, nf, found, list.push(out, f):):
-        }
+        ) :
+        f.name == nf.name ? replace_or_append_flag(flags, i + 1, n, nf, true, list.push(out, nf):): :
+        nf.short != "" && f.short == nf.short ? replace_or_append_flag(flags, i + 1, n, nf, found, list.push(out, f(short = "")):): :
+        replace_or_append_flag(flags, i + 1, n, nf, found, list.push(out, f):):
     }
 
     def merge_flag_list(base, extra, i, n) {
@@ -189,9 +154,9 @@ def clispec {
 
     def find_subcmd(subs, i, n, name) {
         using list.get(subs, i): -> sc
-        if i >= n { nil }
-        else if sc.name == name { sc }
-        else { find_subcmd(subs, i + 1, n, name): }
+        i >= n ? nil :
+        sc.name == name ? sc :
+        find_subcmd(subs, i + 1, n, name):
     }
 
     // --- Strict type coercion ---
@@ -200,49 +165,43 @@ def clispec {
         using bytes.len(bs): -> n
         def check(i) {
             using bytes.get(bs, i): -> b
-            if i >= n { true }
-            else if b >= 0x30 && b <= 0x39 { check(i + 1): }
-            else { false }
+            i >= n ? true :
+            b >= 0x30 && b <= 0x39 ? check(i + 1): :
+            false
         }
-        if n == 0 { false }
-        else if bytes.get(bs, 0): == 0x2D || bytes.get(bs, 0): == 0x2B { n > 1 && check(1): }
-        else { check(0): }
+        n == 0 ? false :
+        bytes.get(bs, 0): == 0x2D || bytes.get(bs, 0): == 0x2B ? n > 1 && check(1): :
+        check(0):
     }
 
     def list_has_str(xs, i, n, want) {
-        if i >= n { false }
-        else if list.get(xs, i): == want { true }
-        else { list_has_str(xs, i + 1, n, want): }
+        i >= n ? false :
+        list.get(xs, i): == want ? true :
+        list_has_str(xs, i + 1, n, want):
     }
 
     def coerce_value(raw, typ, enum_vals, target) {
         using str.lower(raw): -> low
         using parse_int(raw): -> ri
         using parse_float(raw): -> rf
-        if typ == "string" {
-            result.ok(jsonx.jstr_s(raw):)
-        } else if typ == "bool" {
-            if low == "true" || low == "1" { result.ok(true) }
-            else if low == "false" || low == "0" { result.ok(false) }
-            else { result.err(ParseErr("INVALID_TYPE", target, "invalid boolean '{raw}' for {target}")) }
-        } else if typ == "int" {
-            if !is_decimal_int_str(raw): || !is(ri, result.ok): {
-                result.err(ParseErr("INVALID_TYPE", target, "invalid integer '{raw}' for {target}"))
-            } else {
-                result.ok(jsonx.jnum_int(ri.value):)
-            }
-        } else if typ == "float" {
-            if str.trim(raw): != raw || str.len(raw): == 0 || !is(rf, result.ok): || !float.is_finite(rf.value): {
-                result.err(ParseErr("INVALID_TYPE", target, "invalid float '{raw}' for {target}"))
-            } else {
-                result.ok(jsonx.jnum_float(rf.value):)
-            }
-        } else {
-            // enum
-            list_has_str(enum_vals, 0, list.len(enum_vals):, raw):
-                ? result.ok(jsonx.jstr_s(raw):)
-                : result.err(ParseErr("INVALID_ENUM", target, "invalid value '{raw}' for {target}"))
-        }
+        typ == "string" ? result.ok(jsonx.jstr_s(raw):) :
+        typ == "bool" ? (
+            low == "true" || low == "1" ? result.ok(true) :
+            low == "false" || low == "0" ? result.ok(false) :
+            result.err(ParseErr("INVALID_TYPE", target, "invalid boolean '{raw}' for {target}"))
+        ) :
+        typ == "int" ? (
+            !is_decimal_int_str(raw): || !is(ri, result.ok): ? result.err(ParseErr("INVALID_TYPE", target, "invalid integer '{raw}' for {target}")) :
+            result.ok(jsonx.jnum_int(ri.value):)
+        ) :
+        typ == "float" ? (
+            str.trim(raw): != raw || str.len(raw): == 0 || !is(rf, result.ok): || !float.is_finite(rf.value): ? result.err(ParseErr("INVALID_TYPE", target, "invalid float '{raw}' for {target}")) :
+            result.ok(jsonx.jnum_float(rf.value):)
+        ) :
+        // enum
+        list_has_str(enum_vals, 0, list.len(enum_vals):, raw):
+            ? result.ok(jsonx.jstr_s(raw):)
+            : result.err(ParseErr("INVALID_ENUM", target, "invalid value '{raw}' for {target}"))
     }
 
     // --- Help renderer ---
@@ -304,23 +263,20 @@ def clispec {
         using list.get(argv, i + 1): -> next_tok
         using has_rem ? rem_val : next_tok -> raw_val
         using coerce_value(raw_val, f.typ, f.enum_vals, "--{f.name}"): -> cr
-        if ci >= tlen {
-            (i + 1, cli_vals, errors)
-        } else if is_nil(f): {
-            walk_short(tok, ci + 1, tlen, argv, i, argc, vis, cli_vals, list.push(errors, ParseErr("UNKNOWN_FLAG", "-{ch}", "unknown flag -{ch}")):):
-        } else if f.typ == "bool" {
-            walk_short(tok, ci + 1, tlen, argv, i, argc, vis, record_val(cli_vals, f.name, true):, errors):
-        } else if has_rem {
+        ci >= tlen ? (i + 1, cli_vals, errors) :
+        is_nil(f): ? walk_short(tok, ci + 1, tlen, argv, i, argc, vis, cli_vals, list.push(errors, ParseErr("UNKNOWN_FLAG", "-{ch}", "unknown flag -{ch}")):): :
+        f.typ == "bool" ? walk_short(tok, ci + 1, tlen, argv, i, argc, vis, record_val(cli_vals, f.name, true):, errors): :
+        has_rem ? (
             is(cr, result.ok):
                 ? (i + 1, record_val(cli_vals, f.name, cr.value):, errors)
                 : (i + 1, mark_seen_err(cli_vals, f.name):, list.push(errors, cr.error):)
-        } else if has_next {
+        ) :
+        has_next ? (
             is(cr, result.ok):
                 ? (i + 2, record_val(cli_vals, f.name, cr.value):, errors)
                 : (i + 2, mark_seen_err(cli_vals, f.name):, list.push(errors, cr.error):)
-        } else {
-            (i + 1, mark_seen_err(cli_vals, f.name):, list.push(errors, ParseErr("MISSING_VALUE", "-{ch}", "flag -{ch} requires a value")):)
-        }
+        ) :
+        (i + 1, mark_seen_err(cli_vals, f.name):, list.push(errors, ParseErr("MISSING_VALUE", "-{ch}", "flag -{ch} requires a value")):)
     }
 
     // --- Long flag parser: returns (next_i, cli_vals, errors) ---
@@ -336,29 +292,19 @@ def clispec {
         using i + 1 < argc -> has_next
         using list.get(argv, i + 1): -> next_tok
         using coerce_value(next_tok, f.typ, f.enum_vals, "--{f.name}"): -> cr_next
-        if eq >= 0 {
-            if is_nil(f): {
-                (i + 1, cli_vals, list.push(errors, ParseErr("UNKNOWN_FLAG", "--{name}", "unknown flag --{name}")):)
-            } else if is(cr_eq, result.ok): {
-                (i + 1, record_val(cli_vals, f.name, cr_eq.value):, errors)
-            } else {
-                (i + 1, mark_seen_err(cli_vals, f.name):, list.push(errors, cr_eq.error):)
-            }
-        } else if !is_nil(f): {
-            if f.typ == "bool" {
-                (i + 1, record_val(cli_vals, f.name, true):, errors)
-            } else if !has_next {
-                (i + 1, mark_seen_err(cli_vals, f.name):, list.push(errors, ParseErr("MISSING_VALUE", "--{name}", "flag --{name} requires a value")):)
-            } else if is(cr_next, result.ok): {
-                (i + 2, record_val(cli_vals, f.name, cr_next.value):, errors)
-            } else {
-                (i + 2, mark_seen_err(cli_vals, f.name):, list.push(errors, cr_next.error):)
-            }
-        } else if !is_nil(neg_f): && neg_f.typ == "bool" {
-            (i + 1, record_val(cli_vals, neg_f.name, false):, errors)
-        } else {
-            (i + 1, cli_vals, list.push(errors, ParseErr("UNKNOWN_FLAG", "--{name}", "unknown flag --{name}")):)
-        }
+        eq >= 0 ? (
+            is_nil(f): ? (i + 1, cli_vals, list.push(errors, ParseErr("UNKNOWN_FLAG", "--{name}", "unknown flag --{name}")):) :
+            is(cr_eq, result.ok): ? (i + 1, record_val(cli_vals, f.name, cr_eq.value):, errors) :
+            (i + 1, mark_seen_err(cli_vals, f.name):, list.push(errors, cr_eq.error):)
+        ) :
+        !is_nil(f): ? (
+            f.typ == "bool" ? (i + 1, record_val(cli_vals, f.name, true):, errors) :
+            !has_next ? (i + 1, mark_seen_err(cli_vals, f.name):, list.push(errors, ParseErr("MISSING_VALUE", "--{name}", "flag --{name} requires a value")):) :
+            is(cr_next, result.ok): ? (i + 2, record_val(cli_vals, f.name, cr_next.value):, errors) :
+            (i + 2, mark_seen_err(cli_vals, f.name):, list.push(errors, cr_next.error):)
+        ) :
+        !is_nil(neg_f): && neg_f.typ == "bool" ? (i + 1, record_val(cli_vals, neg_f.name, false):, errors) :
+        (i + 1, cli_vals, list.push(errors, ParseErr("UNKNOWN_FLAG", "--{name}", "unknown flag --{name}")):)
     }
 
     // --- Finalization: flags + positionals ---
@@ -370,39 +316,29 @@ def clispec {
         using f.env_key != "" ? mapx.get(env_tbl, bytes.from_str(f.env_key):): : nil -> env_raw
         using coerce_value(env_raw, f.typ, f.enum_vals, "--{f.name}"): -> env_cr
         using f.repeatable ? [env_cr.value] : env_cr.value -> env_v
-        if i >= n {
-            (f_obj, s_obj, errors)
-        } else if !is_nil(cli_ent): {
-            finalize_flags(flags, i + 1, n, cli_vals, env_tbl, jsonx.obj_put(f_obj, f.name, cli_v):, jsonx.obj_put(s_obj, f.name, "cli"):, errors):
-        } else if !is_nil(env_raw): {
-            if is(env_cr, result.ok): {
-                finalize_flags(flags, i + 1, n, cli_vals, env_tbl, jsonx.obj_put(f_obj, f.name, env_v):, jsonx.obj_put(s_obj, f.name, "env"):, errors):
-            } else {
-                finalize_flags(flags, i + 1, n, cli_vals, env_tbl, jsonx.obj_put(f_obj, f.name, f.repeatable ? [] : nil):, jsonx.obj_put(s_obj, f.name, "env"):, list.push(errors, env_cr.error):):
-            }
-        } else if f.has_default {
-            finalize_flags(flags, i + 1, n, cli_vals, env_tbl, jsonx.obj_put(f_obj, f.name, f.default_val):, jsonx.obj_put(s_obj, f.name, "default"):, errors):
-        } else if f.required {
+        i >= n ? (f_obj, s_obj, errors) :
+        !is_nil(cli_ent): ? finalize_flags(flags, i + 1, n, cli_vals, env_tbl, jsonx.obj_put(f_obj, f.name, cli_v):, jsonx.obj_put(s_obj, f.name, "cli"):, errors): :
+        !is_nil(env_raw): ? (
+            is(env_cr, result.ok): ? finalize_flags(flags, i + 1, n, cli_vals, env_tbl, jsonx.obj_put(f_obj, f.name, env_v):, jsonx.obj_put(s_obj, f.name, "env"):, errors): :
+            finalize_flags(flags, i + 1, n, cli_vals, env_tbl, jsonx.obj_put(f_obj, f.name, f.repeatable ? [] : nil):, jsonx.obj_put(s_obj, f.name, "env"):, list.push(errors, env_cr.error):):
+        ) :
+        f.has_default ? finalize_flags(flags, i + 1, n, cli_vals, env_tbl, jsonx.obj_put(f_obj, f.name, f.default_val):, jsonx.obj_put(s_obj, f.name, "default"):, errors): :
+        f.required ? (
             finalize_flags(
                 flags, i + 1, n, cli_vals, env_tbl,
                 jsonx.obj_put(f_obj, f.name, f.repeatable ? [] : nil):,
                 jsonx.obj_put(s_obj, f.name, "unset"):,
                 list.push(errors, ParseErr("MISSING_REQUIRED", "--{f.name}", "missing required flag --{f.name}")):
             ):
-        } else {
-            finalize_flags(flags, i + 1, n, cli_vals, env_tbl, jsonx.obj_put(f_obj, f.name, f.repeatable ? [] : nil):, jsonx.obj_put(s_obj, f.name, "unset"):, errors):
-        }
+        ) :
+        finalize_flags(flags, i + 1, n, cli_vals, env_tbl, jsonx.obj_put(f_obj, f.name, f.repeatable ? [] : nil):, jsonx.obj_put(s_obj, f.name, "unset"):, errors):
     }
 
     def collect_variadic(toks, ti, nt, pos, acc, errors) {
         using coerce_value(list.get(toks, ti):, pos.typ, pos.enum_vals, pos.name): -> cr
-        if ti >= nt {
-            (acc, errors)
-        } else if is(cr, result.ok): {
-            collect_variadic(toks, ti + 1, nt, pos, list.push(acc, cr.value):, errors):
-        } else {
-            collect_variadic(toks, ti + 1, nt, pos, acc, list.push(errors, cr.error):):
-        }
+        ti >= nt ? (acc, errors) :
+        is(cr, result.ok): ? collect_variadic(toks, ti + 1, nt, pos, list.push(acc, cr.value):, errors): :
+        collect_variadic(toks, ti + 1, nt, pos, acc, list.push(errors, cr.error):):
     }
 
     def unexpected_pos_loop(toks, ti, nt, errors) {
@@ -420,23 +356,15 @@ def clispec {
             ? list.push(var_errs1, ParseErr("MISSING_REQUIRED", ps.name, "missing required argument {ps.name}")):
             : var_errs1 -> var_errs2
         using coerce_value(list.get(toks, ti):, ps.typ, ps.enum_vals, ps.name): -> cr
-        if pi >= np {
-            (p_obj, unexpected_pos_loop(toks, ti, nt, errors):)
-        } else if ps.variadic {
-            finalize_positionals(pspecs, pi + 1, np, toks, nt, nt, jsonx.obj_put(p_obj, ps.name, tuple.first(vr):):, var_errs2):
-        } else if ti < nt {
-            if is(cr, result.ok): {
-                finalize_positionals(pspecs, pi + 1, np, toks, ti + 1, nt, jsonx.obj_put(p_obj, ps.name, cr.value):, errors):
-            } else {
-                finalize_positionals(pspecs, pi + 1, np, toks, ti + 1, nt, jsonx.obj_put(p_obj, ps.name, nil):, list.push(errors, cr.error):):
-            }
-        } else if ps.has_default {
-            finalize_positionals(pspecs, pi + 1, np, toks, ti, nt, jsonx.obj_put(p_obj, ps.name, ps.default_val):, errors):
-        } else if ps.required {
-            finalize_positionals(pspecs, pi + 1, np, toks, ti, nt, jsonx.obj_put(p_obj, ps.name, nil):, list.push(errors, ParseErr("MISSING_REQUIRED", ps.name, "missing required argument {ps.name}")):):
-        } else {
-            finalize_positionals(pspecs, pi + 1, np, toks, ti, nt, jsonx.obj_put(p_obj, ps.name, nil):, errors):
-        }
+        pi >= np ? (p_obj, unexpected_pos_loop(toks, ti, nt, errors):) :
+        ps.variadic ? finalize_positionals(pspecs, pi + 1, np, toks, nt, nt, jsonx.obj_put(p_obj, ps.name, tuple.first(vr):):, var_errs2): :
+        ti < nt ? (
+            is(cr, result.ok): ? finalize_positionals(pspecs, pi + 1, np, toks, ti + 1, nt, jsonx.obj_put(p_obj, ps.name, cr.value):, errors): :
+            finalize_positionals(pspecs, pi + 1, np, toks, ti + 1, nt, jsonx.obj_put(p_obj, ps.name, nil):, list.push(errors, cr.error):):
+        ) :
+        ps.has_default ? finalize_positionals(pspecs, pi + 1, np, toks, ti, nt, jsonx.obj_put(p_obj, ps.name, ps.default_val):, errors): :
+        ps.required ? finalize_positionals(pspecs, pi + 1, np, toks, ti, nt, jsonx.obj_put(p_obj, ps.name, nil):, list.push(errors, ParseErr("MISSING_REQUIRED", ps.name, "missing required argument {ps.name}")):): :
+        finalize_positionals(pspecs, pi + 1, np, toks, ti, nt, jsonx.obj_put(p_obj, ps.name, nil):, errors):
     }
 
     // --- Main argv scan loop ---
@@ -449,21 +377,13 @@ def clispec {
         using find_subcmd(spec.subcommands, 0, list.len(spec.subcommands):, tok): -> sub_hit
         using finalize_flags(vis.list_f, 0, list.len(vis.list_f):, cli_vals, env_tbl, jsonx.obj_empty:, jsonx.obj_empty:, errors): -> ff
         using finalize_positionals(spec.positionals, 0, list.len(spec.positionals):, pos_toks, 0, list.len(pos_toks):, jsonx.obj_empty:, tuple.get(ff, 2):): -> fp
-        if i >= argc {
-            ParseDone(list.is_empty(tuple.second(fp):):, cmd_path, tuple.get(ff, 0):, tuple.get(ff, 1):, tuple.first(fp):, tuple.second(fp):)
-        } else if !end_opts && tok == "--" {
-            parse_loop(argv, i + 1, argc, true, cmd_path, spec, vis, cli_vals, pos_toks, errors, env_tbl):
-        } else if !end_opts && ((tok == "--help" && help_long_free) || (tok == "-h" && help_short_free)) {
-            HelpOut(render_help(cmd_path, spec, vis):)
-        } else if !end_opts && str.starts_with(tok, "--"): {
-            parse_loop(argv, tuple.get(lres, 0):, argc, false, cmd_path, spec, vis, tuple.get(lres, 1):, pos_toks, tuple.get(lres, 2):, env_tbl):
-        } else if !end_opts && str.len(tok): > 1 && str.starts_with(tok, "-"): {
-            parse_loop(argv, tuple.get(sres, 0):, argc, false, cmd_path, spec, vis, tuple.get(sres, 1):, pos_toks, tuple.get(sres, 2):, env_tbl):
-        } else if !end_opts && list.is_empty(pos_toks): && !is_nil(sub_hit): {
-            parse_loop(argv, i + 1, argc, false, list.push(cmd_path, sub_hit.name):, sub_hit, build_visible(vis.list_f, sub_hit.flags):, cli_vals, pos_toks, errors, env_tbl):
-        } else {
-            parse_loop(argv, i + 1, argc, end_opts, cmd_path, spec, vis, cli_vals, list.push(pos_toks, tok):, errors, env_tbl):
-        }
+        i >= argc ? ParseDone(list.is_empty(tuple.second(fp):):, cmd_path, tuple.get(ff, 0):, tuple.get(ff, 1):, tuple.first(fp):, tuple.second(fp):) :
+        !end_opts && tok == "--" ? parse_loop(argv, i + 1, argc, true, cmd_path, spec, vis, cli_vals, pos_toks, errors, env_tbl): :
+        !end_opts && ((tok == "--help" && help_long_free) || (tok == "-h" && help_short_free)) ? HelpOut(render_help(cmd_path, spec, vis):) :
+        !end_opts && str.starts_with(tok, "--"): ? parse_loop(argv, tuple.get(lres, 0):, argc, false, cmd_path, spec, vis, tuple.get(lres, 1):, pos_toks, tuple.get(lres, 2):, env_tbl): :
+        !end_opts && str.len(tok): > 1 && str.starts_with(tok, "-"): ? parse_loop(argv, tuple.get(sres, 0):, argc, false, cmd_path, spec, vis, tuple.get(sres, 1):, pos_toks, tuple.get(sres, 2):, env_tbl): :
+        !end_opts && list.is_empty(pos_toks): && !is_nil(sub_hit): ? parse_loop(argv, i + 1, argc, false, list.push(cmd_path, sub_hit.name):, sub_hit, build_visible(vis.list_f, sub_hit.flags):, cli_vals, pos_toks, errors, env_tbl): :
+        parse_loop(argv, i + 1, argc, end_opts, cmd_path, spec, vis, cli_vals, list.push(pos_toks, tok):, errors, env_tbl):
     }
 
     def run_parse(root, target_argv, env_tbl) {
@@ -474,15 +394,10 @@ def clispec {
     def resolve_help_path(spec, cmd_path, vis, segs, i, n) {
         using list.get(segs, i): -> seg
         using find_subcmd(spec.subcommands, 0, list.len(spec.subcommands):, seg): -> sc
-        if i >= n {
-            result.ok(render_help(cmd_path, spec, vis):)
-        } else if seg == "" {
-            resolve_help_path(spec, cmd_path, vis, segs, i + 1, n):
-        } else if is_nil(sc): {
-            result.err("unknown subcommand '{seg}'")
-        } else {
-            resolve_help_path(sc, list.push(cmd_path, sc.name):, build_visible(vis.list_f, sc.flags):, segs, i + 1, n):
-        }
+        i >= n ? result.ok(render_help(cmd_path, spec, vis):) :
+        seg == "" ? resolve_help_path(spec, cmd_path, vis, segs, i + 1, n): :
+        is_nil(sc): ? result.err("unknown subcommand '{seg}'") :
+        resolve_help_path(sc, list.push(cmd_path, sc.name):, build_visible(vis.list_f, sc.flags):, segs, i + 1, n):
     }
 
     def errs_to_json(errs, i, n, acc) {
@@ -508,27 +423,27 @@ def parse_tool_cli(args, i, n, cfg) {
     using list.get(args, i): -> a
     using i + 1 < n -> has_next
     using list.get(args, i + 1): -> nxt
-    if i >= n {
+    i >= n ? (
         cfg.schema_path == "" ? result.err("missing required --schema <SPEC.json>") : result.ok(cfg)
-    } else if a == "--" && cfg.sub == "parse" {
+    ) :
+    a == "--" && cfg.sub == "parse" ? (
         cfg.schema_path == ""
             ? result.err("missing required --schema <SPEC.json>")
             : result.ok(cfg(target_argv = list.slice(args, i + 1, n):))
-    } else if a == "--schema" {
+    ) :
+    a == "--schema" ? (
         !has_next
             ? result.err("--schema requires a path")
             : parse_tool_cli(args, i + 2, n, cfg(schema_path = nxt)):
-    } else if str.starts_with(a, "--schema="): {
-        parse_tool_cli(args, i + 1, n, cfg(schema_path = str.slice(a, 9, str.len(a):):)):
-    } else if a == "--subcommand" && cfg.sub == "help" {
+    ) :
+    str.starts_with(a, "--schema="): ? parse_tool_cli(args, i + 1, n, cfg(schema_path = str.slice(a, 9, str.len(a):):)): :
+    a == "--subcommand" && cfg.sub == "help" ? (
         !has_next
             ? result.err("--subcommand requires a path")
             : parse_tool_cli(args, i + 2, n, cfg(subcmd_path = nxt)):
-    } else if str.starts_with(a, "--subcommand="): && cfg.sub == "help" {
-        parse_tool_cli(args, i + 1, n, cfg(subcmd_path = str.slice(a, 13, str.len(a):):)):
-    } else {
-        result.err("unexpected argument: {a}")
-    }
+    ) :
+    str.starts_with(a, "--subcommand="): && cfg.sub == "help" ? parse_tool_cli(args, i + 1, n, cfg(subcmd_path = str.slice(a, 13, str.len(a):):)): :
+    result.err("unexpected argument: {a}")
 }
 
 def build_env_map(pairs, i, n, tbl) {
@@ -555,21 +470,16 @@ def run_tool(cfg) {
         using clispec.resolve_help_path(sr.value, [sr.value.name], vis, segs, 0, list.len(segs):): -> hr
         using clispec.run_parse(sr.value, cfg.target_argv, env_tbl): -> outcome
         using jsonx.to_minify(clispec.outcome_to_json(outcome):): -> out_bytes
-        if !is(jr, result.ok): {
-            io.fail(2, "cli-spec: invalid schema JSON: {jr.error}\n"):
-        } else if !is(sr, result.ok): {
-            io.fail(2, "cli-spec: invalid schema: {sr.error}\n"):
-        } else if cfg.sub == "help" {
+        !is(jr, result.ok): ? io.fail(2, "cli-spec: invalid schema JSON: {jr.error}\n"): :
+        !is(sr, result.ok): ? io.fail(2, "cli-spec: invalid schema: {sr.error}\n"): :
+        cfg.sub == "help" ? (
             !is(hr, result.ok):
                 ? io.fail(2, "cli-spec: {hr.error}\n"):
                 : host.write_stdout(hr.value, host.flush(host.done()))
-        } else if is(outcome, HelpOut): {
-            host.write_stdout(outcome.text, host.flush(host.done()))
-        } else if outcome.ok {
-            host.write_stdout(bytes.push_byte(out_bytes, 0x0A):, host.flush(host.done()))
-        } else {
-            host.write_stdout(bytes.push_byte(out_bytes, 0x0A):, host.flush(io.fail(1, "cli-spec: validation failed\n"):))
-        }
+        ) :
+        is(outcome, HelpOut): ? host.write_stdout(outcome.text, host.flush(host.done())) :
+        outcome.ok ? host.write_stdout(bytes.push_byte(out_bytes, 0x0A):, host.flush(host.done())) :
+        host.write_stdout(bytes.push_byte(out_bytes, 0x0A):, host.flush(io.fail(1, "cli-spec: validation failed\n"):))
     }
 
     def after_schema(raw) {
@@ -592,15 +502,10 @@ def on_args(args) {
     using list.len(args): -> n
     using list.get(args, 0): -> sub
     using parse_tool_cli(args, 1, n, ToolCfg(sub = sub)): -> cr
-    if n == 0 {
-        io.fail(2, "cli-spec: missing subcommand (parse|help)\n"):
-    } else if sub != "parse" && sub != "help" {
-        io.fail(2, "cli-spec: unknown subcommand: {sub}\n"):
-    } else if !is(cr, result.ok): {
-        io.fail(2, "cli-spec: {cr.error}\n"):
-    } else {
-        run_tool(cr.value):
-    }
+    n == 0 ? io.fail(2, "cli-spec: missing subcommand (parse|help)\n"): :
+    sub != "parse" && sub != "help" ? io.fail(2, "cli-spec: unknown subcommand: {sub}\n"): :
+    !is(cr, result.ok): ? io.fail(2, "cli-spec: {cr.error}\n"): :
+    run_tool(cr.value):
 }
 
 entry prod io.with_args(on_args):

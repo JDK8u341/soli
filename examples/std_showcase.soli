@@ -10,16 +10,14 @@ def add(k) {
 }
 
 def positive_only(x) {
-    if x > 0 { option.some(x) } else { option.none }
+    x > 0 ? option.some(x)  :
+    option.none 
 }
 
 def safe_div(denom) {
     def apply(num) {
-        if denom == 0 {
-            result.err("division by zero")
-        } else {
-            result.ok(num / denom)
-        }
+        denom == 0 ? result.err("division by zero") :
+        result.ok(num / denom)
     }
     apply
 }
@@ -27,11 +25,8 @@ def safe_div(denom) {
 def annotate_err(e) { "error: {e}" }
 
 def count_pass(acc, ok) {
-    if ok {
-        (tuple.first(acc): + 1, tuple.second(acc):)
-    } else {
-        (tuple.first(acc):, tuple.second(acc): + 1)
-    }
+    ok ? (tuple.first(acc): + 1, tuple.second(acc):) :
+    (tuple.first(acc):, tuple.second(acc): + 1)
 }
 
 def main {

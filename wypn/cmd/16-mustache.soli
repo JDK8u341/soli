@@ -1,5 +1,5 @@
 // Challenge #16: Logic-Less Mustache Template Engine (`mustache`)
-// Idiomatic 7-keyword Pure Soli: compiled AST + partial cache + `jsonx` + `mapx` + `std/io`.
+// Idiomatic 5-keyword Pure Soli: compiled AST + partial cache + `jsonx` + `mapx` + `std/io`.
 import "../lib/coreio.soli"
 import "../lib/mapx.soli"
 import "../lib/jsonx.soli"
@@ -59,13 +59,9 @@ def mustache_core {
         using trim_l(t, e1, n): -> s2
         using scan_non_ht(t, s2, n): -> e2
         using bytes.slice(t, s2, e2): -> d2
-        if n == 0 || e1 == 0 || s2 == e1 || e2 == s2 || e2 != n {
-            result.err("invalid delimiter tag")
-        } else if bytes.index_of(d1, 0x3D, 0): >= 0 || bytes.index_of(d2, 0x3D, 0): >= 0 {
-            result.err("delimiter cannot contain '='")
-        } else {
-            result.ok((d1, d2))
-        }
+        n == 0 || e1 == 0 || s2 == e1 || e2 == s2 || e2 != n ? result.err("invalid delimiter tag") :
+        bytes.index_of(d1, 0x3D, 0): >= 0 || bytes.index_of(d2, 0x3D, 0): >= 0 ? result.err("delimiter cannot contain '='") :
+        result.ok((d1, d2))
     }
 
     // --- Tokenizer ---
@@ -85,72 +81,57 @@ def mustache_core {
         using b0 == 0x23 ? 2 : (b0 == 0x5E ? 3 : (b0 == 0x2F ? 4 : (b0 == 0x3E ? 5 : 1))) -> sig_kind
         using bytes.to_str(trim_ht(raw):): -> var_name
         using parse_delim_spec(bytes.slice(raw, 1, rlen - 1):): -> dr
-        if hit < 0 {
-            result.ok(pos < n ? list.push(acc, (0, bytes.slice(src, pos, n):)): : acc)
-        } else if is_triple {
-            if tclose < 0 {
-                result.err("unclosed triple mustache tag")
-            } else if bytes.is_empty(tname): {
-                result.err("empty triple mustache tag")
-            } else {
-                tok_loop(src, tclose + 3, n, open_d, close_d, list.push(acc1, (1, 1, bytes.to_str(tname):, bytes.empty:)):):
-            }
-        } else if cclose < 0 {
-            result.err("unclosed mustache tag")
-        } else if rlen == 0 {
-            result.err("empty mustache tag")
-        } else if b0 == 0x21 { // !
-            tok_loop(src, cclose + bytes.len(close_d):, n, open_d, close_d, list.push(acc1, (1, 6, "", bytes.empty:)):):
-        } else if b0 == 0x3D { // =
-            if rlen < 2 || bytes.get(raw, rlen - 1): != 0x3D {
-                result.err("malformed set-delimiter tag")
-            } else if !is(dr, result.ok): {
-                dr
-            } else {
-                tok_loop(src, cclose + bytes.len(close_d):, n, tuple.first(dr.value):, tuple.second(dr.value):, list.push(acc1, (1, 7, "", bytes.empty:)):):
-            }
-        } else if b0 == 0x23 || b0 == 0x5E || b0 == 0x2F || b0 == 0x3E || b0 == 0x26 {
+        hit < 0 ? result.ok(pos < n ? list.push(acc, (0, bytes.slice(src, pos, n):)): : acc) :
+        is_triple ? (
+            tclose < 0 ? result.err("unclosed triple mustache tag") :
+            bytes.is_empty(tname): ? result.err("empty triple mustache tag") :
+            tok_loop(src, tclose + 3, n, open_d, close_d, list.push(acc1, (1, 1, bytes.to_str(tname):, bytes.empty:)):):
+        ) :
+        cclose < 0 ? result.err("unclosed mustache tag") :
+        rlen == 0 ? result.err("empty mustache tag") :
+        b0 == 0x21 ? (
+            // !
+                       tok_loop(src, cclose + bytes.len(close_d):, n, open_d, close_d, list.push(acc1, (1, 6, "", bytes.empty:)):):
+        ) :
+        b0 == 0x3D ? (
+            // =
+                       rlen < 2 || bytes.get(raw, rlen - 1): != 0x3D ? result.err("malformed set-delimiter tag") :
+                       !is(dr, result.ok): ? dr :
+                       tok_loop(src, cclose + bytes.len(close_d):, n, tuple.first(dr.value):, tuple.second(dr.value):, list.push(acc1, (1, 7, "", bytes.empty:)):):
+        ) :
+        b0 == 0x23 || b0 == 0x5E || b0 == 0x2F || b0 == 0x3E || b0 == 0x26 ? (
             str.is_empty(sig_name):
                 ? result.err("empty tag name")
                 : tok_loop(src, cclose + bytes.len(close_d):, n, open_d, close_d, list.push(acc1, (1, sig_kind, sig_name, bytes.empty:)):):
-        } else {
-            str.is_empty(var_name):
-                ? result.err("empty variable tag")
-                : tok_loop(src, cclose + bytes.len(close_d):, n, open_d, close_d, list.push(acc1, (1, 0, var_name, bytes.empty:)):):
-        }
+        ) :
+        str.is_empty(var_name):
+            ? result.err("empty variable tag")
+            : tok_loop(src, cclose + bytes.len(close_d):, n, open_d, close_d, list.push(acc1, (1, 0, var_name, bytes.empty:)):):
     }
 
     // Split TEXT tokens at every '\n' so every logical line ends cleanly on a token boundary.
     def split_text_lines(bs, pos, n, acc) {
         using bytes.index_of(bs, 0x0A, pos): -> nl
-        if pos >= n {
-            acc
-        } else if nl < 0 {
-            list.push(acc, (0, bytes.slice(bs, pos, n):)):
-        } else {
-            split_text_lines(bs, nl + 1, n, list.push(acc, (0, bytes.slice(bs, pos, nl + 1):)):):
-        }
+        pos >= n ? acc :
+        nl < 0 ? list.push(acc, (0, bytes.slice(bs, pos, n):)): :
+        split_text_lines(bs, nl + 1, n, list.push(acc, (0, bytes.slice(bs, pos, nl + 1):)):):
     }
 
     def split_tokens_lines(toks, i, n, acc) {
         using list.get(toks, i): -> t
-        if i >= n {
-            acc
-        } else if tuple.get(t, 0): == 0 {
-            split_tokens_lines(toks, i + 1, n, split_text_lines(tuple.get(t, 1):, 0, bytes.len(tuple.get(t, 1):):, acc):):
-        } else {
-            split_tokens_lines(toks, i + 1, n, list.push(acc, t):):
-        }
+        i >= n ? acc :
+        tuple.get(t, 0): == 0 ? split_tokens_lines(toks, i + 1, n, split_text_lines(tuple.get(t, 1):, 0, bytes.len(tuple.get(t, 1):):, acc):): :
+        split_tokens_lines(toks, i + 1, n, list.push(acc, t):):
     }
 
     // Check if a TEXT chunk consists only of ASCII space/tab plus optional trailing \r\n or \n.
     def is_ws_only_text(bs, i, n) {
         using bytes.get(bs, i): -> b
-        if i >= n { true }
-        else if b == 0x20 || b == 0x09 { is_ws_only_text(bs, i + 1, n): }
-        else if b == 0x0A && i + 1 == n { true }
-        else if b == 0x0D && i + 2 == n && bytes.get(bs, i + 1): == 0x0A { true }
-        else { false }
+        i >= n ? true :
+        b == 0x20 || b == 0x09 ? is_ws_only_text(bs, i + 1, n): :
+        b == 0x0A && i + 1 == n ? true :
+        b == 0x0D && i + 2 == n && bytes.get(bs, i + 1): == 0x0A ? true :
+        false
     }
 
     def text_ends_nl(bs) {
@@ -160,9 +141,9 @@ def mustache_core {
 
     def find_line_end(toks, i, n) {
         using list.get(toks, i): -> t
-        if i >= n { n }
-        else if tuple.get(t, 0): == 0 && text_ends_nl(tuple.get(t, 1):): { i + 1 }
-        else { find_line_end(toks, i + 1, n): }
+        i >= n ? n :
+        tuple.get(t, 0): == 0 && text_ends_nl(tuple.get(t, 1):): ? i + 1 :
+        find_line_end(toks, i + 1, n):
     }
 
     // Inspect logical line toks[lo..hi): returns (is_standalone, standalone_count, leading_indent_bytes)
@@ -170,53 +151,39 @@ def mustache_core {
         using list.get(toks, i): -> t
         using tuple.get(t, 0): -> ty
         using tuple.get(t, 1): -> p1
-        if i >= hi {
-            (st_cnt >= 1 && !has_non_st, st_cnt, lead_ws)
-        } else if ty == 0 {
-            if !is_ws_only_text(p1, 0, bytes.len(p1):): {
-                (false, 0, bytes.empty:)
-            } else if !saw_tag {
-                scan_line_meta(toks, i + 1, hi, st_cnt, has_non_st, false, bytes.concat(lead_ws, p1):):
-            } else {
-                scan_line_meta(toks, i + 1, hi, st_cnt, has_non_st, true, lead_ws):
-            }
-        } else if p1 >= 2 {
-            scan_line_meta(toks, i + 1, hi, st_cnt + 1, has_non_st, true, lead_ws):
-        } else {
-            (false, 0, bytes.empty:)
-        }
+        i >= hi ? (st_cnt >= 1 && !has_non_st, st_cnt, lead_ws) :
+        ty == 0 ? (
+            !is_ws_only_text(p1, 0, bytes.len(p1):): ? (false, 0, bytes.empty:) :
+            !saw_tag ? scan_line_meta(toks, i + 1, hi, st_cnt, has_non_st, false, bytes.concat(lead_ws, p1):): :
+            scan_line_meta(toks, i + 1, hi, st_cnt, has_non_st, true, lead_ws):
+        ) :
+        p1 >= 2 ? scan_line_meta(toks, i + 1, hi, st_cnt + 1, has_non_st, true, lead_ws): :
+        (false, 0, bytes.empty:)
     }
 
     def emit_line_tokens(toks, i, hi, is_st, st_cnt, lead_ws, acc) {
         using list.get(toks, i): -> t
         using tuple.get(t, 0): -> ty
         using tuple.get(t, 1): -> kind
-        if i >= hi {
-            acc
-        } else if ty == 0 {
+        i >= hi ? acc :
+        ty == 0 ? (
             is_st
                 ? emit_line_tokens(toks, i + 1, hi, is_st, st_cnt, lead_ws, acc):
                 : emit_line_tokens(toks, i + 1, hi, is_st, st_cnt, lead_ws, list.push(acc, t):):
-        } else if kind == 6 || kind == 7 {
-            emit_line_tokens(toks, i + 1, hi, is_st, st_cnt, lead_ws, acc):
-        } else if kind == 5 && is_st && st_cnt == 1 {
-            emit_line_tokens(toks, i + 1, hi, is_st, st_cnt, lead_ws, list.push(acc, (1, 5, tuple.get(t, 2):, lead_ws)):):
-        } else {
-            emit_line_tokens(toks, i + 1, hi, is_st, st_cnt, lead_ws, list.push(acc, t):):
-        }
+        ) :
+        kind == 6 || kind == 7 ? emit_line_tokens(toks, i + 1, hi, is_st, st_cnt, lead_ws, acc): :
+        kind == 5 && is_st && st_cnt == 1 ? emit_line_tokens(toks, i + 1, hi, is_st, st_cnt, lead_ws, list.push(acc, (1, 5, tuple.get(t, 2):, lead_ws)):): :
+        emit_line_tokens(toks, i + 1, hi, is_st, st_cnt, lead_ws, list.push(acc, t):):
     }
 
     def strip_standalone_lines(toks, i, n, acc) {
         using find_line_end(toks, i, n): -> hi
         using scan_line_meta(toks, i, hi, 0, false, false, bytes.empty:): -> meta
-        if i >= n {
-            acc
-        } else {
-            strip_standalone_lines(
-                toks, hi, n,
-                emit_line_tokens(toks, i, hi, tuple.get(meta, 0):, tuple.get(meta, 1):, tuple.get(meta, 2):, acc):
-            ):
-        }
+        i >= n ? acc :
+        strip_standalone_lines(
+            toks, hi, n,
+            emit_line_tokens(toks, i, hi, tuple.get(meta, 0):, tuple.get(meta, 1):, tuple.get(meta, 2):, acc):
+        ):
     }
 
     // --- Section Tree Parser: parse_ast(toks, i, n, stop_name) -> result.ok((nodes, next_i)) ---
@@ -226,33 +193,26 @@ def mustache_core {
         using tuple.get(t, 1): -> p1
         using tuple.get(t, 2): -> name
         using parse_ast_loop(toks, i + 1, n, name, []): -> sub_r
-        if i >= n {
+        i >= n ? (
             stop_name == ""
                 ? result.ok((acc, i))
                 : result.err("unclosed section '{stop_name}'")
-        } else if ty == 0 {
-            parse_ast_loop(toks, i + 1, n, stop_name, list.push(acc, (0, p1)):):
-        } else if p1 == 0 {
-            parse_ast_loop(toks, i + 1, n, stop_name, list.push(acc, (1, name, true)):):
-        } else if p1 == 1 {
-            parse_ast_loop(toks, i + 1, n, stop_name, list.push(acc, (1, name, false)):):
-        } else if p1 == 5 {
-            parse_ast_loop(toks, i + 1, n, stop_name, list.push(acc, (3, name, tuple.get(t, 3):)):):
-        } else if p1 == 2 || p1 == 3 {
+        ) :
+        ty == 0 ? parse_ast_loop(toks, i + 1, n, stop_name, list.push(acc, (0, p1)):): :
+        p1 == 0 ? parse_ast_loop(toks, i + 1, n, stop_name, list.push(acc, (1, name, true)):): :
+        p1 == 1 ? parse_ast_loop(toks, i + 1, n, stop_name, list.push(acc, (1, name, false)):): :
+        p1 == 5 ? parse_ast_loop(toks, i + 1, n, stop_name, list.push(acc, (3, name, tuple.get(t, 3):)):): :
+        p1 == 2 || p1 == 3 ? (
             !is(sub_r, result.ok):
                 ? sub_r
                 : parse_ast_loop(toks, tuple.second(sub_r.value):, n, stop_name, list.push(acc, (2, name, p1 == 3, tuple.first(sub_r.value):)):):
-        } else if p1 == 4 {
-            if stop_name == "" {
-                result.err("unexpected closing section tag '{name}'")
-            } else if name != stop_name {
-                result.err("mismatched section closing tag: expected '{stop_name}', got '{name}'")
-            } else {
-                result.ok((acc, i + 1))
-            }
-        } else {
-            parse_ast_loop(toks, i + 1, n, stop_name, acc):
-        }
+        ) :
+        p1 == 4 ? (
+            stop_name == "" ? result.err("unexpected closing section tag '{name}'") :
+            name != stop_name ? result.err("mismatched section closing tag: expected '{stop_name}', got '{name}'") :
+            result.ok((acc, i + 1))
+        ) :
+        parse_ast_loop(toks, i + 1, n, stop_name, acc):
     }
 
     def compile(src) {
@@ -260,23 +220,18 @@ def mustache_core {
         using split_tokens_lines(tr.value, 0, list.len(tr.value):, []): -> ltoks
         using strip_standalone_lines(ltoks, 0, list.len(ltoks):, []): -> stoks
         using parse_ast_loop(stoks, 0, list.len(stoks):, "", []): -> ar
-        if !is(tr, result.ok): { tr }
-        else if !is(ar, result.ok): { ar }
-        else { result.ok(tuple.first(ar.value):) }
+        !is(tr, result.ok): ? tr :
+        !is(ar, result.ok): ? ar :
+        result.ok(tuple.first(ar.value):)
     }
 
     // Apply partial indentation to partial source BEFORE compiling
     def indent_loop(src, pos, n, indent, acc) {
         using bytes.index_of(src, 0x0A, pos): -> nl
-        if pos >= n {
-            acc
-        } else if nl < 0 {
-            bytes.concat(acc, bytes.slice(src, pos, n):):
-        } else if nl + 1 >= n {
-            bytes.concat(acc, bytes.slice(src, pos, n):):
-        } else {
-            indent_loop(src, nl + 1, n, indent, bytes.concat(acc, bytes.slice(src, pos, nl + 1):, indent):):
-        }
+        pos >= n ? acc :
+        nl < 0 ? bytes.concat(acc, bytes.slice(src, pos, n):): :
+        nl + 1 >= n ? bytes.concat(acc, bytes.slice(src, pos, n):): :
+        indent_loop(src, nl + 1, n, indent, bytes.concat(acc, bytes.slice(src, pos, nl + 1):, indent):):
     }
 
     def apply_indent(src, indent) {
@@ -290,15 +245,10 @@ def mustache_core {
         using list.get(nodes, i): -> nd
         using tuple.get(nd, 0): -> ty
         using tuple.get(nd, 3): -> body
-        if i >= n {
-            acc
-        } else if ty == 3 {
-            collect_partials(nodes, i + 1, n, list.push(acc, tuple.get(nd, 1):):):
-        } else if ty == 2 {
-            collect_partials(nodes, i + 1, n, collect_partials(body, 0, list.len(body):, acc):):
-        } else {
-            collect_partials(nodes, i + 1, n, acc):
-        }
+        i >= n ? acc :
+        ty == 3 ? collect_partials(nodes, i + 1, n, list.push(acc, tuple.get(nd, 1):):): :
+        ty == 2 ? collect_partials(nodes, i + 1, n, collect_partials(body, 0, list.len(body):, acc):): :
+        collect_partials(nodes, i + 1, n, acc):
     }
 
     def is_safe_partial_name(name) {
@@ -312,65 +262,45 @@ def mustache_core {
     def find_in_stack(stack, idx, key) {
         using list.get(stack, idx): -> frame
         using jsonx.obj_lookup(frame, key): -> lu
-        if idx < 0 {
-            (false, nil)
-        } else if jsonx.is_obj(frame): && tuple.first(lu): {
-            lu
-        } else {
-            find_in_stack(stack, idx - 1, key):
-        }
+        idx < 0 ? (false, nil) :
+        jsonx.is_obj(frame): && tuple.first(lu): ? lu :
+        find_in_stack(stack, idx - 1, key):
     }
 
     def descend_dotted(cur, segs, i, n) {
         using jsonx.obj_lookup(cur, list.get(segs, i):): -> lu
-        if i >= n {
-            (true, cur)
-        } else if jsonx.is_obj(cur): && tuple.first(lu): {
-            descend_dotted(tuple.second(lu):, segs, i + 1, n):
-        } else {
-            (false, nil)
-        }
+        i >= n ? (true, cur) :
+        jsonx.is_obj(cur): && tuple.first(lu): ? descend_dotted(tuple.second(lu):, segs, i + 1, n): :
+        (false, nil)
     }
 
     def lookup_name(stack, name) {
         using str.split(name, "."): -> segs
         using find_in_stack(stack, list.len(stack): - 1, list.get(segs, 0):): -> first
-        if name == "." {
-            (true, list.last(stack):)
-        } else if !tuple.first(first): {
-            (false, nil)
-        } else if list.len(segs): == 1 {
-            first
-        } else {
-            descend_dotted(tuple.second(first):, segs, 1, list.len(segs):):
-        }
+        name == "." ? (true, list.last(stack):) :
+        !tuple.first(first): ? (false, nil) :
+        list.len(segs): == 1 ? first :
+        descend_dotted(tuple.second(first):, segs, 1, list.len(segs):):
     }
 
     // Exact Mustache truthiness: falsy iff MISS | null | false | "" | []
     def is_truthy(found, val) {
-        if !found || jsonx.is_null(val): { false }
-        else if jsonx.is_bool(val): { val }
-        else if jsonx.is_str(val): { !str.is_empty(val): }
-        else if jsonx.is_arr(val): { !list.is_empty(val): }
-        else { true }
+        !found || jsonx.is_null(val): ? false :
+        jsonx.is_bool(val): ? val :
+        jsonx.is_str(val): ? !str.is_empty(val): :
+        jsonx.is_arr(val): ? !list.is_empty(val): :
+        true
     }
 
     // Exact Mustache stringification
     def stringify_val(found, val) {
         using jsonx.num_to_float(val): -> rf
-        if !found || jsonx.is_null(val): || jsonx.is_arr(val): || jsonx.is_obj(val): {
-            bytes.empty:
-        } else if jsonx.is_str(val): {
-            bytes.from_str(val):
-        } else if jsonx.is_bool(val): {
-            bytes.from_str(val ? "true" : "false"):
-        } else if type_of(val): == "Int" {
-            bytes.from_str(to_str(val):):
-        } else if is(rf, result.ok): && float.is_finite(rf.value): {
-            bytes.from_str(float.format_jcs(rf.value):):
-        } else {
-            val
-        }
+        !found || jsonx.is_null(val): || jsonx.is_arr(val): || jsonx.is_obj(val): ? bytes.empty: :
+        jsonx.is_str(val): ? bytes.from_str(val): :
+        jsonx.is_bool(val): ? bytes.from_str(val ? "true" : "false"): :
+        type_of(val): == "Int" ? bytes.from_str(to_str(val):): :
+        is(rf, result.ok): && float.is_finite(rf.value): ? bytes.from_str(float.format_jcs(rf.value):): :
+        val
     }
 
     // HTML escape exact 4 chars: & < > " (leave ' literal!)
@@ -381,11 +311,10 @@ def mustache_core {
         using b == 0x26 ? tuple.get(must_const:, 1):
             : (b == 0x3C ? tuple.get(must_const:, 2):
             : (b == 0x3E ? tuple.get(must_const:, 3): : tuple.get(must_const:, 4):)) -> rep
-        if hit < 0 {
+        hit < 0 ? (
             pos < n ? bytes.concat(acc, bytes.slice(bs, pos, n):): : acc
-        } else {
-            html_escape_loop(bs, hit + 1, n, stops, bytes.concat(pre, rep):):
-        }
+        ) :
+        html_escape_loop(bs, hit + 1, n, stops, bytes.concat(pre, rep):):
     }
 
     def html_escape(bs) {
@@ -396,13 +325,9 @@ def mustache_core {
     // Returns result.ok((out_bytes, cache_map))
     def render_arr_items(body, items, idx, n, stack, partials, cache, depth, max_depth, out) {
         using render_nodes(body, 0, list.len(body):, list.push(stack, list.get(items, idx):):, partials, cache, depth, max_depth, out): -> rr
-        if idx >= n {
-            result.ok((out, cache))
-        } else if !is(rr, result.ok): {
-            rr
-        } else {
-            render_arr_items(body, items, idx + 1, n, stack, partials, tuple.second(rr.value):, depth, max_depth, tuple.first(rr.value):):
-        }
+        idx >= n ? result.ok((out, cache)) :
+        !is(rr, result.ok): ? rr :
+        render_arr_items(body, items, idx + 1, n, stack, partials, tuple.second(rr.value):, depth, max_depth, tuple.first(rr.value):):
     }
 
     def render_partial(name, indent, stack, partials, cache, depth, max_depth, out) {
@@ -411,19 +336,12 @@ def mustache_core {
         using mapx.get(partials, bytes.from_str(name):): -> raw_src
         using compile(apply_indent(raw_src, indent):): -> cr
         using mapx.put(cache, ckey, cr.value): -> cache2
-        if !is_safe_partial_name(name): {
-            result.err("unsafe partial name: {name}")
-        } else if depth + 1 > max_depth {
-            result.err("partial recursion depth exceeds max-depth {max_depth}")
-        } else if !is_nil(cached): {
-            render_nodes(cached, 0, list.len(cached):, stack, partials, cache, depth + 1, max_depth, out):
-        } else if is_nil(raw_src): {
-            result.ok((out, cache))
-        } else if !is(cr, result.ok): {
-            cr
-        } else {
-            render_nodes(cr.value, 0, list.len(cr.value):, stack, partials, cache2, depth + 1, max_depth, out):
-        }
+        !is_safe_partial_name(name): ? result.err("unsafe partial name: {name}") :
+        depth + 1 > max_depth ? result.err("partial recursion depth exceeds max-depth {max_depth}") :
+        !is_nil(cached): ? render_nodes(cached, 0, list.len(cached):, stack, partials, cache, depth + 1, max_depth, out): :
+        is_nil(raw_src): ? result.ok((out, cache)) :
+        !is(cr, result.ok): ? cr :
+        render_nodes(cr.value, 0, list.len(cr.value):, stack, partials, cache2, depth + 1, max_depth, out):
     }
 
     def render_nodes(nodes, i, n, stack, partials, cache, depth, max_depth, out) {
@@ -439,41 +357,30 @@ def mustache_core {
         using render_arr_items(p3, tuple.second(lu):, 0, list.len(tuple.second(lu):):, stack, partials, cache, depth, max_depth, out): -> arr_r
         using render_nodes(p3, 0, list.len(p3):, list.push(stack, tuple.second(lu):):, partials, cache, depth, max_depth, out): -> sec_r
         using render_partial(p1, p2, stack, partials, cache, depth, max_depth, out): -> pr
-        if i >= n {
-            result.ok((out, cache))
-        } else if ty == 0 {
-            render_nodes(nodes, i + 1, n, stack, partials, cache, depth, max_depth, bytes.concat(out, p1):):
-        } else if ty == 1 {
-            render_nodes(nodes, i + 1, n, stack, partials, cache, depth, max_depth, bytes.concat(out, p2 ? html_escape(sval): : sval):):
-        } else if ty == 2 {
-            if p2 {
+        i >= n ? result.ok((out, cache)) :
+        ty == 0 ? render_nodes(nodes, i + 1, n, stack, partials, cache, depth, max_depth, bytes.concat(out, p1):): :
+        ty == 1 ? render_nodes(nodes, i + 1, n, stack, partials, cache, depth, max_depth, bytes.concat(out, p2 ? html_escape(sval): : sval):): :
+        ty == 2 ? (
+            p2 ? (
                 // inverted section ^
-                if truth {
-                    render_nodes(nodes, i + 1, n, stack, partials, cache, depth, max_depth, out):
-                } else if !is(inv_r, result.ok): {
-                    inv_r
-                } else {
-                    render_nodes(nodes, i + 1, n, stack, partials, tuple.second(inv_r.value):, depth, max_depth, tuple.first(inv_r.value):):
-                }
-            } else {
-                // normal section #
-                if !truth {
-                    render_nodes(nodes, i + 1, n, stack, partials, cache, depth, max_depth, out):
-                } else if jsonx.is_arr(tuple.second(lu):): {
-                    !is(arr_r, result.ok):
-                        ? arr_r
-                        : render_nodes(nodes, i + 1, n, stack, partials, tuple.second(arr_r.value):, depth, max_depth, tuple.first(arr_r.value):):
-                } else {
-                    !is(sec_r, result.ok):
-                        ? sec_r
-                        : render_nodes(nodes, i + 1, n, stack, partials, tuple.second(sec_r.value):, depth, max_depth, tuple.first(sec_r.value):):
-                }
-            }
-        } else {
-            !is(pr, result.ok):
-                ? pr
-                : render_nodes(nodes, i + 1, n, stack, partials, tuple.second(pr.value):, depth, max_depth, tuple.first(pr.value):):
-        }
+                truth ? render_nodes(nodes, i + 1, n, stack, partials, cache, depth, max_depth, out): :
+                !is(inv_r, result.ok): ? inv_r :
+                render_nodes(nodes, i + 1, n, stack, partials, tuple.second(inv_r.value):, depth, max_depth, tuple.first(inv_r.value):):
+            ) :
+            // normal section #
+            !truth ? render_nodes(nodes, i + 1, n, stack, partials, cache, depth, max_depth, out): :
+            jsonx.is_arr(tuple.second(lu):): ? (
+                !is(arr_r, result.ok):
+                    ? arr_r
+                    : render_nodes(nodes, i + 1, n, stack, partials, tuple.second(arr_r.value):, depth, max_depth, tuple.first(arr_r.value):):
+            ) :
+            !is(sec_r, result.ok):
+                ? sec_r
+                : render_nodes(nodes, i + 1, n, stack, partials, tuple.second(sec_r.value):, depth, max_depth, tuple.first(sec_r.value):):
+        ) :
+        !is(pr, result.ok):
+            ? pr
+            : render_nodes(nodes, i + 1, n, stack, partials, tuple.second(pr.value):, depth, max_depth, tuple.first(pr.value):):
     }
 }
 
@@ -485,41 +392,38 @@ def parse_cli(args, i, n, cfg) {
     using list.get(args, i + 1): -> nxt
     using parse_int(nxt): -> d_nxt
     using parse_int(str.slice(a, 12, str.len(a):):): -> d_eq
-    if i >= n {
-        if cfg.tmpl_path == "" || cfg.data_path == "" {
-            result.err("--template and --data are required")
-        } else if cfg.tmpl_path == "-" && cfg.data_path == "-" {
-            result.err("--template and --data cannot both be '-'")
-        } else {
-            result.ok(cfg)
-        }
-    } else if a == "--template" {
+    i >= n ? (
+        cfg.tmpl_path == "" || cfg.data_path == "" ? result.err("--template and --data are required") :
+        cfg.tmpl_path == "-" && cfg.data_path == "-" ? result.err("--template and --data cannot both be '-'") :
+        result.ok(cfg)
+    ) :
+    a == "--template" ? (
         !has_next ? result.err("--template requires a path") : parse_cli(args, i + 2, n, cfg(tmpl_path = nxt)):
-    } else if str.starts_with(a, "--template="): {
-        parse_cli(args, i + 1, n, cfg(tmpl_path = str.slice(a, 11, str.len(a):):)):
-    } else if a == "--data" {
+    ) :
+    str.starts_with(a, "--template="): ? parse_cli(args, i + 1, n, cfg(tmpl_path = str.slice(a, 11, str.len(a):):)): :
+    a == "--data" ? (
         !has_next ? result.err("--data requires a path") : parse_cli(args, i + 2, n, cfg(data_path = nxt)):
-    } else if str.starts_with(a, "--data="): {
-        parse_cli(args, i + 1, n, cfg(data_path = str.slice(a, 7, str.len(a):):)):
-    } else if a == "--partials" {
+    ) :
+    str.starts_with(a, "--data="): ? parse_cli(args, i + 1, n, cfg(data_path = str.slice(a, 7, str.len(a):):)): :
+    a == "--partials" ? (
         !has_next ? result.err("--partials requires a dir") : parse_cli(args, i + 2, n, cfg(partials_dir = nxt)):
-    } else if str.starts_with(a, "--partials="): {
-        parse_cli(args, i + 1, n, cfg(partials_dir = str.slice(a, 11, str.len(a):):)):
-    } else if a == "--partials-json" {
+    ) :
+    str.starts_with(a, "--partials="): ? parse_cli(args, i + 1, n, cfg(partials_dir = str.slice(a, 11, str.len(a):):)): :
+    a == "--partials-json" ? (
         !has_next ? result.err("--partials-json requires a path") : parse_cli(args, i + 2, n, cfg(partials_json = nxt)):
-    } else if str.starts_with(a, "--partials-json="): {
-        parse_cli(args, i + 1, n, cfg(partials_json = str.slice(a, 16, str.len(a):):)):
-    } else if a == "--max-depth" {
-        if !has_next { result.err("--max-depth requires an integer >= 1") }
-        else if !is(d_nxt, result.ok): || d_nxt.value <= 0 { result.err("invalid --max-depth: {nxt}") }
-        else { parse_cli(args, i + 2, n, cfg(max_depth = d_nxt.value)): }
-    } else if str.starts_with(a, "--max-depth="): {
+    ) :
+    str.starts_with(a, "--partials-json="): ? parse_cli(args, i + 1, n, cfg(partials_json = str.slice(a, 16, str.len(a):):)): :
+    a == "--max-depth" ? (
+        !has_next ? result.err("--max-depth requires an integer >= 1") :
+        !is(d_nxt, result.ok): || d_nxt.value <= 0 ? result.err("invalid --max-depth: {nxt}") :
+        parse_cli(args, i + 2, n, cfg(max_depth = d_nxt.value)):
+    ) :
+    str.starts_with(a, "--max-depth="): ? (
         !is(d_eq, result.ok): || d_eq.value <= 0
             ? result.err("invalid --max-depth: {a}")
             : parse_cli(args, i + 1, n, cfg(max_depth = d_eq.value)):
-    } else {
-        result.err("unknown argument: {a}")
-    }
+    ) :
+    result.err("unknown argument: {a}")
 }
 
 def read_all_stdin(acc, on_done) {
@@ -538,9 +442,9 @@ def read_src(path, on_ok, on_err) {
 
 def load_partials_json_map(pairs, i, n, tbl) {
     using list.get(pairs, i): -> p
-    if i >= n { result.ok(tbl) }
-    else if !jsonx.is_str(tuple.second(p):): { result.err("partials-json values must be strings") }
-    else { load_partials_json_map(pairs, i + 1, n, mapx.put(tbl, bytes.from_str(tuple.first(p):):, bytes.from_str(tuple.second(p):):):): }
+    i >= n ? result.ok(tbl) :
+    !jsonx.is_str(tuple.second(p):): ? result.err("partials-json values must be strings") :
+    load_partials_json_map(pairs, i + 1, n, mapx.put(tbl, bytes.from_str(tuple.first(p):):, bytes.from_str(tuple.second(p):):):):
 }
 
 def run_mustache(cfg) {
@@ -565,13 +469,9 @@ def run_mustache(cfg) {
         def on_read_p(r) {
             using mustache_core.compile(r.value): -> pcr
             using mustache_core.collect_partials(pcr.value, 0, list.len(pcr.value):, queue): -> q2
-            if !is(r, result.ok): {
-                fail1("{fpath}: {r.error}"):
-            } else if !is(pcr, result.ok): {
-                fail1("partial '{pname}': {pcr.error}"):
-            } else {
-                preload_partials(q2, qi + 1, mapx.put(seen, pkb, true):, mapx.put(partials_tbl, pkb, r.value):, root_ast, data_val):
-            }
+            !is(r, result.ok): ? fail1("{fpath}: {r.error}"): :
+            !is(pcr, result.ok): ? fail1("partial '{pname}': {pcr.error}"): :
+            preload_partials(q2, qi + 1, mapx.put(seen, pkb, true):, mapx.put(partials_tbl, pkb, r.value):, root_ast, data_val):
         }
 
         def on_exists(ex) {
@@ -580,46 +480,36 @@ def run_mustache(cfg) {
                 : preload_partials(queue, qi + 1, mapx.put(seen, pkb, true):, partials_tbl, root_ast, data_val):
         }
 
-        if qi >= list.len(queue): {
-            finish_render(root_ast, data_val, partials_tbl):
-        } else if !mustache_core.is_safe_partial_name(pname): {
-            fail1("unsafe partial name: {pname}"):
-        } else if !is_nil(mapx.get(seen, pkb):): {
-            preload_partials(queue, qi + 1, seen, partials_tbl, root_ast, data_val):
-        } else if !is_nil(existing_src): {
+        qi >= list.len(queue): ? finish_render(root_ast, data_val, partials_tbl): :
+        !mustache_core.is_safe_partial_name(pname): ? fail1("unsafe partial name: {pname}"): :
+        !is_nil(mapx.get(seen, pkb):): ? preload_partials(queue, qi + 1, seen, partials_tbl, root_ast, data_val): :
+        !is_nil(existing_src): ? (
             !is(existing_cr, result.ok):
                 ? fail1("partial '{pname}': {existing_cr.error}"):
                 : preload_partials(existing_q2, qi + 1, mapx.put(seen, pkb, true):, partials_tbl, root_ast, data_val):
-        } else if cfg.partials_dir == "" {
-            preload_partials(queue, qi + 1, mapx.put(seen, pkb, true):, partials_tbl, root_ast, data_val):
-        } else {
-            host.file_exists(fpath, on_exists)
-        }
+        ) :
+        cfg.partials_dir == "" ? preload_partials(queue, qi + 1, mapx.put(seen, pkb, true):, partials_tbl, root_ast, data_val): :
+        host.file_exists(fpath, on_exists)
     }
 
     def after_partials_json(tmpl_raw, data_raw, partials_tbl) {
         using jsonx.parse_default(data_raw): -> dr
         using mustache_core.compile(tmpl_raw): -> cr
         using mustache_core.collect_partials(cr.value, 0, list.len(cr.value):, []): -> init_q
-        if !bytes.is_valid_utf8(tmpl_raw): {
-            fail1("invalid UTF-8 in template"):
-        } else if !is(dr, result.ok): {
-            fail1("invalid data JSON: {dr.error}"):
-        } else if !is(cr, result.ok): {
-            fail1(cr.error):
-        } else {
-            preload_partials(init_q, 0, mapx.make(16):, partials_tbl, cr.value, dr.value):
-        }
+        !bytes.is_valid_utf8(tmpl_raw): ? fail1("invalid UTF-8 in template"): :
+        !is(dr, result.ok): ? fail1("invalid data JSON: {dr.error}"): :
+        !is(cr, result.ok): ? fail1(cr.error): :
+        preload_partials(init_q, 0, mapx.make(16):, partials_tbl, cr.value, dr.value):
     }
 
     def load_pjson(tmpl_raw, data_raw) {
         def on_pf(r) {
             using jsonx.parse_default(r.value): -> pr
             using load_partials_json_map(jsonx.obj_pairs(pr.value):, 0, jsonx.obj_len(pr.value):, mapx.make(16):): -> mr
-            if !is(r, result.ok): { fail1("{cfg.partials_json}: {r.error}"): }
-            else if !is(pr, result.ok): || !jsonx.is_obj(pr.value): { fail1("partials-json must be a JSON object"): }
-            else if !is(mr, result.ok): { fail1(mr.error): }
-            else { after_partials_json(tmpl_raw, data_raw, mr.value): }
+            !is(r, result.ok): ? fail1("{cfg.partials_json}: {r.error}"): :
+            !is(pr, result.ok): || !jsonx.is_obj(pr.value): ? fail1("partials-json must be a JSON object"): :
+            !is(mr, result.ok): ? fail1(mr.error): :
+            after_partials_json(tmpl_raw, data_raw, mr.value):
         }
         cfg.partials_json == ""
             ? after_partials_json(tmpl_raw, data_raw, mapx.make(16):):

@@ -8,11 +8,8 @@ def str {
     def join(sep, xs) { list.join(xs, sep): }
 
     def lines(s) {
-        if str.is_empty(s): {
-            []
-        } else {
-            s |> str.replace("\r\n", "\n") |> str.trim_suffix("\n") |> str.split("\n")
-        }
+        str.is_empty(s): ? [] :
+        s |> str.replace("\r\n", "\n") |> str.trim_suffix("\n") |> str.split("\n")
     }
 
     def words(s) {
@@ -26,21 +23,15 @@ def str {
     def pad_left(s, width, ch)(
         using width - str.len(s): -> need;
     ) {
-        if need <= 0 || str.is_empty(ch): {
-            s
-        } else {
-            str.slice(str.repeat(ch, need):, 0, need): + s
-        }
+        need <= 0 || str.is_empty(ch): ? s :
+        str.slice(str.repeat(ch, need):, 0, need): + s
     }
 
     def pad_right(s, width, ch)(
         using width - str.len(s): -> need;
     ) {
-        if need <= 0 || str.is_empty(ch): {
-            s
-        } else {
-            s + str.slice(str.repeat(ch, need):, 0, need):
-        }
+        need <= 0 || str.is_empty(ch): ? s :
+        s + str.slice(str.repeat(ch, need):, 0, need):
     }
 
     def reverse(s)(
@@ -53,6 +44,7 @@ def str {
         using s |> str.slice(0, 1) |> str.upper -> first;
         using s |> str.slice(1, str.len(s):) |> str.lower -> rest;
     ) {
-        if str.is_empty(s): { "" } else { first + rest }
+        str.is_empty(s): ? ""  :
+        first + rest 
     }
 }

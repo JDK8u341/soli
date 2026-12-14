@@ -246,7 +246,7 @@ func (rt *Runtime) instantiateUserDef(cd *compiledDef, parent *NodeInstance, arg
 	var canonKey string
 	shouldMemo := (parent == nil || parent.IsGlobal) && (len(args) == 0 || d.IsMemo)
 	if shouldMemo {
-		key, ok := rt.buildDefKey(d.Name, parent, args)
+		key, ok := rt.buildDefKey(fmt.Sprintf("C:%p:%s", cd, d.Name), parent, args)
 		if ok {
 			canonKey = key
 			if cached, exists := rt.Memo[canonKey]; exists {
@@ -491,7 +491,7 @@ func (rt *Runtime) instantiateBuiltinDef(b *BuiltinDef, parent *NodeInstance, ar
 	var canonKey string
 	shouldMemo := (parent == nil || parent.IsGlobal) && len(args) == 0
 	if shouldMemo {
-		key, ok := rt.buildDefKey(b.Name, parent, args)
+		key, ok := rt.buildDefKey(fmt.Sprintf("B:%p:%s", b, b.Name), parent, args)
 		if ok {
 			canonKey = key
 			if cached, exists := rt.Memo[canonKey]; exists {
@@ -695,18 +695,28 @@ func (rt *Runtime) forceSlot(slot LazySlot) (Value, error) {
 	}
 
 	// Hit Checker: evaluate ALL candidate guards for this slot to ensure exclusive matching
-	// (0 hits => uncreated error; >= 2 hits => ambiguous target conflict; 1 hit => evaluate its source).
+	// and order-independent conflict reporting:
+	//   - >= 2 matching branches => ambiguous target conflict (takes priority over other guard errors)
+	//   - else any guard error   => propagate first guard error
+	//   - else 0 matches         => uncreated target error
+	//   - else 1 match           => evaluate its source expression
 	candidates := owner.Compiled.SlotRules[slot.SlotIdx]
 	var matchedCand *slotCandidate
 	var firstMatchPos token.Pos
+	var secondMatchPos token.Pos
+	var firstGuardErr error
+	hitCount := 0
 	for i := range candidates {
 		cand := &candidates[i]
 		matched := true
 		for _, cc := range cand.condChecks {
 			cv, err := rt.forceRuleCond(owner, cc.condID, cc.condExpr)
 			if err != nil {
-				th.State = stateUnforced
-				return nil, err
+				if firstGuardErr == nil {
+					firstGuardErr = err
+				}
+				matched = false
+				break
 			}
 			if IsTruthy(cv) != cc.wantTrue {
 				matched = false
@@ -716,16 +726,25 @@ func (rt *Runtime) forceSlot(slot LazySlot) (Value, error) {
 		if !matched {
 			continue
 		}
-		if matchedCand != nil {
-			th.State = stateUnforced
-			slotName := owner.Compiled.SlotNames[slot.SlotIdx]
-			return nil, fmt.Errorf("%s: using target %q in %s matched multiple branches (%s and %s)",
-				cand.rule.Pos, slotName, owner.Display(), firstMatchPos, cand.rule.Pos)
+		hitCount++
+		if hitCount == 1 {
+			matchedCand = cand
+			firstMatchPos = cand.rule.Pos
+		} else if hitCount == 2 {
+			secondMatchPos = cand.rule.Pos
 		}
-		matchedCand = cand
-		firstMatchPos = cand.rule.Pos
 	}
 
+	if hitCount >= 2 {
+		th.State = stateUnforced
+		slotName := owner.Compiled.SlotNames[slot.SlotIdx]
+		return nil, fmt.Errorf("%s: using target %q in %s matched multiple branches (%s and %s)",
+			secondMatchPos, slotName, owner.Display(), firstMatchPos, secondMatchPos)
+	}
+	if firstGuardErr != nil {
+		th.State = stateUnforced
+		return nil, firstGuardErr
+	}
 	if matchedCand == nil {
 		th.State = stateUnforced
 		slotName := owner.Compiled.SlotNames[slot.SlotIdx]
@@ -1060,15 +1079,12 @@ func (rt *Runtime) triggerNode(node *NodeInstance) (Value, error) {
 		if node.Builtin.OnTrigger == nil {
 			return nil, fmt.Errorf("built-in def %q has no default `:` behavior", node.Name)
 		}
-		return node.Builtin.OnTrigger(rt, node)
-	}
-
-	defaultFn := node.Compiled.Output
-	if defaultFn == nil {
+	} else if node.Compiled.Output == nil {
 		return nil, fmt.Errorf("def %q has no default `:`", node.Name)
 	}
 
-	// 0-arg `:` (__getvalue__) memoizes directly on the node with 3-state cycle detection.
+	// 0-arg `:` (__getvalue__) memoizes directly on the node with 3-state cycle detection
+	// for both user-defined and built-in NodeInstances.
 	switch node.defaultState {
 	case stateDone:
 		return node.defaultVal, nil
@@ -1081,7 +1097,15 @@ func (rt *Runtime) triggerNode(node *NodeInstance) (Value, error) {
 		rt.evalStack = rt.evalStack[:len(rt.evalStack)-1]
 	}()
 
-	val, err := rt.evalOutput(node)
+	var (
+		val Value
+		err error
+	)
+	if node.Builtin != nil {
+		val, err = node.Builtin.OnTrigger(rt, node)
+	} else {
+		val, err = rt.evalOutput(node)
+	}
 	if err != nil {
 		node.defaultState = stateUnforced
 		return nil, err
@@ -1220,7 +1244,7 @@ func (rt *Runtime) evalOutput(node *NodeInstance) (Value, error) {
 	}
 }
 
-func (rt *Runtime) evalIfExprTail(e *ast.IfExpr, node *NodeInstance, frame *outputFrame, tail bool) (Value, error) {
+func (rt *Runtime) evalTernaryExprTail(e *ast.TernaryExpr, node *NodeInstance, frame *outputFrame, tail bool) (Value, error) {
 	cond, err := rt.evalExpr(e.Cond, node, frame)
 	if err != nil {
 		return nil, err
@@ -1240,8 +1264,8 @@ func (rt *Runtime) evalExprTail(expr ast.Expr, node *NodeInstance, frame *output
 		return rt.evalExpr(expr, node, frame)
 	}
 	switch e := expr.(type) {
-	case *ast.IfExpr:
-		return rt.evalIfExprTail(e, node, frame, true)
+	case *ast.TernaryExpr:
+		return rt.evalTernaryExprTail(e, node, frame, true)
 	case *ast.TriggerExpr:
 		targetVal, err := rt.evalExpr(e.Target, node, frame)
 		if err != nil {
@@ -1454,8 +1478,8 @@ func (rt *Runtime) evalExpr(expr ast.Expr, node *NodeInstance, frame *outputFram
 	case *ast.PipeExpr:
 		return rt.evalPipeExpr(e, node, frame, false)
 
-	case *ast.IfExpr:
-		return rt.evalIfExprTail(e, node, frame, false)
+	case *ast.TernaryExpr:
+		return rt.evalTernaryExprTail(e, node, frame, false)
 
 	case *ast.CallExpr:
 		calleeVal, err := rt.evalExpr(e.Callee, node, frame)
@@ -1653,7 +1677,7 @@ func (rt *Runtime) evalFieldAccess(obj Value, field string, pos token.Pos) (Valu
 	}
 	if inst.Builtin != nil {
 		if sub, ok := inst.Builtin.Nested[field]; ok {
-			return &DefRefVal{Name: sub.Name, Builtin: sub, Parent: inst}, nil
+			return &DefRefVal{Name: sub.Name, Builtin: sub}, nil
 		}
 		return nil, fmt.Errorf("%s: built-in module %q has no member %q", pos, inst.Name, field)
 	}
@@ -1670,7 +1694,7 @@ func (rt *Runtime) evalFieldAccess(obj Value, field string, pos token.Pos) (Valu
 		return &DefRefVal{Name: nested.Decl.Name, Compiled: nested, Parent: inst}, nil
 	}
 	if sub, ok := inst.Compiled.BuiltinNested[field]; ok {
-		return &DefRefVal{Name: sub.Name, Builtin: sub, Parent: inst}, nil
+		return &DefRefVal{Name: sub.Name, Builtin: sub}, nil
 	}
 	return nil, fmt.Errorf("%s: def %q has no field, slot, or nested def %q", pos, inst.Name, field)
 }
@@ -1701,7 +1725,7 @@ func (rt *Runtime) lookupIdentWithSkip(name string, node *NodeInstance, frame *o
 				return &DefRefVal{Name: nested.Decl.Name, Compiled: nested, Parent: cur}, nil
 			}
 			if sub, ok := cur.Compiled.BuiltinNested[name]; ok {
-				return &DefRefVal{Name: sub.Name, Builtin: sub, Parent: cur}, nil
+				return &DefRefVal{Name: sub.Name, Builtin: sub}, nil
 			}
 		}
 		if name == "self" {

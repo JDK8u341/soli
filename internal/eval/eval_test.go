@@ -67,7 +67,7 @@ func TestMemoDefVsOrdinaryDef(t *testing.T) {
 memo def fib(n) {
     using fib(n - 1) -> left
     using fib(n - 2) -> right
-    if n <= 1 { n } else { left: + right: }
+    n <= 1 ? n : left: + right:
 }
 def main { using fib(20) -> ans; ans: }
 entry main():
@@ -84,7 +84,7 @@ entry main():
 def fib(n) {
     using fib(n - 1) -> left
     using fib(n - 2) -> right
-    if n <= 1 { n } else { left: + right: }
+    n <= 1 ? n : left: + right:
 }
 def main { using fib(10) -> ans; ans: }
 entry main():
@@ -158,7 +158,7 @@ def box {
 def main {
     using box.boom -> unused_thunk
     using box.ok(21) -> used
-    if false { unused_thunk: } else { used: }
+    false ? unused_thunk: : used:
 }
 
 entry main():

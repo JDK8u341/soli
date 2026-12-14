@@ -72,11 +72,11 @@ func TestValueEqualCanonicalAndCompare(t *testing.T) {
 		t.Fatalf("Bool equality mismatch")
 	}
 
-	// Canonical keys: -0.0 == +0.0, Int vs Float kept distinct for memoization soundness
+	// Canonical keys: -0.0 vs +0.0 and Int vs Float kept distinct for memoization soundness
 	kPos, ok1 := FloatVal{0.0}.CanonicalKey()
 	kNeg, ok2 := FloatVal{math.Copysign(0, -1)}.CanonicalKey()
-	if !ok1 || !ok2 || kPos != kNeg {
-		t.Fatalf("expected -0.0 and +0.0 to share CanonicalKey, got %q vs %q", kPos, kNeg)
+	if !ok1 || !ok2 || kPos == kNeg {
+		t.Fatalf("expected -0.0 and +0.0 to have distinct CanonicalKeys for sign-preserving memoization, got %q vs %q", kPos, kNeg)
 	}
 	kInt, _ := IntVal{1}.CanonicalKey()
 	kFlt, _ := FloatVal{1.0}.CanonicalKey()
@@ -336,21 +336,21 @@ func TestEndToEndLiteralsAndPrimitiveModules(t *testing.T) {
 	src := `
 def Pair(a, b)
 def main {
-    if 0xff != 255 { "bad hex" }
-    else if 0b1010_0101 != 165 { "bad bin" }
-    else if 0o755 != 493 { "bad oct" }
-    else if 1e3 != 1000.0 { "bad sci" }
-    else if str.len("\u{4E2D}\u{6587}"): != 2 { "bad unicode len" }
-    else if str.byte_len("\u{4E2D}\u{6587}"): != 6 { "bad unicode byte_len" }
-    else if str.byte_len("\0"): != 1 { "bad null byte" }
-    else if (-5 |> abs |> pow(2) |> clamp(0, 20)) != 20 { "bad int chain" }
-    else if floor(3.7): != 3 || ceil(3.2): != 4 || round(3.5): != 4 { "bad float round" }
-    else if !float.is_nan(parse_float("NaN"):.value): { "bad nan" }
-    else if ([3, 1, 2, 1] |> list.distinct |> list.reverse |> list.join("-")) != "2-1-3" { "bad list chain" }
-    else if Pair(1, 2)(b = 20).b != 20 { "bad data def" }
-    else if tuple.second((10, 20)): != 20 { "bad tuple" }
-    else if !is_nil(nil): || type_of(42): != "Int" { "bad universal" }
-    else { "ok" }
+    0xff != 255 ? "bad hex" :
+    0b1010_0101 != 165 ? "bad bin" :
+    0o755 != 493 ? "bad oct" :
+    1e3 != 1000.0 ? "bad sci" :
+    str.len("\u{4E2D}\u{6587}"): != 2 ? "bad unicode len" :
+    str.byte_len("\u{4E2D}\u{6587}"): != 6 ? "bad unicode byte_len" :
+    str.byte_len("\0"): != 1 ? "bad null byte" :
+    (-5 |> abs |> pow(2) |> clamp(0, 20)) != 20 ? "bad int chain" :
+    floor(3.7): != 3 || ceil(3.2): != 4 || round(3.5): != 4 ? "bad float round" :
+    !float.is_nan(parse_float("NaN"):.value): ? "bad nan" :
+    ([3, 1, 2, 1] |> list.distinct |> list.reverse |> list.join("-")) != "2-1-3" ? "bad list chain" :
+    Pair(1, 2)(b = 20).b != 20 ? "bad data def" :
+    tuple.second((10, 20)): != 20 ? "bad tuple" :
+    !is_nil(nil): || type_of(42): != "Int" ? "bad universal" :
+    "ok"
 }
 entry main():
 `

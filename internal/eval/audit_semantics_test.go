@@ -59,11 +59,11 @@ func TestAudit01_RetainedNodeImmutabilityUnderTailCalls(t *testing.T) {
 			name: "01a direct self tail call",
 			src: `
 def Count(n) {
-    if n == 0 { 0 } else { Count(n - 1): }
+    n == 0 ? 0 : Count(n - 1):
 }
 def main {
     using Count(3) -> c
-    if c.n == 3 && c: == 0 { c.n } else { -1 }
+    c.n == 3 && c: == 0 ? c.n : -1
 }
 entry main():`,
 			want: "3",
@@ -72,11 +72,11 @@ entry main():`,
 			name: "01b named-arg self tail call",
 			src: `
 def Count(n) {
-    if n == 0 { 0 } else { Count(n = n - 1): }
+    n == 0 ? 0 : Count(n = n - 1):
 }
 def main {
     using Count(3) -> c
-    if c.n == 3 && c: == 0 { c.n } else { -1 }
+    c.n == 3 && c: == 0 ? c.n : -1
 }
 entry main():`,
 			want: "3",
@@ -86,11 +86,11 @@ entry main():`,
 			src: `
 def Count(n) {
     using Count(n - 1) -> next
-    if n == 0 { 0 } else { next: }
+    n == 0 ? 0 : next:
 }
 def main {
     using Count(3) -> c
-    if c.n == 3 && c: == 0 { c.n } else { -1 }
+    c.n == 3 && c: == 0 ? c.n : -1
 }
 entry main():`,
 			want: "3",
@@ -100,11 +100,11 @@ entry main():`,
 			src: `
 def Count(n) {
     using n * 2 -> twice
-    if n == 0 { 0 } else { Count(n - 1): }
+    n == 0 ? 0 : Count(n - 1):
 }
 def main {
     using Count(3) -> t
-    if t.twice == 6 && t: == 0 { (t.n, t.twice) } else { (-1, -1) }
+    t.twice == 6 && t: == 0 ? (t.n, t.twice) : (-1, -1)
 }
 entry main():`,
 			want: "(3, 6)",
@@ -136,7 +136,7 @@ def main {
         TailMemo(b): == b.tail,
         TailPlain(a): == a.tail,
         TailPlain(b): == b.tail,
-        if TailMemo(a): == a.tail { TailMemo(b): == b.tail } else { false }
+        TailMemo(a): == a.tail ? TailMemo(b): == b.tail : false
     )
 }
 entry main():`

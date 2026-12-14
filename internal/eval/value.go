@@ -104,10 +104,7 @@ func (f FloatVal) CanonicalKey() (string, bool) {
 	if math.IsNaN(f.V) {
 		return "F:nan", true
 	}
-	if f.V == 0 {
-		// Normalize -0.0 and +0.0 to the same canonical key.
-		return "F:0000000000000000", true
-	}
+	// Preserve exact IEEE-754 sign bit so +0.0 and -0.0 never pollute each other in memo caches.
 	return fmt.Sprintf("F:%016x", math.Float64bits(f.V)), true
 }
 func (f FloatVal) Equal(o Value) bool {
@@ -428,7 +425,7 @@ func (n *NodeInstance) CanonicalKey() (string, bool) {
 	if n.Builtin != nil {
 		fmt.Fprintf(&sb, "B:%p:", n.Builtin)
 	}
-	if n.Parent != nil && !n.Parent.IsGlobal {
+	if n.Parent != nil {
 		pk, ok := n.Parent.CanonicalKey()
 		if !ok {
 			return "", false
@@ -513,14 +510,21 @@ type DefRefVal struct {
 func (*DefRefVal) TypeName() string  { return "Def" }
 func (d *DefRefVal) Display() string { return fmt.Sprintf("<blueprint %s>", d.Name) }
 func (d *DefRefVal) CanonicalKey() (string, bool) {
+	var sb strings.Builder
+	if d.Builtin != nil {
+		fmt.Fprintf(&sb, "BDEF:B:%p", d.Builtin)
+	} else {
+		fmt.Fprintf(&sb, "BDEF:C:%p", d.Compiled)
+	}
 	if d.Parent != nil {
 		pk, ok := d.Parent.CanonicalKey()
 		if !ok {
 			return "", false
 		}
-		return "BDEF:" + pk + ":" + d.Name, true
+		sb.WriteByte(':')
+		sb.WriteString(pk)
 	}
-	return "BDEF:" + d.Name, true
+	return sb.String(), true
 }
 func (d *DefRefVal) Equal(o Value) bool {
 	ov, ok := o.(*DefRefVal)

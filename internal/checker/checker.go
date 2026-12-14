@@ -264,7 +264,7 @@ func (c *checker) checkDefaultExpr(expr ast.Expr, forbidden map[string]string) {
 	case *ast.PipeExpr:
 		c.checkDefaultExpr(e.Left, forbidden)
 		c.checkDefaultExpr(e.Right, forbidden)
-	case *ast.IfExpr:
+	case *ast.TernaryExpr:
 		c.checkDefaultExpr(e.Cond, forbidden)
 		c.checkDefaultExpr(e.Then, forbidden)
 		c.checkDefaultExpr(e.Else, forbidden)
@@ -351,7 +351,7 @@ func (c *checker) checkExpr(expr ast.Expr) {
 	case *ast.PipeExpr:
 		c.checkExpr(e.Left)
 		c.checkExpr(e.Right)
-	case *ast.IfExpr:
+	case *ast.TernaryExpr:
 		c.checkExpr(e.Cond)
 		c.checkExpr(e.Then)
 		c.checkExpr(e.Else)
