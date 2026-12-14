@@ -1,4 +1,4 @@
-// Pure math constants, memoized parameterized defs, and numeric helpers.
+// Pure math constants, recursive definitions, and numeric helpers.
 
 def math {
     def pi() { 3.141592653589793 }
@@ -25,16 +25,16 @@ def math {
         (aa / g:) * bb 
     }
 
-    // Factorial as an explicitly memoized parameterized def.
-    memo def fact(n)(
+    // Factorial uses a single recursive dependency.
+    def fact(n)(
         using fact(n - 1) -> prev;
     ) {
         n <= 1 ? 1  :
         n * prev: 
     }
 
-    // Fibonacci as an automatic O(n) memoized graph.
-    memo def fib(n)(
+    // Overlapping Fibonacci subproblems reuse completed results.
+    def fib(n)(
         using fib(n - 1) -> a;
         using fib(n - 2) -> b;
     ) {

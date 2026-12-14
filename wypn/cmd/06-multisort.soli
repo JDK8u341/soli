@@ -1,5 +1,5 @@
 // Challenge #06: Pure Stable Multi-Key Comparator & Deduplication Sorter (`multisort`)
-// Idiomatic 5-keyword Pure Soli: `def` records + lazy `using` chains + pure `sortx` + `std/io`.
+// Pure Soli: `def` records + lazy `using` chains + pure `sortx` + `std/io`.
 import "../lib/coreio.soli"
 import "../lib/sortx.soli"
 

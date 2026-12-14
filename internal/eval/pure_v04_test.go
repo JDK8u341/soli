@@ -553,7 +553,7 @@ def shape {
     def circle(r)
     def unit
 }
-memo def memo_sum(pt) {
+def memo_sum(pt) {
     pt.x + pt.y
 }
 
@@ -586,8 +586,8 @@ entry main():
 	if val.Display() != want {
 		t.Fatalf("got %s, want %s", val.Display(), want)
 	}
-	if rt.Stats.MemoHits < 1 {
-		t.Fatalf("expected structural Point key to hit memo_sum cache, MemoHits=%d", rt.Stats.MemoHits)
+	if rt.Stats.AutoHits < 1 {
+		t.Fatalf("expected structural Point key to hit memo_sum cache, AutoHits=%d", rt.Stats.AutoHits)
 	}
 
 	// Typo in copy-update or unknown named arg must fail loudly (unlike open maps!)
@@ -777,11 +777,11 @@ func TestColonAmbiguityRequiresParensAndMultilineUniform(t *testing.T) {
 func TestSemanticAuditFixes_MemoBuiltinTriggerDistinctAndGuards(t *testing.T) {
 	// 1) memo parent environment preserved for nested child nodes in memo & distinct
 	srcParent := `
-memo def Env(k) {
+def Env(k) {
     def Child(x) { k + x }
     Child(1)
 }
-memo def Get(n) { n: }
+def Get(n) { n: }
 def M {
     using Env(10): -> a
     using Env(20): -> b
@@ -803,7 +803,7 @@ entry (M:, MRev:)
 	srcBuiltin := `
 def Echo(x) { x }
 def F { list.len }
-memo def Id(f) { f }
+def Id(f) { f }
 def M {
     using list -> l
     (
@@ -882,7 +882,7 @@ entry M:
 
 	// 6) +0.0 vs -0.0 preserved distinctly in memo regardless of order, while distinct still deduplicates
 	srcZero := `
-memo def Id(x) { x }
+def Id(x) { x }
 def PosFirst { (to_str(-0.0):, to_str(Id(0.0):):, to_str(Id(-0.0):):) }
 def NegFirst { (to_str(0.0):, to_str(Id(-0.0):):, to_str(Id(0.0):):) }
 def DistZero { len(list.distinct([0.0, -0.0, 0]):): }

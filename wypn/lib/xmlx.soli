@@ -9,7 +9,7 @@
 //   3 = query-path (emits matching local-name path text/CDATA lines)
 import "./jsonx.soli"
 
-memo def xmlx_const {
+def xmlx_const {
     (
         bytes.from_list([
             0, 1, 2, 3, 4, 5, 6, 7, 8,
@@ -32,7 +32,7 @@ memo def xmlx_const {
     )
 }
 
-memo def xmlx_json_frag {
+def xmlx_json_frag {
     (
         bytes.from_str("\{\"type\":\"start\",\"name\":"):,   // 0
         bytes.from_str(",\"ns\":"):,                         // 1

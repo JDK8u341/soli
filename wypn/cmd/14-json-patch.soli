@@ -1,5 +1,5 @@
 // Challenge #14: RFC 6901 JSON Pointer & RFC 6902 Atomic JSON Patch (`json-patch`)
-// Idiomatic 5-keyword Pure Soli: persistent `jsonx` + `jsonptr` + `std/io`.
+// Pure Soli: persistent `jsonx` + `jsonptr` + `std/io`.
 import "../lib/coreio.soli"
 import "../lib/jsonx.soli"
 import "../lib/jsonptr.soli"

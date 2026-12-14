@@ -1,5 +1,5 @@
 // numx — Pure numerically stable online statistics, quantiles, and exact Decimal64 (#09).
-// Idiomatic 5-keyword Pure Soli: `def` records + Neumaier sum + shifted-origin Welford + Newton sqrt + Decimal64.
+// Pure Soli: `def` records + Neumaier sum + shifted-origin Welford + Newton sqrt + Decimal64.
 
 def numx {
     def Stats(

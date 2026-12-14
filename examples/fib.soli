@@ -1,7 +1,6 @@
-// Explicit `memo def` = automatic O(n) memoized DP graph!
-// Ordinary `def` stays lightweight and GC-able without global retention.
+// Overlapping recursive calls share completed scalar results automatically.
 
-memo def fib(n) {
+def fib(n) {
     using fib(n - 1) -> left
     using fib(n - 2) -> right
     n <= 1 ? n : left: + right:

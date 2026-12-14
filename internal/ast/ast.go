@@ -19,10 +19,9 @@ type Expr interface {
 	Position() token.Pos
 }
 
-// DefDecl represents `memo? def Name(params [= defaults]?)(using ...)? ({ members... result? })?`.
+// DefDecl represents `def Name(params [= defaults]?)(using ...)? ({ members... result? })?`.
 type DefDecl struct {
 	Pos           token.Pos
-	IsMemo        bool
 	Name          string
 	Params        []string
 	ParamDefaults []Expr // nil when no defaults; otherwise len == len(Params), nil entry means required

@@ -1,5 +1,5 @@
 // envx — Pure POSIX parameter template expander & modifier evaluator (#03).
-// Idiomatic 5-keyword Pure Soli: `def` + lazy `using` + `std/result`.
+// Pure Soli: `def` + lazy `using` + `std/result`.
 
 def envx {
     def is_ident_start(b) {

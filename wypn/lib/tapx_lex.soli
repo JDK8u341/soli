@@ -1,5 +1,5 @@
 // tapx_lex — Pure TAP v14 line lexer, prefix matcher, and directive parser (#10, module 1/3).
-// Idiomatic 5-keyword Pure Soli: `def` + lazy `using` chains on zero-copy Bytes slices.
+// Pure Soli: `def` + lazy `using` chains on zero-copy Bytes slices.
 
 def tapx_lex {
     def count_sp(line, i, n) {

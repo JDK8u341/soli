@@ -1,5 +1,5 @@
 // Challenge #16: Logic-Less Mustache Template Engine (`mustache`)
-// Idiomatic 5-keyword Pure Soli: compiled AST + partial cache + `jsonx` + `mapx` + `std/io`.
+// Pure Soli: compiled AST + partial cache + `jsonx` + `mapx` + `std/io`.
 import "../lib/coreio.soli"
 import "../lib/mapx.soli"
 import "../lib/jsonx.soli"

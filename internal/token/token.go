@@ -68,10 +68,9 @@ const (
 	USHR    // >>>
 	TILDE   // ~
 
-	// Keywords (5)
+	// Keywords (4)
 	IMPORT
 	DEF
-	MEMO
 	USING
 	ENTRY
 
@@ -129,12 +128,11 @@ var typeNames = map[Type]string{
 	TILDE:    "~",
 	IMPORT:   "import",
 	DEF:      "def",
-	MEMO:     "memo",
 	USING:    "using",
 	ENTRY:    "entry",
-	TRUE:  "true",
-	FALSE: "false",
-	NIL:   "nil",
+	TRUE:     "true",
+	FALSE:    "false",
+	NIL:      "nil",
 }
 
 func (t Type) String() string {
@@ -147,7 +145,6 @@ func (t Type) String() string {
 var keywords = map[string]Type{
 	"import": IMPORT,
 	"def":    DEF,
-	"memo":   MEMO,
 	"using":  USING,
 	"entry":  ENTRY,
 	"true":   TRUE,

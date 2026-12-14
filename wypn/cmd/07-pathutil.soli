@@ -1,5 +1,5 @@
 // Challenge #07: Pure Semantic Path Normalizer & RFC 3986 URL Parser (`pathutil`)
-// Idiomatic 5-keyword Pure Soli: pure `pathurl` + `def` + `using` + `std/io`.
+// Pure Soli: pure `pathurl` + `def` + `using` + `std/io`.
 import "../lib/pathurl.soli"
 
 def pathutil_out {

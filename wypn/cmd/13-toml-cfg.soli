@@ -1,5 +1,5 @@
 // Challenge #13: TOML v1.0 Codec & Layered Config Merger (`toml-cfg`)
-// Idiomatic 5-keyword Pure Soli: `tomlx` + `jsonx` + `std/io`.
+// Pure Soli: `tomlx` + `jsonx` + `std/io`.
 import "../lib/coreio.soli"
 import "../lib/jsonx.soli"
 import "../lib/tomlx.soli"

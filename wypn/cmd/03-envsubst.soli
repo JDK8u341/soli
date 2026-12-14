@@ -1,5 +1,5 @@
 // Challenge #03: Pure Streaming Environment Variable Template Substitutor (`envsubst`)
-// Idiomatic 5-keyword Pure Soli: `def` records + `std/dict` + lazy `using` chains + Dialogue I/O.
+// Pure Soli: `def` records + `std/dict` + lazy `using` chains + Dialogue I/O.
 import "../lib/envx.soli"
 
 def EnvCfg(strict = false, overrides = dict.empty():)

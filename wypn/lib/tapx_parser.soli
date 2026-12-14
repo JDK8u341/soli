@@ -1,5 +1,5 @@
 // tapx_parser — Pure streaming indentation-stack hierarchical TAP v14 parser & aggregator (#10, module 2/3).
-// Idiomatic 5-keyword Pure Soli: `def Agg` + `def Frame` + `def FileState` (zero mutation, zero DOM retention!).
+// Pure Soli: `def Agg` + `def Frame` + `def FileState` (zero mutation, zero DOM retention!).
 
 def tap_parser {
     def Agg(

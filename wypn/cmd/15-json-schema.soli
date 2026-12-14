@@ -1,5 +1,5 @@
 // Challenge #15: JSON Schema Draft 2020-12 Core Validator (`json-schema`)
-// Idiomatic 5-keyword Pure Soli: explicit-stack iterative validator + `jsonx` + `jsonptr` + `std/io`.
+// Pure Soli: explicit-stack iterative validator + `jsonx` + `jsonptr` + `std/io`.
 import "../lib/coreio.soli"
 import "../lib/jsonx.soli"
 import "../lib/jsonptr.soli"

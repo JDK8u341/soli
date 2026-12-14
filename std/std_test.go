@@ -156,8 +156,8 @@ entry main():
 	assertField(t, rec, "lerps", "[0, 5, 10, 12.5]")
 	assertField(t, rec, "sums", "[0, 0, 1, 55, 5050]")
 
-	if rt.Stats.MemoHits < 35 {
-		t.Fatalf("expected strong memoization from math.fib(40), got MemoHits=%d", rt.Stats.MemoHits)
+	if rt.Stats.AutoHits < 35 {
+		t.Fatalf("expected strong memoization from math.fib(40), got AutoHits=%d", rt.Stats.AutoHits)
 	}
 }
 

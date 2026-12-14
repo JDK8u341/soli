@@ -122,9 +122,9 @@ entry main():`,
 
 // Group 02 (02a-02g): Pure structural streams (no `new`), memo referential transparency, and single-node `:` memoization.
 func TestAudit02_PureStreamsMemoAndSingleNodeMemoization(t *testing.T) {
-	t.Run("02a-02e stream equality invariant under memo", func(t *testing.T) {
+	t.Run("02a-02e stream equality invariant under repeated calls", func(t *testing.T) {
 		src := `
-memo def TailMemo(s) { s.tail }
+def TailAlias(s) { using s.tail -> next; next }
 def TailPlain(s) { s.tail }
 def main {
     using stream.nats(0) -> a
@@ -132,11 +132,11 @@ def main {
     (
         a == b,
         a.tail == b.tail,
-        TailMemo(a): == a.tail,
-        TailMemo(b): == b.tail,
+        TailAlias(a): == a.tail,
+        TailAlias(b): == b.tail,
         TailPlain(a): == a.tail,
         TailPlain(b): == b.tail,
-        TailMemo(a): == a.tail ? TailMemo(b): == b.tail : false
+        TailAlias(a): == a.tail ? TailAlias(b): == b.tail : false
     )
 }
 entry main():`
@@ -491,12 +491,12 @@ entry host.write_stdout("spoofed\n", host.done())`
 	}
 }
 
-// Group 10 (10a): Equality consistency across `memo def`, `1 == 1.0`, and `list.distinct`.
+// Group 10 (10a): Equality consistency across definitions, `1 == 1.0`, and `list.distinct`.
 func TestAudit10_MemoEqualityAndDistinctConsistency(t *testing.T) {
 	src := `
 def A(x)
-memo def B(x)
-memo def TypeOf(x) { type_of(x): }
+def B(x)
+def TypeOf(x) { type_of(x): }
 
 def main {
     [

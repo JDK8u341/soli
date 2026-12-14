@@ -1,5 +1,5 @@
 // Challenge #05: Pure High-Cardinality Hash Frequency Aggregator & Top-K (`freqcount`)
-// Idiomatic 5-keyword Pure Soli: `def` data records + lazy `using` chains + `mapx` + `std/io`.
+// Pure Soli: `def` data records + lazy `using` chains + `mapx` + `std/io`.
 import "../lib/coreio.soli"
 import "../lib/mapx.soli"
 

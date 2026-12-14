@@ -214,6 +214,7 @@ type slotCandidate struct {
 }
 
 type compiledDef struct {
+	memo   memoProfile
 	Decl   *ast.DefDecl
 	Output ast.Expr
 
@@ -376,7 +377,6 @@ type NodeInstance struct {
 	IsGlobal  bool
 	Escaped   bool
 	transient bool // private execution node, eligible for tail-call reuse until it escapes
-	CanonKey  string
 
 	Parent  *NodeInstance
 	ArgList []Value
@@ -417,9 +417,6 @@ func (n *NodeInstance) Display() string {
 	return fmt.Sprintf("<def %s(%s)>", n.Name, strings.Join(parts, ", "))
 }
 func (n *NodeInstance) CanonicalKey() (string, bool) {
-	if n.CanonKey != "" {
-		return "D:" + n.CanonKey, true
-	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "N:%p:", n.Compiled)
 	if n.Builtin != nil {

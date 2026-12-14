@@ -1,5 +1,5 @@
 // pathurl — Pure lexical POSIX path normalizer/jail + strict RFC 3986 URL parser/resolver & query codec (#07).
-// Idiomatic 5-keyword Pure Soli: `def Url(...)` data record with defaults + copy-update + lazy `using` chains.
+// Pure Soli: `def Url(...)` data record with defaults + copy-update + lazy `using` chains.
 
 def pathurl {
     def Url(

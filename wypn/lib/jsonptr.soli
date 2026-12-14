@@ -1,5 +1,5 @@
 // jsonptr — Pure RFC 6901 JSON Pointer, URI fragment pointer, RFC 6902 Patch & Diff (#14, #15).
-// Idiomatic 5-keyword Pure Soli over persistent zero-wrapper `jsonx` values (O(1) rollback & copy!).
+// Pure Soli over persistent zero-wrapper `jsonx` values (O(1) rollback & copy!).
 import "./jsonx.soli"
 
 def jsonptr {

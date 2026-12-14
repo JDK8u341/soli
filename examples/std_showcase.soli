@@ -1,4 +1,4 @@
-// Soli Standard Library Showcase (Pure 7-Keyword, 0-Method Dialogue Style):
+// Soli Standard Library Showcase
 // Demonstrates math, list, str, stream, option, result, and pure Dialogue host I/O.
 
 def double(x) { x * 2 }
@@ -30,7 +30,7 @@ def count_pass(acc, ok) {
 }
 
 def main {
-    // math: memoized parameterized defs
+    // math: recursive definitions
     using math.gcd(48, 18)                                       -> g
     using math.lcm(12, 18)                                       -> l
     using math.fact(10)                                          -> f10

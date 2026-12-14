@@ -128,10 +128,11 @@ func cmdRun(args []string) int {
 	}
 
 	if showStats {
-		fmt.Fprintf(os.Stderr, "\n[soli stats] elapsed=%s memo_hits=%d memo_misses=%d local_new=%d thunks_forced=%d dialogue_steps=%d\n",
+		fmt.Fprintf(os.Stderr, "\n[soli stats] elapsed=%s memo_hits=%d memo_misses=%d auto_hits=%d auto_misses=%d auto_evictions=%d local_new=%d thunks_forced=%d dialogue_steps=%d\n",
 			elapsed.Round(time.Microsecond),
 			rt.Stats.MemoHits,
 			rt.Stats.MemoMisses,
+			rt.Stats.AutoHits, rt.Stats.AutoMisses, rt.Stats.AutoEvictions,
 			rt.Stats.LocalNewNodes,
 			rt.Stats.ThunksForced,
 			rt.Stats.DialogueSteps,

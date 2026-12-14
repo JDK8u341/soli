@@ -1,5 +1,5 @@
 // tomlx — Pure clean-room TOML v1.0 parser, tagged-JSON codec, TOML encoder, and layered merger (#13, #20).
-// Idiomatic 5-keyword Pure Soli: strict table-origin invariants + O(1) active-table caching + jsonx.
+// Pure Soli: strict table-origin invariants + O(1) active-table caching + jsonx.
 import "./jsonx.soli"
 
 // Table origin constants:

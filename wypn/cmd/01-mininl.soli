@@ -1,5 +1,5 @@
 // Challenge #01: Pure Streaming Line Numberer (`mininl`)
-// 5-keyword pure Soli: pure Rope chunk formatting + `std/io`.
+// Pure Soli: pure Rope chunk formatting + `std/io`.
 import "../lib/coreio.soli"
 
 def mininl_pure {

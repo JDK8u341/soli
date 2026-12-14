@@ -14,8 +14,12 @@ import (
 
 // Stats records runtime graph & memoization telemetry.
 type Stats struct {
+	// Memo counters include singletons and automatic result reuse.
 	MemoHits      int64
 	MemoMisses    int64
+	AutoHits      int64
+	AutoMisses    int64
+	AutoEvictions int64
 	LocalNewNodes int64
 	ThunksForced  int64
 	DialogueSteps int64
@@ -52,6 +56,14 @@ type ioBuffers struct {
 	stdoutBuf *bufio.Writer
 }
 
+// Only global zero-argument nodes are interned. Neither their definitions
+// nor their lexical parents can be reclaimed while the runtime is live.
+type singletonKey struct {
+	def     *compiledDef
+	builtin *BuiltinDef
+	parent  *NodeInstance
+}
+
 // Runtime executes a validated pure Soli AST Program.
 type Runtime struct {
 	Program         *ast.Program
@@ -60,7 +72,8 @@ type Runtime struct {
 	resultCD        *compiledDef // std/result identity
 	Entries         []*ast.EntryDecl
 	Builtins        map[string]*BuiltinDef
-	Memo            map[string]*NodeInstance
+	Memo            map[singletonKey]*NodeInstance // global zero-argument singletons only
+	results         resultCache
 	Stdout          io.Writer
 	Stderr          io.Writer
 	Stdin           io.Reader
@@ -86,7 +99,7 @@ func New(prog *ast.Program) *Runtime {
 		Program:  prog,
 		TopDefs:  make(map[string]*compiledDef),
 		Builtins: newBuiltins(),
-		Memo:     make(map[string]*NodeInstance),
+		Memo:     make(map[singletonKey]*NodeInstance),
 		Stdout:   os.Stdout,
 		Stderr:   os.Stderr,
 		Stdin:    os.Stdin,
@@ -239,49 +252,26 @@ func (rt *Runtime) instantiateUserDef(cd *compiledDef, parent *NodeInstance, arg
 		}
 	}
 
-	// Global memoization ONLY for:
-	//   - 0-arg singletons (lazy shared module/CAF), OR
-	//   - explicit `memo def(args)` DP singletons.
-	// Ordinary parameterized `def(args)` is GC-able and NOT pinned in rt.Memo!
-	var canonKey string
-	shouldMemo := (parent == nil || parent.IsGlobal) && (len(args) == 0 || d.IsMemo)
-	if shouldMemo {
-		key, ok := rt.buildDefKey(fmt.Sprintf("C:%p:%s", cd, d.Name), parent, args)
-		if ok {
-			canonKey = key
-			if cached, exists := rt.Memo[canonKey]; exists {
-				rt.Stats.MemoHits++
-				return cached, nil
-			}
-			rt.Stats.MemoMisses++
-		}
-	}
-
-	if !shouldMemo {
+	// Only stable zero-argument definitions are interned. Parameterized calls
+	// share eligible output values at demand time, never node instances.
+	if len(args) != 0 || (parent != nil && !parent.IsGlobal) {
 		return rt.acquireNode(cd, parent, args, false), nil
 	}
-
+	key := singletonKey{def: cd, parent: parent}
+	if cached := rt.Memo[key]; cached != nil {
+		rt.Stats.MemoHits++
+		return cached, nil
+	}
+	rt.Stats.MemoMisses++
 	node := &NodeInstance{
 		ID:       rt.allocID(),
 		Name:     d.Name,
 		Compiled: cd,
-		IsGlobal: canonKey != "",
-		CanonKey: canonKey,
+		IsGlobal: true,
 		Parent:   parent,
-		ArgList:  dupValueSlice(args),
+		Slots:    make([]LazyThunk, cd.SlotCount),
 	}
-	for i, a := range node.ArgList {
-		node.ArgList[i] = unwrapOrMarkEscape(a)
-	}
-	if parent != nil {
-		parent.Escaped = true
-	}
-	if cd.SlotCount > 0 {
-		node.Slots = make([]LazyThunk, cd.SlotCount)
-	}
-	if node.IsGlobal {
-		rt.Memo[canonKey] = node
-	}
+	rt.Memo[key] = node
 	return node, nil
 }
 
@@ -330,7 +320,6 @@ func (rt *Runtime) acquireNode(cd *compiledDef, parent *NodeInstance, args []Val
 	node.IsGlobal = false
 	node.Escaped = false
 	node.transient = transient
-	node.CanonKey = ""
 	node.Parent = parent
 	if parent != nil && !transient {
 		parent.Escaped = true
@@ -416,7 +405,6 @@ func (rt *Runtime) acquireBuiltinNode(b *BuiltinDef, parent *NodeInstance, args 
 	node.IsGlobal = false
 	node.Escaped = false
 	node.transient = transient
-	node.CanonKey = ""
 	node.Parent = parent
 	if parent != nil && !transient {
 		parent.Escaped = true
@@ -455,13 +443,12 @@ func (rt *Runtime) zeroBuiltinNode(b *BuiltinDef) *NodeInstance {
 	if b.SingletonNode != nil {
 		return b.SingletonNode
 	}
-	key := b.Name + "()"
+	key := singletonKey{builtin: b}
 	node := &NodeInstance{
 		ID:       rt.allocID(),
 		Name:     b.Name,
 		Builtin:  b,
 		IsGlobal: true,
-		CanonKey: key,
 	}
 	rt.Memo[key] = node
 	b.SingletonNode = node
@@ -488,26 +475,20 @@ func (rt *Runtime) instantiateBuiltinDef(b *BuiltinDef, parent *NodeInstance, ar
 		}
 	}
 
-	var canonKey string
-	shouldMemo := (parent == nil || parent.IsGlobal) && len(args) == 0
-	if shouldMemo {
-		key, ok := rt.buildDefKey(fmt.Sprintf("B:%p:%s", b, b.Name), parent, args)
-		if ok {
-			canonKey = key
-			if cached, exists := rt.Memo[canonKey]; exists {
-				rt.Stats.MemoHits++
-				return cached, nil
-			}
-			rt.Stats.MemoMisses++
+	global := len(args) == 0 && parent != nil && parent.IsGlobal
+	key := singletonKey{builtin: b, parent: parent}
+	if global {
+		if cached := rt.Memo[key]; cached != nil {
+			rt.Stats.MemoHits++
+			return cached, nil
 		}
+		rt.Stats.MemoMisses++
 	}
-
 	node := &NodeInstance{
 		ID:       rt.allocID(),
 		Name:     b.Name,
 		Builtin:  b,
-		IsGlobal: shouldMemo && canonKey != "",
-		CanonKey: canonKey,
+		IsGlobal: global,
 		Parent:   parent,
 		ArgList:  args,
 	}
@@ -518,42 +499,9 @@ func (rt *Runtime) instantiateBuiltinDef(b *BuiltinDef, parent *NodeInstance, ar
 		parent.Escaped = true
 	}
 	if node.IsGlobal {
-		rt.Memo[canonKey] = node
+		rt.Memo[key] = node
 	}
 	return node, nil
-}
-
-func (rt *Runtime) buildDefKey(name string, parent *NodeInstance, args []Value) (string, bool) {
-	var sb strings.Builder
-	if parent != nil {
-		pk, ok := parent.CanonicalKey()
-		if !ok {
-			return "", false
-		}
-		sb.WriteString(pk)
-		sb.WriteByte(':')
-	}
-	sb.WriteString(name)
-	sb.WriteByte('(')
-	for i, a := range args {
-		if i > 0 {
-			sb.WriteByte(',')
-		}
-		if hasLazySlot(a) {
-			resolved, err := rt.deepResolveValue(a)
-			if err != nil {
-				return "", false
-			}
-			a = resolved
-		}
-		ak, ok := a.CanonicalKey()
-		if !ok {
-			return "", false
-		}
-		sb.WriteString(ak)
-	}
-	sb.WriteByte(')')
-	return sb.String(), true
 }
 
 func hasLazySlot(v Value) bool {
@@ -1015,7 +963,7 @@ func (rt *Runtime) callCallback(cb Value, args []Value, pos token.Pos) (Value, e
 	}
 	// Fast pooled path for user & builtin DefRefVal callbacks (HOFs & Dialogue continuations)
 	if ref, ok := cb.(*DefRefVal); ok {
-		if ref.Compiled != nil && !ref.Compiled.Decl.IsMemo && !ref.Compiled.HasDefaults && !ref.Compiled.UsesSelf && ref.Compiled.Output != nil && len(args) == len(ref.Compiled.Decl.Params) {
+		if ref.Compiled != nil && !ref.Compiled.HasDefaults && !ref.Compiled.UsesSelf && ref.Compiled.Output != nil && len(args) == len(ref.Compiled.Decl.Params) {
 			resolved, err := rt.resolveArgsIfNeeded(args)
 			if err != nil {
 				return nil, err
@@ -1184,7 +1132,7 @@ func (rt *Runtime) releaseOutputFrame(s *outputFrame) {
 	rt.outputFramePool = append(rt.outputFramePool, s)
 }
 
-func (rt *Runtime) evalOutput(node *NodeInstance) (Value, error) {
+func (rt *Runtime) computeOutput(node *NodeInstance) (Value, error) {
 	scope := rt.acquireOutputFrame()
 	for {
 		var val Value

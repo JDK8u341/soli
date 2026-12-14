@@ -20,7 +20,7 @@ func Parse(src string) (*ast.Program, error) {
 	return p.parseProgram()
 }
 
-// Parser is a recursive-descent parser for Pure Soli (5-keyword expression kernel).
+// Parser is a recursive-descent parser for Pure Soli.
 type Parser struct {
 	toks             []token.Token
 	pos              int
@@ -112,7 +112,7 @@ func (p *Parser) parseProgram() (*ast.Program, error) {
 				return nil, err
 			}
 			prog.Decls = append(prog.Decls, imp)
-		case token.MEMO, token.DEF:
+		case token.DEF:
 			d, err := p.parseDefDecl()
 			if err != nil {
 				return nil, err
@@ -125,7 +125,7 @@ func (p *Parser) parseProgram() (*ast.Program, error) {
 			}
 			prog.Decls = append(prog.Decls, e)
 		default:
-			return nil, fmt.Errorf("%s: unexpected token %s at top level (expected `import`, `memo def`, `def`, or `entry`)", p.cur().Pos, p.cur())
+			return nil, fmt.Errorf("%s: unexpected token %s at top level (expected `import`, `def`, or `entry`)", p.cur().Pos, p.cur())
 		}
 		p.skipTerminators()
 	}
@@ -146,12 +146,6 @@ func (p *Parser) parseImportDecl() (*ast.ImportDecl, error) {
 
 func (p *Parser) parseDefDecl() (*ast.DefDecl, error) {
 	pos := p.cur().Pos
-	isMemo := false
-	if p.cur().Type == token.MEMO {
-		isMemo = true
-		p.advance()
-		p.skipNewlines()
-	}
 	if _, err := p.expect(token.DEF); err != nil {
 		return nil, err
 	}
@@ -161,9 +155,8 @@ func (p *Parser) parseDefDecl() (*ast.DefDecl, error) {
 	}
 
 	d := &ast.DefDecl{
-		Pos:    pos,
-		IsMemo: isMemo,
-		Name:   nameTok.Literal,
+		Pos:  pos,
+		Name: nameTok.Literal,
 	}
 
 	// Optional params `(...)` (same line) and/or using header `(using ...)` (same or next line).
@@ -229,7 +222,7 @@ func (p *Parser) parseDefBody(d *ast.DefDecl) error {
 
 	for p.cur().Type != token.RBRACE && p.cur().Type != token.EOF {
 		switch p.cur().Type {
-		case token.MEMO, token.DEF:
+		case token.DEF:
 			nested, err := p.parseDefDecl()
 			if err != nil {
 				return err
@@ -543,7 +536,7 @@ func (p *Parser) isValidTopTernaryEnd() bool {
 	switch tok.Type {
 	case token.EOF, token.SEMI, token.RBRACE, token.RPAREN, token.RBRACK,
 		token.COMMA, token.ARROW, token.STR_MID, token.STR_TAIL,
-		token.IMPORT, token.MEMO, token.DEF, token.ENTRY:
+		token.IMPORT, token.DEF, token.ENTRY:
 		return true
 	default:
 		return false

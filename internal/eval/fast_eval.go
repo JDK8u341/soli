@@ -639,18 +639,18 @@ func (rt *Runtime) evalIRTail(expr fastExpr, node *NodeInstance, frame *outputFr
 				if err != nil {
 					return nil, err
 				}
-				if parent == node.Parent && node.transient && !node.Escaped && !dc.subCD.Decl.IsMemo && !dc.subCD.UsesSelf && dc.subCD.Output != nil {
+				if parent == node.Parent && node.transient && !node.Escaped && !dc.subCD.UsesSelf && dc.subCD.Output != nil {
 					if okReuse, err := rt.prepareInPlaceReuseO1(node, defArgs); err != nil {
 						rt.popArgStack(base)
 						return nil, err
 					} else if okReuse {
-						reuseNodeInPlace(node, dc.subCD, defArgs)
+						rt.reuseNodeInPlace(node, dc.subCD, defArgs)
 						rt.popArgStack(base)
 						frame.setTail(node)
 						return nil, nil
 					}
 				}
-				if !dc.subCD.Decl.IsMemo && !dc.subCD.UsesSelf && dc.subCD.Output != nil && frame != nil {
+				if !dc.subCD.UsesSelf && dc.subCD.Output != nil && frame != nil {
 					if err := rt.resolveArgsInPlace(defArgs); err != nil {
 						rt.popArgStack(base)
 						return nil, err
@@ -689,18 +689,18 @@ func (rt *Runtime) evalIRTail(expr fastExpr, node *NodeInstance, frame *outputFr
 				}
 				if ref, isRef := calleeVal.(*DefRefVal); isRef {
 					if ref.Compiled != nil && !ref.Compiled.HasDefaults && len(defArgs) == len(ref.Compiled.Params) {
-						if ref.Parent == node.Parent && node.transient && !node.Escaped && !ref.Compiled.Decl.IsMemo && !ref.Compiled.UsesSelf && ref.Compiled.Output != nil {
+						if ref.Parent == node.Parent && node.transient && !node.Escaped && !ref.Compiled.UsesSelf && ref.Compiled.Output != nil {
 							if okReuse, err := rt.prepareInPlaceReuseO1(node, defArgs); err != nil {
 								rt.popArgStack(base)
 								return nil, err
 							} else if okReuse {
-								reuseNodeInPlace(node, ref.Compiled, defArgs)
+								rt.reuseNodeInPlace(node, ref.Compiled, defArgs)
 								rt.popArgStack(base)
 								frame.setTail(node)
 								return nil, nil
 							}
 						}
-						if !ref.Compiled.Decl.IsMemo && !ref.Compiled.UsesSelf && ref.Compiled.Output != nil && frame != nil {
+						if !ref.Compiled.UsesSelf && ref.Compiled.Output != nil && frame != nil {
 							if err := rt.resolveArgsInPlace(defArgs); err != nil {
 								rt.popArgStack(base)
 								return nil, err
@@ -771,7 +771,9 @@ func (rt *Runtime) evalIRTail(expr fastExpr, node *NodeInstance, frame *outputFr
 	}
 }
 
-func reuseNodeInPlace(node *NodeInstance, cd *compiledDef, defArgs []Value) {
+func (rt *Runtime) reuseNodeInPlace(node *NodeInstance, cd *compiledDef, defArgs []Value) {
+	// Captured calls in the next activation must see a fresh lexical environment.
+	node.ID = rt.allocID()
 	node.Name = cd.Decl.Name
 	node.Compiled = cd
 	oldArgLen := len(node.ArgList)
@@ -898,7 +900,7 @@ func (rt *Runtime) callCallbackIR(cb Value, args []Value, pos token.Pos, frame *
 		return rt.triggerValueIR(cb, pos, frame)
 	}
 	if ref, ok := cb.(*DefRefVal); ok {
-		if ref.Compiled != nil && !ref.Compiled.HasDefaults && !ref.Compiled.Decl.IsMemo && !ref.Compiled.UsesSelf && len(ref.Compiled.Params) == len(args) && ref.Compiled.Output != nil {
+		if ref.Compiled != nil && !ref.Compiled.HasDefaults && !ref.Compiled.UsesSelf && len(ref.Compiled.Params) == len(args) && ref.Compiled.Output != nil {
 			resolved, err := rt.resolveArgsIfNeeded(args)
 			if err != nil {
 				return nil, err
@@ -1205,7 +1207,7 @@ func (rt *Runtime) evalIR(expr fastExpr, node *NodeInstance, frame *outputFrame)
 			return bd.b.OnTrigger(rt, rt.zeroBuiltinNode(bd.b))
 		}
 		// Fast non-tail pooled def(args): execution with O(1) escape-safe NodeInstance recycling!
-		if dc, isDirect := e.target.(*irDirectDefCall); isDirect && !dc.subCD.Decl.IsMemo && !dc.subCD.UsesSelf && len(dc.subCD.Decl.Params) > 0 && dc.subCD.Output != nil {
+		if dc, isDirect := e.target.(*irDirectDefCall); isDirect && !dc.subCD.UsesSelf && len(dc.subCD.Decl.Params) > 0 && dc.subCD.Output != nil {
 			var parent *NodeInstance
 			if dc.up == -2 {
 				var err error
@@ -1259,7 +1261,7 @@ func (rt *Runtime) evalIR(expr fastExpr, node *NodeInstance, frame *outputFrame)
 				return nil, err
 			}
 			if ref, isRef := calleeVal.(*DefRefVal); isRef {
-				if ref.Compiled != nil && !ref.Compiled.HasDefaults && !ref.Compiled.Decl.IsMemo && !ref.Compiled.UsesSelf && len(ref.Compiled.Params) > 0 && len(defArgs) == len(ref.Compiled.Params) && ref.Compiled.Output != nil {
+				if ref.Compiled != nil && !ref.Compiled.HasDefaults && !ref.Compiled.UsesSelf && len(ref.Compiled.Params) > 0 && len(defArgs) == len(ref.Compiled.Params) && ref.Compiled.Output != nil {
 					if err := rt.resolveArgsInPlace(defArgs); err != nil {
 						rt.popArgStack(base)
 						return nil, err

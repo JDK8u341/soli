@@ -1,5 +1,5 @@
 // mapx — Pure clean-room open-addressing hash map with FNV-1a 64-bit avalanche mixing (#05).
-// Idiomatic 5-keyword Pure Soli: `def` data records + nested `def` + lazy `using` chains + Vector Trie.
+// Pure Soli: `def` data records + nested `def` + lazy `using` chains + Vector Trie.
 
 def mapx_hash {
     // FNV-1a 64-bit with SplitMix-style avalanche finalizer to defeat prefix-similar keys.

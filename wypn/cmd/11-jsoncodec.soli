@@ -1,5 +1,5 @@
 // Challenge #11: Strict RFC 8259 JSON Codec & RFC 8785 JCS (`jsoncodec`)
-// Idiomatic 5-keyword Pure Soli: iterative explicit-stack `jsonx` + `std/io`.
+// Pure Soli: iterative explicit-stack `jsonx` + `std/io`.
 import "../lib/coreio.soli"
 import "../lib/jsonx.soli"
 

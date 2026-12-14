@@ -55,16 +55,16 @@ func TestExamples(t *testing.T) {
 			if out != tc.expect {
 				t.Fatalf("got output %q, want %q", out, tc.expect)
 			}
-			if tc.file == "fib.soli" && rt.Stats.MemoHits < 35 {
-				t.Fatalf("expected strong memoization on fib(40), got memo_hits=%d", rt.Stats.MemoHits)
+			if tc.file == "fib.soli" && rt.Stats.AutoHits < 35 {
+				t.Fatalf("expected strong memoization on fib(40), got auto_hits=%d", rt.Stats.AutoHits)
 			}
 		})
 	}
 }
 
-func TestMemoDefVsOrdinaryDef(t *testing.T) {
+func TestAutomaticMemoization(t *testing.T) {
 	srcMemo := `
-memo def fib(n) {
+def fib(n) {
     using fib(n - 1) -> left
     using fib(n - 2) -> right
     n <= 1 ? n : left: + right:
@@ -76,25 +76,9 @@ entry main():
 	if valMemo.Display() != "6765" {
 		t.Fatalf("fib(20) = %s, want 6765", valMemo.Display())
 	}
-	if rtMemo.Stats.MemoHits == 0 {
-		t.Fatalf("expected memo hits for `memo def fib(...)`, got 0")
-	}
 
-	srcPlain := `
-def fib(n) {
-    using fib(n - 1) -> left
-    using fib(n - 2) -> right
-    n <= 1 ? n : left: + right:
-}
-def main { using fib(10) -> ans; ans: }
-entry main():
-`
-	_, rtPlain, valPlain := runSource(t, srcPlain, "")
-	if valPlain.Display() != "55" {
-		t.Fatalf("fib(10) without memo = %s, want 55", valPlain.Display())
-	}
-	if rtPlain.Stats.MemoHits != 0 {
-		t.Fatalf("expected 0 global memo hits for non-memo parameterized def, got hits=%d", rtPlain.Stats.MemoHits)
+	if rtMemo.Stats.AutoHits < 15 {
+		t.Fatalf("expected overlapping subproblems to share results: %+v", rtMemo.Stats)
 	}
 }
 

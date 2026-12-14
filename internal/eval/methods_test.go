@@ -89,8 +89,8 @@ func TestValueEqualCanonicalAndCompare(t *testing.T) {
 	}
 
 	// Nested DefRefVal CanonicalKey & Equal distinguish different parents
-	p1 := &NodeInstance{ID: 1, Name: "box", ArgList: []Value{IntVal{1}}, CanonKey: "box(I:1)"}
-	p2 := &NodeInstance{ID: 2, Name: "box", ArgList: []Value{IntVal{2}}, CanonKey: "box(I:2)"}
+	p1 := &NodeInstance{ID: 1, Name: "box", ArgList: []Value{IntVal{1}}}
+	p2 := &NodeInstance{ID: 2, Name: "box", ArgList: []Value{IntVal{2}}}
 	d1 := &DefRefVal{Name: "sub", Parent: p1}
 	d2 := &DefRefVal{Name: "sub", Parent: p2}
 	if d1.Equal(d2) {

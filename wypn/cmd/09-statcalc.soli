@@ -1,5 +1,5 @@
 // Challenge #09: Pure Numerically Stable Stats & 64-Bit Fixed-Decimal Ledger (`statcalc`).
-// Idiomatic 5-keyword Pure Soli: `def` records + lazy `using` chains + `numx` + `sortx` + `csvx` + `std/io`.
+// Pure Soli: `def` records + lazy `using` chains + `numx` + `sortx` + `csvx` + `std/io`.
 import "../lib/coreio.soli"
 import "../lib/sortx.soli"
 import "../lib/csvx.soli"

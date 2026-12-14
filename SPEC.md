@@ -1,6 +1,6 @@
 # Soli Language Specification (v0.4-pure)
 
-Soli is a pure lazy graph language with Dialogue I/O. The **five keywords** are `import`, `def`, `memo`, `using`, and `entry`. The literals `true`, `false`, and `nil` are reserved. (`fn`, `new`, `if`, and `else` are ordinary identifiers.)
+Soli is a pure lazy graph language with Dialogue I/O. The **four keywords** are `import`, `def`, `using`, and `entry`. The literals `true`, `false`, and `nil` are reserved. (`memo`, `fn`, `new`, `if`, and `else` are ordinary identifiers.)
 
 ## 1. Nodes, outputs and scope
 
@@ -30,11 +30,11 @@ def C(x) {
 ### Grammar of a body
 
 ```ebnf
-defDecl      = [ "memo" ] "def" IDENT [ "(" paramList ")" ] [ "(" usingList ")" ] [ body ]
+defDecl      = "def" IDENT [ "(" paramList ")" ] [ "(" usingList ")" ] [ body ]
 body         = "{" { usingBinding | defDecl } [ expression ] "}"
 ```
 
-- Local `using`, `def`, and `memo def` declarations may appear in any order before the optional trailing expression.
+- Local `using` and `def` declarations may appear in any order before the optional trailing expression.
 - Same-level collisions between parameters, `using` targets, and nested `def` names are rejected statically; inner nested `def` scopes may lexically shadow outer names.
 - Multiple sequential expressions or declarations after the trailing expression are invalid. Legacy `: { ... }` blocks are not supported.
 - The special receiver `self` denotes the current `def` node unless shadowed. A nested definition can escape as a blueprint and retain its lexical environment.
@@ -61,9 +61,10 @@ body         = "{" { usingBinding | defDecl } [ expression ] "}"
   - Else `1` matching guard: lazily evaluates only that single matched rule (order-independent).
 - Cyclic lazy slots (including alias cycles `using b -> a; using a -> b`) and cyclic `:` re-entry on both user-defined and built-in nodes raise `CycleError` when demanded; unreferenced cycles remain lazy.
 - Constructing any node, list, or tuple forces parameter fields to weak head normal form. Passing `Fib(40)` as a field does not trigger `Fib(40):`. Local dependencies remain lazy. A bare parameterized definition such as `using Fib -> f` passes a blueprint without instantiation.
-- **Pure structural values**: All nodes are pure immutable values comparing structurally (`==` compares def identity, parent, and fields, with numeric `1 == 1.0`). Top-level zero-argument nodes are lazy singletons. Ordinary parameterized nodes are lightweight and garbage-collectible. `memo def` caches shared instances keyed by def identity, lexical parent, and exact canonical arguments (keeping `Int` vs `Float` and `+0.0` vs `-0.0` distinct to preserve referential transparency). Triggering `g:` on any retained user or built-in node memoizes its `:` output on `g`.
+- Nodes are immutable structural values. Equality compares the definition, lexical parent and fields, including numeric equality such as `1 == 1.0`. Top-level zero-argument nodes are lazy singletons.
+- Triggering `g:` on a retained user or built-in node shares its output on that node. Separate calls may reuse completed pure results. Programs cannot rely on this optimization. Reuse must preserve lexical scope, exact observable values (including numeric type and signed zero), laziness and cycle detection.
 - Direct tail calls can reuse private transient execution storage. Nodes retained by the graph preserve their original parameter fields.
-- All I/O is described by data. The host trampoline recognizes only the canonical `std/host` command constructors returned by `entry` and resumes their continuations.
+- All I/O is described by data. The host trampoline recognizes only the canonical `std/host` command constructors returned by `entry` and resumes their continuations. Each encounter executes the command, even when the same command value is returned again.
 
 ## 2. Expressions
 
