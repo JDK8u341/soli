@@ -241,6 +241,7 @@ type compiledDef struct {
 	FastSlotIR     []fastExpr
 	CondExprIRs    map[int]fastExpr
 	SingletonRef   *DefRefVal
+	globalRef      *DefRefVal
 	SingletonNode  *NodeInstance
 	vm             *vmFunc
 	vmRejectReason string

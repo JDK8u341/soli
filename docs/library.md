@@ -26,6 +26,8 @@ Run `soli run --types file.soli -- 9` to print `18`. Invalid integers produce a 
 
 ## Global definitions
 
+`range(end)` starts at zero. `range(start, end, step)` excludes the endpoint. The step defaults to 1 and can be negative. A zero step is an error. A direction mismatch yields an empty list. Counts above 16,777,216 fail before allocation.
+
 | Names |
 |---|
 | `type_of`, `is`, `is_nil`, `to_str`, `to_bool`, `to_int`, `to_float`, `parse_int`, `parse_float`, `assert`, `panic` |

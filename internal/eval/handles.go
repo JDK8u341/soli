@@ -599,11 +599,11 @@ func builtinBytesModule() *BuiltinDef {
 					return nil, err
 				}
 				bs := b.Bytes()
-				elems := make([]Value, len(bs))
-				for i, by := range bs {
-					elems[i] = IntVal{V: int64(by)}
+				builder := newListBuilder(len(bs))
+				for _, by := range bs {
+					builder.append(boxInt(int64(by)))
 				}
-				return NewListVal(elems), nil
+				return builder.finish(), nil
 			}),
 			"is_valid_utf8": fastBuiltin("is_valid_utf8", 1, func(rt *Runtime, args []Value) (Value, error) {
 				b, err := asBytesArg("is_valid_utf8", args[0])

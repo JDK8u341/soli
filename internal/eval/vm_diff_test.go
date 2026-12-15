@@ -162,19 +162,6 @@ func assertDefEnteredVM(t *testing.T, name string, tr tripleOutcome, defName str
 	}
 }
 
-func assertDefRetainedInIR(t *testing.T, name string, tr tripleOutcome, defName string) {
-	t.Helper()
-	if tr.vm.counts[defName].VM != 0 || tr.vm.counts[defName].IR == 0 {
-		t.Errorf("%s: expected retained def %q to run in IR (not VM) in default mode, got counts=%+v", name, defName, tr.vm.counts[defName])
-	}
-	if tr.ir.counts[defName].IR == 0 {
-		t.Errorf("%s: expected retained def %q to run in IR mode, got counts=%+v", name, defName, tr.ir.counts[defName])
-	}
-	if tr.ast.counts[defName].AST == 0 {
-		t.Errorf("%s: expected retained def %q to run in AST mode, got counts=%+v", name, defName, tr.ast.counts[defName])
-	}
-}
-
 func TestVMDifferentialSemantics(t *testing.T) {
 	cases := []struct {
 		name           string
@@ -183,7 +170,7 @@ func TestVMDifferentialSemantics(t *testing.T) {
 		wantErr        eval.ErrCode // optional expected structured error code
 		wantErrSub     string       // optional substring required in all 3 modes' error messages
 		expectVM       string       // def name that MUST execute in VM bytecode
-		expectRetained string       // def name that MUST stay on retained IR path
+		expectRetained string       // retained node that must share its slots with VM bytecode
 	}{
 		// --- Group 01: Lazy slot self/mutual cycles & short-circuit ---
 		{
@@ -506,9 +493,9 @@ entry Wrap:
 			expectVM: "F",
 		},
 		{
-			name:     "eval_order_binary_field_with_nested_def",
-			src:      `def B { using 1 % 0 -> bad }; def F(b) { def D; b.bad + 2 / 0 }; entry F(B()):`,
-			wantErr:  eval.ErrModZero,
+			name:    "eval_order_binary_field_with_nested_def",
+			src:     `def B { using 1 % 0 -> bad }; def F(b) { def D; b.bad + 2 / 0 }; entry F(B()):`,
+			wantErr: eval.ErrModZero,
 		},
 		{
 			name:     "eval_order_call_arg_field_vs_divzero",
@@ -804,7 +791,7 @@ entry Wrap:
 			name:     "same_name_using_recursive_trigger_retained",
 			src:      `def S(n) { using S(n - 1): -> S; n == 0 ? 0 : n + S }; entry S(5):`,
 			wantVal:  "15",
-			expectVM: "S", // entry S(5) runs retained in IR (IR=1), inner S(4)..S(0) calls run transient in VM (VM=5)
+			expectVM: "S",
 		},
 		{
 			name:     "same_name_using_recursive_trigger_vm",
@@ -866,7 +853,7 @@ entry Wrap:
 				assertDefEnteredVM(t, tc.name, tr, tc.expectVM)
 			}
 			if tc.expectRetained != "" {
-				assertDefRetainedInIR(t, tc.name, tr, tc.expectRetained)
+				assertDefEnteredVM(t, tc.name, tr, tc.expectRetained)
 			}
 		})
 	}
@@ -874,8 +861,9 @@ entry Wrap:
 
 // TestVMDifferentialRandom generates 300 deterministic random Pure Soli programs (seed 20261215)
 // and verifies VM === IR === AST along BOTH:
-//   1. Direct retained-node entry (`entry Target(...):`) covering retained slot sharing;
-//   2. Wrapped transient entry (`def Wrap { Target(...): }\nentry Wrap:`) covering VM bytecode execution.
+//  1. Direct retained-node entry (`entry Target(...):`) covering retained slot sharing;
+//  2. Wrapped transient entry (`def Wrap { Target(...): }\nentry Wrap:`) covering VM bytecode execution.
+//
 // Execution-path counters assert that every VM-eligible wrapped Target genuinely enters VM bytecode,
 // and record VM compilation fallback reasons separately for non-VM-eligible targets.
 func TestVMDifferentialRandom(t *testing.T) {
@@ -988,8 +976,8 @@ def Target(a, b, c, bx) {
 		if dc.IR > 0 {
 			directTargetIR++
 		}
-		if dc.VM != 0 || dc.IR == 0 {
-			t.Errorf("rand_%03d_direct: retained Target with 2 slots must run in IR (not VM); got counts=%+v", i, dc)
+		if dc.VM == 0 || dc.IR != 0 {
+			t.Errorf("rand_%03d_direct: retained Target with 2 slots must run in VM; got counts=%+v", i, dc)
 		}
 
 		// 2. Wrapped transient-node entry (exercises VM bytecode path)
@@ -1032,11 +1020,11 @@ def Target(a, b, c, bx) {
 		}
 	}
 
-	if directTargetIR != total || directTargetVM != 0 {
-		t.Errorf("direct retained path coverage unexpected: IR=%d/%d, VM=%d (expected IR=%d, VM=0)", directTargetIR, total, directTargetVM, total)
+	if directTargetIR != 0 || directTargetVM != total {
+		t.Errorf("direct retained path coverage unexpected: IR=%d/%d, VM=%d (expected IR=0, VM=%d)", directTargetIR, total, directTargetVM, total)
 	}
-	if wrappedTargetVM != wrappedEligible || wrappedTargetVM < 290 {
-		t.Errorf("wrapped VM path coverage unexpected: VM=%d, eligible=%d, IR_fallback=%d (expected VM==eligible >= 290)", wrappedTargetVM, wrappedEligible, wrappedTargetIR)
+	if wrappedTargetVM != wrappedEligible || wrappedTargetVM != total {
+		t.Errorf("wrapped VM path coverage unexpected: VM=%d, eligible=%d, IR_fallback=%d (expected VM==eligible == total)", wrappedTargetVM, wrappedEligible, wrappedTargetIR)
 	}
 
 	var fbParts []string

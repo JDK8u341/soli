@@ -1,6 +1,6 @@
 # Soli
 
-[English](README.md) · [语言规范](SPEC.zh-CN.md) · [类型推导](docs/type-system.zh-CN.md) · [标准库](docs/library.zh-CN.md) · [测试与 WYPN](docs/verification.zh-CN.md)
+[English](README.md) · [语言规范](SPEC.zh-CN.md) · [类型推导](docs/type-system.zh-CN.md) · [标准库](docs/library.zh-CN.md) · [测试与 WYPN](docs/verification.zh-CN.md) · [解释器与性能](docs/runtime.zh-CN.md)
 
 Soli 是用 Go 实现的纯惰性图语言，只有 `import`、`def`、`using`、`entry` 四个关键字。程序构造不可变节点，冒号请求节点的输出。入口返回一条命令时，宿主会执行它，再沿着后续命令完成 I/O。
 
@@ -45,7 +45,7 @@ entry (add(2, 3):, add("so", "li"):, twice(wrap, 7):, choose(0):)
 ## 命令行
 
 ```text
-soli run [--entry NAME] [--stats] [--types] FILE [-- ARG...]
+soli run [--entry NAME] [--stats] [--types] [--no-jit] FILE [-- ARG...]
 soli check [--types] FILE
 soli types FILE
 soli version
@@ -54,7 +54,8 @@ soli version
 * `types` 显示开放模板、实际请求的实例和入口类型。`check --types` 执行同样的严格检查，不运行程序。`run --types` 会在程序发生任何 I/O 之前拦截类型错误。即使用 `--entry` 指定入口，也会检查根文件中的全部入口。
 * 0.4 需要显式开启静态检查。普通 `check` 检查结构，普通 `run` 保留运行时真值规则。`soli FILE` 等价于 `soli run FILE`。用 `--` 把后面的参数传给 `host.args`。
 * 未指定入口时，按声明顺序选择首个名为 `prod` 或 `default` 的入口。两者都没有就用第一个入口。返回纯值不会自动打印，可用 `host.write_stdout(value, host.done())` 输出。
-* `--stats` 向标准错误输出耗时、缓存计数、本地节点创建数、惰性求值次数和 Dialogue 步数。`soli help` 显示用法。
+* `--stats` 向标准错误输出耗时、缓存、节点创建、惰性求值、Dialogue、执行栈峰值、JIT、管道融合和列表优化计数。
+* `--no-jit` 关闭原生代码生成，保留字节码和列表优化。Windows x64 默认尝试编译热点数值循环。其他平台使用可移植解释器。详见[执行机制和跨语言基准](docs/runtime.zh-CN.md)。
 
 ## 旧代码迁移
 

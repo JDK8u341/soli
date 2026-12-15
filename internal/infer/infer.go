@@ -53,7 +53,21 @@ type solver struct {
 
 // Infer expects a structurally checked program. No evaluation or runtime state
 // is needed, even when the program has a Dialogue entry.
-func Infer(prog *ast.Program) (report []string, err error) {
+func Infer(prog *ast.Program) ([]string, error) { return analyze(prog, nil) }
+
+// NumericDefs validates exactly like Infer and returns declarations observed
+// with scalar numeric arguments. Hints belong to this program and are never
+// proofs about future calls. The interpreter still checks live register tags.
+func NumericDefs(prog *ast.Program) (map[*ast.DefDecl]bool, error) {
+	hints := map[*ast.DefDecl]bool{}
+	_, err := analyze(prog, hints)
+	if err != nil {
+		return nil, err
+	}
+	return hints, nil
+}
+
+func analyze(prog *ast.Program, hints map[*ast.DefDecl]bool) (report []string, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			if d, ok := p.(diagnostic); ok {
@@ -131,6 +145,9 @@ func Infer(prog *ast.Program) (report []string, err error) {
 	for k, c := range s.cells {
 		if c.pass != s.pass || k.member != "" || s.library[k.node.name] == k.node.decl {
 			continue
+		}
+		if hints != nil && len(k.node.args) > 0 && !slices.ContainsFunc(k.node.args, func(a *typ) bool { return !a.numeric() }) {
+			hints[k.node.decl] = true
 		}
 		instances = append(instances, fmt.Sprintf("instance %s → %s", signature(k.node), c.value))
 	}

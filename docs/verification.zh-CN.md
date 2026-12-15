@@ -14,6 +14,8 @@
 | WYPN 第二道门禁 | 59/59 | 压力及规模扩展用例 |
 | WYPN 合计 | 546/546 | 30 道题均通过两道门禁 |
 
+[解释器与性能](runtime.zh-CN.md)记录深递归、错误恢复、不可变快照和 JIT 差分验证，以及[跨语言基准](../bench/cross/README.zh-CN.md)的环境、耗时和限制。
+
 ## 构建与测试
 
 在仓库根目录运行以下 PowerShell 命令。竞态检测需要 cgo 和兼容的 C 工具链。本次 Windows 环境使用 Clang。链接器针对 `_errno` 给出 `LNK4217` 警告，竞态测试通过。
@@ -25,7 +27,7 @@ go test -count=1 -timeout 300s ./...
 go test -count=1 -run '^TestWYPN$' -v ./internal/infer
 $env:CGO_ENABLED = '1'
 $env:CC = 'clang'
-go test -race -count=1 -timeout 420s ./...
+go test -race -count=1 -timeout 480s ./...
 ```
 
 [整套题目的回归测试](../internal/infer/workload_test.go) 要求每个编号恰好对应一个命令文件，加载真实导入图，依次执行结构检查和类型推导。每个命令都必须有入口，每个入口的报告都必须包含宿主节点。缺少入口或只推得 `Never` 会导致测试失败。常规 Go 测试会运行这一项，无需额外安装 WYPN 运行器。

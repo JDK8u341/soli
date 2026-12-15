@@ -366,22 +366,7 @@ func builtinConcat() *BuiltinDef {
 				}
 				return res, nil
 			}
-			total := 0
-			for _, a := range args {
-				l, ok := a.(*ListVal)
-				if !ok {
-					return nil, fmt.Errorf("concat: expected List, got %s", a.TypeName())
-				}
-				total += l.Len()
-			}
-			out := make([]Value, 0, total)
-			for _, a := range args {
-				a.(*ListVal).ForEach(func(_ int, el Value) bool {
-					out = append(out, el)
-					return true
-				})
-			}
-			return NewListVal(out), nil
+			return concatLists(args, false)
 		},
 	}
 }
@@ -406,62 +391,77 @@ func builtinLen() *BuiltinDef {
 	})
 }
 
+// Both ordinary and fused ranges use the same input checks and work limit.
+// This bounds an eager range to 256 MiB of Value slots on 64-bit targets.
+// Count the elements explicitly so stepping across MaxInt64/MinInt64 cannot
+// re-enter the range after signed wraparound.
+const maxRangeCount = 1 << 24
+
+type intRange struct {
+	start, step int64
+	count       int
+}
+
+func rangeArgs(args []Value) (intRange, error) {
+	var start, end int64
+	step := int64(1)
+	switch len(args) {
+	case 1:
+		e, ok := args[0].(IntVal)
+		if !ok {
+			return intRange{}, fmt.Errorf("range: end must be Int, got %s", args[0].TypeName())
+		}
+		end = e.V
+	case 2, 3:
+		s, ok1 := args[0].(IntVal)
+		e, ok2 := args[1].(IntVal)
+		if len(args) == 3 {
+			st, ok3 := args[2].(IntVal)
+			if !ok1 || !ok2 || !ok3 {
+				return intRange{}, fmt.Errorf("range: start, end, step must be Int")
+			}
+			step = st.V
+			if step == 0 {
+				return intRange{}, fmt.Errorf("range: step cannot be 0")
+			}
+		} else if !ok1 || !ok2 {
+			return intRange{}, fmt.Errorf("range: start and end must be Int")
+		}
+		start, end = s.V, e.V
+	default:
+		return intRange{}, fmt.Errorf("range: expects 1, 2, or 3 arguments, got %d", len(args))
+	}
+	if step > 0 && start >= end || step < 0 && start <= end {
+		return intRange{}, nil
+	}
+	// The unsigned distance and the magnitude of MinInt64 both fit uint64.
+	distance, stride := uint64(end)-uint64(start), uint64(step)
+	if step < 0 {
+		distance, stride = -distance, -stride
+	}
+	count := (distance-1)/stride + 1
+	if count > maxRangeCount {
+		return intRange{}, fmt.Errorf("range: element count %d exceeds limit %d", count, maxRangeCount)
+	}
+	return intRange{start, step, int(count)}, nil
+}
+
 func builtinRange() *BuiltinDef {
 	return &BuiltinDef{
 		Name:       "range",
 		ParamCount: -1,
 		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
-			params := self.ArgList
-			var start, end, step int64
-			switch len(params) {
-			case 1:
-				e, ok := params[0].(IntVal)
-				if !ok {
-					return nil, fmt.Errorf("range: end must be Int, got %s", params[0].TypeName())
-				}
-				start, end, step = 0, e.V, 1
-			case 2:
-				s, ok1 := params[0].(IntVal)
-				e, ok2 := params[1].(IntVal)
-				if !ok1 || !ok2 {
-					return nil, fmt.Errorf("range: start and end must be Int")
-				}
-				start, end, step = s.V, e.V, 1
-			case 3:
-				s, ok1 := params[0].(IntVal)
-				e, ok2 := params[1].(IntVal)
-				st, ok3 := params[2].(IntVal)
-				if !ok1 || !ok2 || !ok3 {
-					return nil, fmt.Errorf("range: start, end, and step must be Int")
-				}
-				if st.V == 0 {
-					return nil, fmt.Errorf("range: step cannot be 0")
-				}
-				start, end, step = s.V, e.V, st.V
-			default:
-				return nil, fmt.Errorf("range: expects 1, 2, or 3 arguments, got %d", len(params))
+			r, err := rangeArgs(self.ArgList)
+			if err != nil {
+				return nil, err
 			}
-
-			var out []Value
-			if step > 0 {
-				if end <= start {
-					return emptyListVal, nil
-				}
-				out = make([]Value, 0, (end-start+step-1)/step)
-				for i := start; i < end; i += step {
-					out = append(out, IntVal{V: i})
-				}
-			} else {
-				if end >= start {
-					return emptyListVal, nil
-				}
-				negStep := -step
-				out = make([]Value, 0, (start-end+negStep-1)/negStep)
-				for i := start; i > end; i += step {
-					out = append(out, IntVal{V: i})
-				}
+			out := newListBuilder(r.count)
+			x := r.start
+			for range r.count {
+				out.append(boxInt(x))
+				x += r.step
 			}
-			return NewListVal(out), nil
+			return out.finish(), nil
 		},
 	}
 }
@@ -493,21 +493,21 @@ func builtinMap() *BuiltinDef {
 			if err != nil {
 				return nil, err
 			}
-			out := make([]Value, listVal.Len())
+			out := newListBuilder(listVal.Len())
 			var callErr error
-			listVal.ForEach(func(i int, el Value) bool {
+			listVal.ForEach(func(_ int, el Value) bool {
 				res, err := rt.callCallback(fn, []Value{el}, token.Pos{})
 				if err != nil {
 					callErr = err
 					return false
 				}
-				out[i] = res
+				out.append(res)
 				return true
 			})
 			if callErr != nil {
 				return nil, callErr
 			}
-			return NewListVal(out), nil
+			return out.finish(), nil
 		},
 	}
 }
@@ -521,7 +521,7 @@ func builtinFilter() *BuiltinDef {
 			if err != nil {
 				return nil, err
 			}
-			var out []Value
+			out := newListBuilder(listVal.Len())
 			var callErr error
 			listVal.ForEach(func(_ int, el Value) bool {
 				res, err := rt.callCallback(pred, []Value{el}, token.Pos{})
@@ -530,14 +530,14 @@ func builtinFilter() *BuiltinDef {
 					return false
 				}
 				if IsTruthy(res) {
-					out = append(out, el)
+					out.append(el)
 				}
 				return true
 			})
 			if callErr != nil {
 				return nil, callErr
 			}
-			return NewListVal(out), nil
+			return out.finish(), nil
 		},
 	}
 }
@@ -629,7 +629,7 @@ func builtinPartition() *BuiltinDef {
 			if err != nil {
 				return nil, err
 			}
-			var yes, no []Value
+			yes, no := newListBuilder(listVal.Len()), newListBuilder(listVal.Len())
 			var callErr error
 			listVal.ForEach(func(_ int, el Value) bool {
 				res, err := rt.callCallback(pred, []Value{el}, token.Pos{})
@@ -638,16 +638,16 @@ func builtinPartition() *BuiltinDef {
 					return false
 				}
 				if IsTruthy(res) {
-					yes = append(yes, el)
+					yes.append(el)
 				} else {
-					no = append(no, el)
+					no.append(el)
 				}
 				return true
 			})
 			if callErr != nil {
 				return nil, callErr
 			}
-			return &TupleVal{Elems: []Value{NewListVal(yes), NewListVal(no)}}, nil
+			return &TupleVal{Elems: []Value{yes.finish(), no.finish()}}, nil
 		},
 	}
 }
@@ -667,11 +667,11 @@ func builtinZip() *BuiltinDef {
 			if ys.Len() < n {
 				n = ys.Len()
 			}
-			out := make([]Value, n)
+			out := newListBuilder(n)
 			for i := 0; i < n; i++ {
-				out[i] = &TupleVal{Elems: []Value{xs.Get(i), ys.Get(i)}}
+				out.append(&TupleVal{Elems: []Value{xs.Get(i), ys.Get(i)}})
 			}
-			return NewListVal(out), nil
+			return out.finish(), nil
 		},
 	}
 }
@@ -691,15 +691,15 @@ func builtinZipWith() *BuiltinDef {
 			if ys.Len() < n {
 				n = ys.Len()
 			}
-			out := make([]Value, n)
+			out := newListBuilder(n)
 			for i := 0; i < n; i++ {
 				res, err := rt.callCallback(fn, []Value{xs.Get(i), ys.Get(i)}, token.Pos{})
 				if err != nil {
 					return nil, err
 				}
-				out[i] = res
+				out.append(res)
 			}
-			return NewListVal(out), nil
+			return out.finish(), nil
 		},
 	}
 }
@@ -1456,24 +1456,28 @@ func builtinConst() *BuiltinDef {
 	}
 }
 
-var builtinComposeApplyDef = &BuiltinDef{
-	Name:       "composed",
-	ParamCount: -1,
-	OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
-		fns := self.Parent.ArgList
-		last := len(fns) - 1
-		val, err := rt.callCallback(fns[last], self.ArgList, token.Pos{})
-		if err != nil {
-			return nil, err
-		}
-		for i := last - 1; i >= 0; i-- {
-			val, err = rt.callCallback(fns[i], []Value{val}, token.Pos{})
+var builtinComposeApplyDef *BuiltinDef
+
+func init() {
+	builtinComposeApplyDef = &BuiltinDef{
+		Name:       "composed",
+		ParamCount: -1,
+		OnTrigger: func(rt *Runtime, self *NodeInstance) (Value, error) {
+			fns := self.Parent.ArgList
+			last := len(fns) - 1
+			val, err := rt.callCallback(fns[last], self.ArgList, token.Pos{})
 			if err != nil {
 				return nil, err
 			}
-		}
-		return val, nil
-	},
+			for i := last - 1; i >= 0; i-- {
+				val, err = rt.callCallback(fns[i], []Value{val}, token.Pos{})
+				if err != nil {
+					return nil, err
+				}
+			}
+			return val, nil
+		},
+	}
 }
 
 func builtinCompose() *BuiltinDef {

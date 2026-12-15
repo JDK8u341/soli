@@ -8,15 +8,15 @@ import (
 )
 
 type arrNode struct {
-	data []int64  // non-nil iff this node is the current root
-	idx  int      // >= 0: Set diff (old val at idx); -1: Push diff (child has +1 elem); -2: Pop diff (this node had extra val)
+	data []int64 // non-nil iff this node is the current root
+	idx  int     // >= 0: Set diff (old val at idx); -1: Push diff (child has +1 elem); -2: Pop diff (this node had extra val)
 	val  int64
 	next *arrNode // points toward the current root
 }
 
 // IArrayVal is an immutable persistent unboxed int64 array backed by Conchon-Filliâtre rerooting.
-// Linear updates (`set`, `push`, `pop`) and reads (`get`) execute in O(1) time with zero slice copies,
-// while arbitrary historical snapshots remain 100% immutable.
+// Updates of the current root are amortized O(1). Returning to an older
+// snapshot takes time proportional to its distance and O(1) scratch space.
 type IArrayVal struct {
 	node   *arrNode
 	length int
@@ -26,7 +26,7 @@ var emptyIArrayVal = &IArrayVal{node: &arrNode{data: []int64{}}, length: 0}
 
 // EmptyIArrayVal returns an empty persistent IArrayVal.
 func EmptyIArrayVal() *IArrayVal {
-	return &IArrayVal{node: &arrNode{data: nil}, length: 0}
+	return emptyIArrayVal
 }
 
 // NewIArrayVal wraps a fresh owned int64 slice as a persistent IArrayVal.
@@ -34,10 +34,15 @@ func NewIArrayVal(data []int64) *IArrayVal {
 	if len(data) == 0 {
 		return EmptyIArrayVal()
 	}
-	return &IArrayVal{
-		node:   &arrNode{data: data},
-		length: len(data),
-	}
+	// Co-allocate the snapshot and its root. A pointer to the root keeps
+	// the storage live when a snapshot becomes an interior path element.
+	cell := new(struct {
+		value IArrayVal
+		root  arrNode
+	})
+	cell.root.data = data
+	cell.value = IArrayVal{node: &cell.root, length: len(data)}
+	return &cell.value
 }
 
 // reroot iteratively moves the backing slice to a.node so a.node.data != nil.
@@ -48,47 +53,38 @@ func (a *IArrayVal) reroot() []int64 {
 	if a.node.data != nil || a.node.next == nil {
 		return a.node.data
 	}
-	// Collect chain from a.node to current root.
-	var path []*arrNode
-	cur := a.node
-	for cur.next != nil {
-		path = append(path, cur)
-		cur = cur.next
+	// Reverse edges in place so we can apply inverse edits in root-first
+	// order without allocating a path slice. Reversal leaves siblings attached
+	// to the same version. Only the current root owns the backing array.
+	root := a.node
+	var path *arrNode
+	for root.next != nil {
+		next := root.next
+		root.next = path
+		path, root = root, next
 	}
-	root := cur
 	data := root.data
-	for i := len(path) - 1; i >= 0; i-- {
-		n := path[i]
+	root.data = nil
+	for path != nil {
+		n := path
+		path = n.next
+		root.next = n
 		switch n.idx {
-		case -1: // n -> root was a Push: shrink data by 1; root becomes Pop diff storing popped val
-			lastIdx := len(data) - 1
-			popped := data[lastIdx]
-			root.data = nil
-			root.idx = -2
-			root.val = popped
-			root.next = n
-			data = data[:lastIdx]
-		case -2: // n -> root was a Pop: restore n.val at end; root becomes Push diff
+		case -1: // undo a push
+			last := len(data) - 1
+			root.idx, root.val = -2, data[last]
+			data = data[:last]
+		case -2: // undo a pop
 			data = append(data, n.val)
-			root.data = nil
-			root.idx = -1
-			root.val = 0
-			root.next = n
-		default: // Set diff at n.idx
-			oldAtRoot := data[n.idx]
+			root.idx, root.val = -1, 0
+		default:
+			root.idx, root.val = n.idx, data[n.idx]
 			data[n.idx] = n.val
-			root.data = nil
-			root.idx = n.idx
-			root.val = oldAtRoot
-			root.next = n
 		}
-		n.data = data
-		n.idx = 0
-		n.val = 0
-		n.next = nil
 		root = n
 	}
-	return a.node.data
+	*root = arrNode{data: data}
+	return data
 }
 
 func (a *IArrayVal) Len() int {
@@ -115,31 +111,31 @@ func (a *IArrayVal) Set(i int, v int64) *IArrayVal {
 		return a
 	}
 	data[i] = v
-	newNode := &arrNode{data: data}
+	out := NewIArrayVal(data)
 	a.node.data = nil
 	a.node.idx = i
 	a.node.val = oldVal
-	a.node.next = newNode
-	return &IArrayVal{node: newNode, length: a.length}
+	a.node.next = out.node
+	return out
 }
 
 func (a *IArrayVal) Push(v int64) *IArrayVal {
 	if a == nil || a.length == 0 {
 		buf := make([]int64, 1, 16)
 		buf[0] = v
-		return &IArrayVal{node: &arrNode{data: buf}, length: 1}
+		return NewIArrayVal(buf)
 	}
 	data := a.node.data
 	if data == nil {
 		data = a.reroot()
 	}
 	data = append(data, v)
-	newNode := &arrNode{data: data}
+	out := NewIArrayVal(data)
 	a.node.data = nil
 	a.node.idx = -1
 	a.node.val = 0
-	a.node.next = newNode
-	return &IArrayVal{node: newNode, length: a.length + 1}
+	a.node.next = out.node
+	return out
 }
 
 func (a *IArrayVal) Pop() *IArrayVal {
@@ -153,12 +149,12 @@ func (a *IArrayVal) Pop() *IArrayVal {
 	lastIdx := len(data) - 1
 	oldTail := data[lastIdx]
 	newData := data[:lastIdx]
-	newNode := &arrNode{data: newData}
+	out := NewIArrayVal(newData)
 	a.node.data = nil
 	a.node.idx = -2
 	a.node.val = oldTail
-	a.node.next = newNode
-	return &IArrayVal{node: newNode, length: a.length - 1}
+	a.node.next = out.node
+	return out
 }
 
 func (a *IArrayVal) CopySlice(start, end int) *IArrayVal {
@@ -168,7 +164,7 @@ func (a *IArrayVal) CopySlice(start, end int) *IArrayVal {
 	data := a.reroot()
 	out := make([]int64, end-start)
 	copy(out, data[start:end])
-	return &IArrayVal{node: &arrNode{data: out}, length: len(out)}
+	return NewIArrayVal(out)
 }
 
 func (*IArrayVal) TypeName() string { return "IArray" }
@@ -414,11 +410,11 @@ func builtinIArrayModule() *BuiltinDef {
 					return emptyListVal, nil
 				}
 				data := a.reroot()
-				elems := make([]Value, len(data))
-				for i, v := range data {
-					elems[i] = boxInt(v)
+				builder := newListBuilder(len(data))
+				for _, v := range data {
+					builder.append(boxInt(v))
 				}
-				return NewListVal(elems), nil
+				return builder.finish(), nil
 			}),
 			"from_bytes": fastBuiltin("from_bytes", 1, func(rt *Runtime, args []Value) (Value, error) {
 				bs, err := asRawBytes(args[0], "iarray.from_bytes")

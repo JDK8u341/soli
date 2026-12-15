@@ -26,6 +26,8 @@ entry host.args(show)
 
 ## 全局定义
 
+`range(end)` 从 0 开始，`range(start, end, step)` 不含终点。步长默认 1，可以为负，不能为 0。方向不符时结果为空。单次最多 16,777,216 项，超限在分配之前报错。
+
 | 名称 |
 |---|
 | `type_of`, `is`, `is_nil`, `to_str`, `to_bool`, `to_int`, `to_float`, `parse_int`, `parse_float`, `assert`, `panic` |

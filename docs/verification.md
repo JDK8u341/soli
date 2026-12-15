@@ -14,6 +14,8 @@ Snapshot on 2026-12-15 with Soli 0.4.0-pure, Go 1.27.0 on Windows amd64 and What
 | WYPN Gate 2 | 59/59 | Stress and scaling cases |
 | WYPN total | 546/546 | Both gates passed for all 30 challenges |
 
+[Interpreter and benchmarks](runtime.md) covers deep recursion, error recovery, immutable snapshots, JIT comparisons, and the environment, timings and limitations of the [cross-language suite](../bench/cross/README.md).
+
 ## Build and test
 
 Run from the repository root. The examples use PowerShell. The race detector needs cgo and a compatible C toolchain. The Windows run used Clang. The linker emitted `LNK4217` for `_errno` and the race tests passed.
@@ -25,7 +27,7 @@ go test -count=1 -timeout 300s ./...
 go test -count=1 -run '^TestWYPN$' -v ./internal/infer
 $env:CGO_ENABLED = '1'
 $env:CC = 'clang'
-go test -race -count=1 -timeout 420s ./...
+go test -race -count=1 -timeout 480s ./...
 ```
 
 [The workload test](../internal/infer/workload_test.go) requires exactly one file per number, loads the real import graph and calls the structural checker and solver. Each command must have at least one entry and the report for each entry must contain a host node. A missing entry or an output of only `Never` fails. The test runs in the normal Go suite without an external runner.

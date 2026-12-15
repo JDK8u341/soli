@@ -3,6 +3,7 @@ package eval
 import (
 	"fmt"
 	"strings"
+	"sync/atomic"
 )
 
 const (
@@ -21,20 +22,23 @@ type pvecBranch struct {
 
 func (*pvecBranch) isPvecNode() {}
 
-type pvecLeaf struct {
-	elems [pvecWidth]Value
-}
+type pvecLeaf [pvecWidth]Value
 
 func (*pvecLeaf) isPvecNode() {}
 
-// ListVal represents an immutable persistent 16-way vector trie (`[a, b, c]`).
-// All updates (`Push`, `Pop`, `Set`) use structural sharing with O(log_16 n) path copying
-// and never mutate existing nodes in-place.
+// ListVal is an immutable deque of two 16-way persistent vectors. Its
+// optional front is a plain vector in reverse order (never another deque).
+// cnt counts the forward part only. Most lists need just the forward part.
 type ListVal struct {
 	cnt   int
-	shift uint
 	root  pvecNode
 	tail  []Value
+	front *ListVal
+	shift uint8
+	// Exactly one successor may write past len(tail), never into a visible
+	// cell. Other branches of a snapshot copy the tail. Truncating capacity
+	// is mandatory when sharing a tail without transferring its write right.
+	appended atomic.Bool
 }
 
 var emptyListVal = &ListVal{}
@@ -46,56 +50,9 @@ func EmptyListVal() *ListVal {
 
 // NewListVal builds a persistent ListVal from elems (does not retain caller's slice).
 func NewListVal(elems []Value) *ListVal {
-	n := len(elems)
-	if n == 0 {
-		return emptyListVal
-	}
-	if n <= pvecWidth {
-		t := make([]Value, n)
-		copy(t, elems)
-		return &ListVal{cnt: n, tail: t}
-	}
-	// Bulk bottom-up construction in chunks of 16 so large literals/builtins are fast.
-	tailLen := ((n - 1) & pvecMask) + 1
-	treeCnt := n - tailLen
-	t := make([]Value, tailLen)
-	copy(t, elems[treeCnt:])
-
-	numLeaves := treeCnt >> pvecBits
-	nodes := make([]pvecNode, numLeaves)
-	for i := 0; i < numLeaves; i++ {
-		leaf := &pvecLeaf{}
-		off := i << pvecBits
-		copy(leaf.elems[:], elems[off:off+pvecWidth])
-		nodes[i] = leaf
-	}
-
-	var shift uint
-	for len(nodes) > 1 {
-		nextLen := (len(nodes) + pvecMask) >> pvecBits
-		next := make([]pvecNode, nextLen)
-		for i := 0; i < nextLen; i++ {
-			br := &pvecBranch{}
-			start := i << pvecBits
-			end := start + pvecWidth
-			if end > len(nodes) {
-				end = len(nodes)
-			}
-			for j := start; j < end; j++ {
-				br.children[j-start] = nodes[j]
-			}
-			next[i] = br
-		}
-		nodes = next
-		shift += pvecBits
-	}
-
-	return &ListVal{
-		cnt:   n,
-		shift: shift,
-		root:  nodes[0],
-		tail:  t,
-	}
+	b := newListBuilder(len(elems))
+	b.appendSlice(elems)
+	return b.finish()
 }
 
 // NewFilledListVal builds a persistent ListVal of length n where every element is v,
@@ -117,9 +74,9 @@ func NewFilledListVal(n int, v Value) *ListVal {
 		return &ListVal{cnt: n, tail: tail}
 	}
 
-	var shift uint
+	var shift uint8
 	lvlCount := 1
-	for (pvecWidth << shift) < treeCnt {
+	for (treeCnt >> pvecBits) > 1<<shift {
 		shift += pvecBits
 		lvlCount++
 	}
@@ -127,7 +84,7 @@ func NewFilledListVal(n int, v Value) *ListVal {
 	canon := make([]pvecNode, lvlCount)
 	leaf := &pvecLeaf{}
 	for i := 0; i < pvecWidth; i++ {
-		leaf.elems[i] = v
+		leaf[i] = v
 	}
 	canon[0] = leaf
 	for k := 1; k < lvlCount; k++ {
@@ -173,6 +130,9 @@ func (l *ListVal) Len() int {
 	if l == nil {
 		return 0
 	}
+	if l.front != nil {
+		return l.front.cnt + l.cnt
+	}
 	return l.cnt
 }
 
@@ -183,7 +143,7 @@ func (l *ListVal) tailOffset() int {
 	return (l.cnt - 1) &^ pvecMask
 }
 
-func (l *ListVal) leafFor(i int) *[pvecWidth]Value {
+func (l *ListVal) leafFor(i int) *pvecLeaf {
 	if i >= l.tailOffset() {
 		return nil // caller reads l.tail
 	}
@@ -191,11 +151,18 @@ func (l *ListVal) leafFor(i int) *[pvecWidth]Value {
 	for level := l.shift; level > 0; level -= pvecBits {
 		node = node.(*pvecBranch).children[(i>>level)&pvecMask]
 	}
-	return &node.(*pvecLeaf).elems
+	return node.(*pvecLeaf)
 }
 
 // Get returns the element at 0-based index i (must satisfy 0 <= i < l.Len()).
 func (l *ListVal) Get(i int) Value {
+	if f := l.front; f != nil {
+		if i < f.cnt {
+			l, i = f, f.cnt-1-i
+		} else {
+			i -= f.cnt
+		}
+	}
 	toff := l.tailOffset()
 	if i >= toff {
 		return l.tail[i-toff]
@@ -204,11 +171,17 @@ func (l *ListVal) Get(i int) Value {
 	for level := l.shift; level > 0; level -= pvecBits {
 		node = node.(*pvecBranch).children[(i>>level)&pvecMask]
 	}
-	return node.(*pvecLeaf).elems[i&pvecMask]
+	return node.(*pvecLeaf)[i&pvecMask]
 }
 
 // Set returns a new ListVal with index i replaced by v (0 <= i < l.Len()).
 func (l *ListVal) Set(i int, v Value) *ListVal {
+	if f := l.front; f != nil {
+		if i < f.cnt {
+			return l.withFront(f.Set(f.cnt-1-i, v))
+		}
+		i -= f.cnt
+	}
 	toff := l.tailOffset()
 	if i >= toff {
 		newTail := make([]Value, len(l.tail))
@@ -216,6 +189,7 @@ func (l *ListVal) Set(i int, v Value) *ListVal {
 		newTail[i-toff] = v
 		return &ListVal{
 			cnt:   l.cnt,
+			front: l.front,
 			shift: l.shift,
 			root:  l.root,
 			tail:  newTail,
@@ -225,14 +199,15 @@ func (l *ListVal) Set(i int, v Value) *ListVal {
 		cnt:   l.cnt,
 		shift: l.shift,
 		root:  pvecSet(l.shift, l.root, i, v),
-		tail:  l.tail,
+		tail:  l.tail[:len(l.tail):len(l.tail)],
+		front: l.front,
 	}
 }
 
-func pvecSet(level uint, node pvecNode, i int, v Value) pvecNode {
+func pvecSet(level uint8, node pvecNode, i int, v Value) pvecNode {
 	if level == 0 {
 		leafCopy := *node.(*pvecLeaf)
-		leafCopy.elems[i&pvecMask] = v
+		leafCopy[i&pvecMask] = v
 		return &leafCopy
 	}
 	brCopy := *node.(*pvecBranch)
@@ -241,25 +216,73 @@ func pvecSet(level uint, node pvecNode, i int, v Value) pvecNode {
 	return &brCopy
 }
 
+// A front edit shares the forward tree. A clipped slice cannot obtain an
+// independent right to append to the same spare capacity.
+func (l *ListVal) withFront(front *ListVal) *ListVal {
+	if front.Len() == 0 {
+		front = nil
+	}
+	return &ListVal{cnt: l.cnt, root: l.root, shift: l.shift, tail: l.tail[:len(l.tail):len(l.tail)], front: front}
+}
+
+func (l *ListVal) Prepend(v Value) *ListVal {
+	if l.Len() == 0 {
+		return emptyListVal.Push(v)
+	}
+	return l.withFront(l.front.Push(v))
+}
+
+// Scalars can be stored past an older snapshot's length without transitively
+// pinning a newer graph through the old snapshot. Never append a reference
+// to an arbitrary object, string backing store or lexical parent this way.
+func scalarCell(v Value) bool {
+	switch v.(type) {
+	case IntVal, FloatVal, BoolVal, NilVal:
+		return true
+	}
+	return false
+}
+
+func (l *ListVal) extendTail(v Value) []Value {
+	n := len(l.tail)
+	size := n + 1
+	if scalarCell(v) {
+		if n < cap(l.tail) && l.appended.CompareAndSwap(false, true) {
+			return append(l.tail, v)
+		}
+		size = pvecWidth
+	}
+	tail := make([]Value, n+1, size)
+	copy(tail, l.tail)
+	tail[n] = v
+	return tail
+}
+
 // Push appends v to the end and returns a new immutable ListVal.
 func (l *ListVal) Push(v Value) *ListVal {
-	if l == nil || l.cnt == 0 {
+	if l == nil || l.Len() == 0 {
 		return &ListVal{cnt: 1, tail: []Value{v}}
 	}
 	if len(l.tail) < pvecWidth {
-		newTail := make([]Value, len(l.tail)+1)
-		copy(newTail, l.tail)
-		newTail[len(l.tail)] = v
-		return &ListVal{
-			cnt:   l.cnt + 1,
-			shift: l.shift,
-			root:  l.root,
-			tail:  newTail,
-		}
+		return &ListVal{cnt: l.cnt + 1, front: l.front, shift: l.shift, root: l.root, tail: l.extendTail(v)}
 	}
 
-	tailLeaf := &pvecLeaf{}
-	copy(tailLeaf.elems[:], l.tail)
+	newRoot, newShift := l.promoteTail(false)
+	return &ListVal{
+		cnt:   l.cnt + 1,
+		shift: newShift,
+		root:  newRoot,
+		front: l.front,
+		tail:  emptyListVal.extendTail(v),
+	}
+}
+
+// promoteTail moves a full immutable leaf into the trie. The first
+// promotion of a private batch still path-copies every existing branch.
+// After that the entire right spine belongs to this batch, and subsequent
+// ascending inserts can only follow that spine or allocate fresh children.
+func (l *ListVal) promoteTail(privateSpine bool) (pvecNode, uint8) {
+	tailLeaf := (*pvecLeaf)(l.tail)
 
 	var newRoot pvecNode
 	newShift := l.shift
@@ -273,18 +296,13 @@ func (l *ListVal) Push(v Value) *ListVal {
 		newRoot = br
 		newShift = l.shift + pvecBits
 	} else {
-		newRoot = pvecPushTail(l.shift, l.root, tailLeaf, l.cnt-1)
+		newRoot = pvecPushTail(l.shift, l.root, tailLeaf, l.cnt-1, privateSpine)
 	}
 
-	return &ListVal{
-		cnt:   l.cnt + 1,
-		shift: newShift,
-		root:  newRoot,
-		tail:  []Value{v},
-	}
+	return newRoot, newShift
 }
 
-func pvecNewPath(level uint, node pvecNode) pvecNode {
+func pvecNewPath(level uint8, node pvecNode) pvecNode {
 	if level == 0 {
 		return node
 	}
@@ -293,53 +311,51 @@ func pvecNewPath(level uint, node pvecNode) pvecNode {
 	return br
 }
 
-func pvecPushTail(level uint, parent pvecNode, tailNode *pvecLeaf, lastIdx int) pvecNode {
+func pvecPushTail(level uint8, parent pvecNode, tailNode *pvecLeaf, lastIdx int, privateSpine bool) pvecNode {
 	subIdx := (lastIdx >> level) & pvecMask
 	if level == 0 {
 		return tailNode
 	}
-	var brCopy pvecBranch
-	if parent != nil {
-		brCopy = *parent.(*pvecBranch)
+	var br *pvecBranch
+	if parent != nil && privateSpine {
+		br = parent.(*pvecBranch)
+	} else {
+		br = &pvecBranch{}
+		if parent != nil {
+			*br = *parent.(*pvecBranch)
+		}
 	}
 	if level == pvecBits {
-		brCopy.children[subIdx] = tailNode
-		return &brCopy
+		br.children[subIdx] = tailNode
+	} else {
+		br.children[subIdx] = pvecPushTail(level-pvecBits, br.children[subIdx], tailNode, lastIdx, privateSpine)
 	}
-	brCopy.children[subIdx] = pvecPushTail(level-pvecBits, brCopy.children[subIdx], tailNode, lastIdx)
-	return &brCopy
+	return br
 }
 
-// Pop removes the last element and returns a new immutable ListVal (must have Len() > 0).
+// Pop removes the last element without copying the prefix.
 func (l *ListVal) Pop() *ListVal {
-	if l == nil || l.cnt <= 1 {
+	if l.Len() <= 1 {
 		return emptyListVal
 	}
-	if len(l.tail) > 1 {
-		newTail := make([]Value, len(l.tail)-1)
-		copy(newTail, l.tail[:len(l.tail)-1])
-		return &ListVal{
-			cnt:   l.cnt - 1,
-			shift: l.shift,
-			root:  l.root,
-			tail:  newTail,
-		}
+	if l.cnt == 0 {
+		return l.splitSlice(0, l.Len()-1)
 	}
-
+	if l.cnt == 1 {
+		return &ListVal{front: l.front}
+	}
+	if n := len(l.tail) - 1; n > 0 {
+		tail := l.tail[:n:n]
+		if !scalarCell(l.tail[n]) {
+			// A dropped value may be the last reference to a large graph.
+			tail = append([]Value(nil), tail...)
+		}
+		return &ListVal{cnt: l.cnt - 1, front: l.front, shift: l.shift, root: l.root, tail: tail}
+	}
 	if l.cnt == pvecWidth+1 {
-		leaf := l.root.(*pvecLeaf)
-		newTail := make([]Value, pvecWidth)
-		copy(newTail, leaf.elems[:])
-		return &ListVal{
-			cnt:  pvecWidth,
-			tail: newTail,
-		}
+		return &ListVal{cnt: pvecWidth, front: l.front, tail: l.root.(*pvecLeaf)[:]}
 	}
-
-	prevLeafElems := l.leafFor(l.cnt - 2)
-	newTail := make([]Value, pvecWidth)
-	copy(newTail, prevLeafElems[:])
-
+	newTail := l.leafFor(l.cnt - 2)[:]
 	newRoot := pvecPopTail(l.shift, l.root, l.cnt-2)
 	newShift := l.shift
 	if br, ok := newRoot.(*pvecBranch); ok && newShift > 0 && br.children[1] == nil {
@@ -349,13 +365,14 @@ func (l *ListVal) Pop() *ListVal {
 
 	return &ListVal{
 		cnt:   l.cnt - 1,
+		front: l.front,
 		shift: newShift,
 		root:  newRoot,
 		tail:  newTail,
 	}
 }
 
-func pvecPopTail(level uint, node pvecNode, lastTreeIdx int) pvecNode {
+func pvecPopTail(level uint8, node pvecNode, lastTreeIdx int) pvecNode {
 	subIdx := (lastTreeIdx >> level) & pvecMask
 	if level > pvecBits {
 		newChild := pvecPopTail(level-pvecBits, node.(*pvecBranch).children[subIdx], lastTreeIdx)
@@ -374,61 +391,90 @@ func pvecPopTail(level uint, node pvecNode, lastTreeIdx int) pvecNode {
 	return &brCopy
 }
 
-// ForEach visits each element in order without allocating a slice; stops early if fn returns false.
+// ForEach visits elements in order, one leaf at a time. Reverse only the
+// front vector. Never inspect slots beyond an older snapshot's visible tail.
 func (l *ListVal) ForEach(fn func(idx int, v Value) bool) {
-	if l == nil || l.cnt == 0 {
+	if l == nil {
 		return
 	}
-	toff := l.tailOffset()
 	idx := 0
-	if l.root != nil && toff > 0 {
-		var walk func(node pvecNode, level uint) bool
-		walk = func(node pvecNode, level uint) bool {
-			if node == nil {
-				return true
+	if f := l.front; f != nil {
+		for i := len(f.tail) - 1; i >= 0; i-- {
+			if !fn(idx, f.tail[i]) {
+				return
 			}
-			if level == 0 {
-				leaf := node.(*pvecLeaf)
-				for i := 0; i < pvecWidth && idx < toff; i++ {
-					if !fn(idx, leaf.elems[i]) {
-						return false
-					}
-					idx++
-				}
-				return true
-			}
-			br := node.(*pvecBranch)
-			for i := 0; i < pvecWidth && idx < toff; i++ {
-				if br.children[i] == nil {
-					break
-				}
-				if !walk(br.children[i], level-pvecBits) {
-					return false
-				}
-			}
-			return true
+			idx++
 		}
-		if !walk(l.root, l.shift) {
-			return
+		for pos := f.tailOffset() - pvecWidth; pos >= 0; pos -= pvecWidth {
+			leaf := f.leafFor(pos)
+			for i := pvecWidth - 1; i >= 0; i-- {
+				if !fn(idx, leaf[i]) {
+					return
+				}
+				idx++
+			}
 		}
 	}
-	for i, el := range l.tail {
-		if !fn(toff+i, el) {
-			return
+	end := l.tailOffset()
+	for pos := 0; pos < end; pos += pvecWidth {
+		leaf := l.leafFor(pos)
+		for _, v := range leaf[:] {
+			if !fn(idx, v) {
+				return
+			}
+			idx++
 		}
 	}
+	for _, v := range l.tail {
+		if !fn(idx, v) {
+			return
+		}
+		idx++
+	}
+}
+
+// splitSlice rebalances a deque after one side is exhausted. Subsequent
+// head/tail removals use path copying until another side runs out.
+func (l *ListVal) splitSlice(start, end int) *ListVal {
+	mid := start + (end-start)/2
+	back := newListBuilder(end - mid)
+	for i := mid; i < end; i++ {
+		back.append(l.Get(i))
+	}
+	out := back.finish()
+	if mid > start {
+		front := newListBuilder(mid - start)
+		for i := mid - 1; i >= start; i-- {
+			front.append(l.Get(i))
+		}
+		out.front = front.finish()
+	}
+	return out
 }
 
 // Slice returns a sub-list [s, e) assuming 0 <= s <= e <= l.Len().
 func (l *ListVal) Slice(s, e int) *ListVal {
-	if s >= e || l == nil || l.cnt == 0 {
+	n := l.Len()
+	if s >= e || n == 0 {
 		return emptyListVal
 	}
-	out := make([]Value, e-s)
-	for i := s; i < e; i++ {
-		out[i-s] = l.Get(i)
+	if s == 0 && e == n {
+		return l
 	}
-	return NewListVal(out)
+	if s == 0 && e == n-1 {
+		return l.Pop()
+	}
+	if s == 1 && e == n {
+		if l.front != nil {
+			return l.withFront(l.front.Pop())
+		}
+		return l.splitSlice(s, e)
+	}
+	b := newListBuilder(e - s)
+	for i := s; i < e; i++ {
+		b.append(l.Get(i))
+	}
+	return b.finish()
 }
 
 // ToSlice materializes elements into a fresh Go slice.
@@ -493,10 +539,10 @@ func (l *ListVal) Equal(o Value) bool {
 	if l == ov {
 		return true
 	}
-	if l.cnt != ov.cnt {
+	if l.Len() != ov.Len() {
 		return false
 	}
-	for i := 0; i < l.cnt; i++ {
+	for i := 0; i < l.Len(); i++ {
 		a := l.Get(i)
 		b := ov.Get(i)
 		if a == nil || b == nil {

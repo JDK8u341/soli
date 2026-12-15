@@ -185,7 +185,21 @@ func (rt *Runtime) compileAllIR() {
 	for _, cd := range rt.TopDefs {
 		rt.compileDefIR(cd, []*compiledDef{cd})
 	}
+	rt.prepareFusion()
 	rt.compileAllVM()
+	rt.entryCode = make(map[*ast.EntryDecl]*compiledDef, len(rt.Entries))
+	for _, entry := range rt.Entries {
+		ir := rt.fusedEntries[entry]
+		if ir == nil {
+			ir = rt.compileExprIR(entry.Expr, nil, false, -1)
+		}
+		name := "entry " + entry.Name
+		cd := &compiledDef{Decl: &ast.DefDecl{Name: name, Pos: entry.Pos}, qualifiedName: name, Output: entry.Expr, OutputIR: ir}
+		cd.vm = &vmFunc{cd: cd, entry: true}
+		if rt.compileDefToVM(cd) == "" {
+			rt.entryCode[entry] = cd
+		}
+	}
 }
 
 func (rt *Runtime) initDefRefs(cd *compiledDef) {

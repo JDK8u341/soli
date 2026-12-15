@@ -74,10 +74,6 @@ entry (F(1):, M.F(2):, M.Inner.F(3):, N.F(4):)`)
 	for _, name := range []string{"F", "M.F", "M.Inner.F", "N.F"} {
 		want := eval.DefExecCounts{VM: 1}
 		reason := ""
-		if name == "M.F" {
-			want = eval.DefExecCounts{IR: 1}
-			reason = "has_defaults"
-		}
 		if got := tr.vm.counts[name]; got != want {
 			t.Errorf("%s: counts %+v, want %+v", name, got, want)
 		}

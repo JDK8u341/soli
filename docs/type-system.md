@@ -22,6 +22,8 @@ entry prod : Node<host.write_stdout(Str, Node<host.done(Nil)>)>
 * `instance` reports a demanded output with concrete abstract inputs. The checker re-analyzes the original declaration under its parent and inputs. A constructed node's unrequested output remains lazy. An entryless library therefore offers less evidence than a program that actually uses it.
 * `entry` reports the value before Dialogue runs. Continuations are checked separately. Literal tags, long symbolic terms and deep or wide shapes may be abbreviated for display. `…` and `…#n` are rendering limits only.
 
+After strict checking, `run --types` gives the [interpreter](runtime.md) a hint about definitions observed with numeric arguments. Execution still checks live value tags. These hints leave inference, union types and runtime errors unchanged.
+
 ## Type vocabulary
 
 | Type | Meaning |

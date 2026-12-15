@@ -324,6 +324,9 @@ func builtinListPrimitives() map[string]*BuiltinDef {
 			if err != nil {
 				return nil, err
 			}
+			if lv.Len() == int(^uint(0)>>1) {
+				return nil, newRuntimeErr(ErrInvalidArg, token.Pos{}, "list.push: list length overflow")
+			}
 			return lv.Push(unwrapOrMarkEscape(args[1])), nil
 		}),
 		"prepend": fastBuiltin("prepend", 2, func(rt *Runtime, args []Value) (Value, error) {
@@ -331,14 +334,10 @@ func builtinListPrimitives() map[string]*BuiltinDef {
 			if err != nil {
 				return nil, err
 			}
-			n := lv.Len()
-			next := make([]Value, n+1)
-			next[0] = unwrapOrMarkEscape(args[1])
-			lv.ForEach(func(i int, el Value) bool {
-				next[i+1] = el
-				return true
-			})
-			return NewListVal(next), nil
+			if lv.Len() == int(^uint(0)>>1) {
+				return nil, newRuntimeErr(ErrInvalidArg, token.Pos{}, "list.prepend: list length overflow")
+			}
+			return lv.Prepend(unwrapOrMarkEscape(args[1])), nil
 		}),
 		"slice": fastBuiltin("slice", 3, func(rt *Runtime, args []Value) (Value, error) {
 			lv, err := asList("slice", args[0])
@@ -354,25 +353,7 @@ func builtinListPrimitives() map[string]*BuiltinDef {
 			return lv.Slice(s, e), nil
 		}),
 		"concat": fastBuiltin("concat", -1, func(rt *Runtime, args []Value) (Value, error) {
-			if len(args) == 0 {
-				return emptyListVal, nil
-			}
-			if len(args) == 1 {
-				return asList("concat", args[0])
-			}
-			total := 0
-			for _, arg := range args {
-				lv, err := asList("concat", arg)
-				if err != nil {
-					return nil, err
-				}
-				total += lv.Len()
-			}
-			out := make([]Value, 0, total)
-			for _, arg := range args {
-				arg.(*ListVal).ForEach(func(_ int, el Value) bool { out = append(out, el); return true })
-			}
-			return NewListVal(out), nil
+			return concatLists(args, true)
 		}),
 		"reverse": fastBuiltin("reverse", 1, func(rt *Runtime, args []Value) (Value, error) {
 			lv, err := asList("reverse", args[0])
@@ -483,23 +464,20 @@ func builtinListPrimitives() map[string]*BuiltinDef {
 			if other.Len() < zn {
 				zn = other.Len()
 			}
-			out := make([]Value, zn)
+			out := newListBuilder(zn)
 			for i := 0; i < zn; i++ {
-				out[i] = &TupleVal{Elems: []Value{lv.Get(i), other.Get(i)}}
+				out.append(&TupleVal{Elems: []Value{lv.Get(i), other.Get(i)}})
 			}
-			return NewListVal(out), nil
+			return out.finish(), nil
 		}),
 		"enumerate": fastBuiltin("enumerate", 1, func(rt *Runtime, args []Value) (Value, error) {
 			lv, err := asList("enumerate", args[0])
 			if err != nil {
 				return nil, err
 			}
-			out := make([]Value, lv.Len())
-			lv.ForEach(func(i int, el Value) bool {
-				out[i] = &TupleVal{Elems: []Value{boxInt(int64(i)), el}}
-				return true
-			})
-			return NewListVal(out), nil
+			out := newListBuilder(lv.Len())
+			lv.ForEach(func(i int, el Value) bool { out.append(&TupleVal{Elems: []Value{boxInt(int64(i)), el}}); return true })
+			return out.finish(), nil
 		}),
 		"distinct": fastBuiltin("distinct", 1, func(rt *Runtime, args []Value) (Value, error) {
 			lv, err := asList("distinct", args[0])

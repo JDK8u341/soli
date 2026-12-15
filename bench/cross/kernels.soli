@@ -1,0 +1,56 @@
+// Exactly one line per request. Every numeric input arrives at run time.
+def sum_to(n, x) { n <= 0 ? x : sum_to(n - 1, x + n): }
+def mix(n, x) {
+    n <= 0 ? x :
+    mix(n - 1, ((x ^ (x >>> 13)) * 1664525 + 1013904223) & 2147483647):
+}
+
+def lift(x) { (x * 3 + 7) & 2147483647 }
+def keep(x) { (x & 7) < 3 }
+def pipeline(n, seed) {
+    range(seed, seed + n): |> map(lift) |> filter(keep) |> sum
+}
+
+def damp(n, x) {
+    n <= 0 ? float.to_bits(x): :
+    damp(n - 1, (x + (n & 255)) * 0.9999997):
+}
+
+// Permuting by an odd stride touches each element once for power-of-two n.
+def visit(xs, n, i, acc) {
+    using list.get(xs, (i * 17) & (n - 1)): -> x
+    i == 0 ? acc :
+    visit(xs, n, i - 1, ((acc + x) ^ i) & 2147483647):
+}
+def materialize(n, seed) {
+    using range(seed, seed + n): |> map(lift) -> xs
+    visit(xs, n, n, 0):
+}
+
+def run_case(job, n, seed) {
+    n < 1 || n > 100000000 || seed < 0 || seed > 2147483647 ? panic("bad input"): :
+    job == 0 ? seed :
+    job == 1 ? sum_to(n, seed): :
+    job == 2 ? mix(n, seed): :
+    job == 3 ? pipeline(n, seed): :
+    job == 4 ? damp(n, to_float(seed):): :
+    job == 5 && (n & (n - 1)) == 0 ? materialize(n, seed): :
+    panic("bad job"):
+}
+
+def consume(prefix, chunk) {
+    using prefix + bytes.to_str(chunk): -> line
+    using str.split(str.trim(line):, " "): -> fields
+    using to_int(list.get(fields, 0):): -> job
+    using to_int(list.get(fields, 1):): -> n
+    using to_int(list.get(fields, 2):): -> seed
+    def more(next) { consume(line, next): }
+
+    bytes.is_empty(chunk): ? host.done() :
+    str.len(line): > 128 ? host.exit(2) :
+    !str.ends_with(line, "\n"): ? host.read_stdin(128, more) :
+    host.write_stdout("{run_case(job, n, seed):}\n",
+        host.flush(host.read_stdin(128, receive)))
+}
+def receive(chunk) { consume("", chunk): }
+entry prod host.read_stdin(128, receive)

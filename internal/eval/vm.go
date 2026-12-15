@@ -20,7 +20,10 @@ const (
 	vmObj        uint8 = 6
 )
 
-const vmMaxFrames = 32768
+const (
+	vmMaxFrames    = 1 << 17
+	vmMaxRegisters = 1 << 22
+)
 
 // vmVal holds an unboxed scalar (Int, Float, Bool, Nil) or boxed Value object
 // in a flat stack-allocated register slice with zero heap allocation for numeric ops.
@@ -92,7 +95,6 @@ const (
 	opLoadTopDef
 	opLoadTopNested
 	opLoadUpNested
-	opLoadBuiltin
 
 	opAdd
 	opAddImm
@@ -155,6 +157,15 @@ const (
 	opTupleGet
 	opTupleFixed
 	opBitsOp
+	opSelf
+	opCallNamed
+	opMissing
+	opBound
+	opConstruct
+	opSelectRule
+	opCondRet
+	opRuleRet
+	opBranchImm
 )
 
 // Bits sub-opcodes for opBitsOp.
@@ -211,35 +222,54 @@ type vmInterpPart struct {
 }
 
 type vmFunc struct {
-	cd        *compiledDef
-	numParams int
-	numSlots  int
-	numRegs   int
-	code      []vmInst
-	slotPC    []int
-	consts    []vmVal
-	defs      []*compiledDef
-	builtins  []*BuiltinDef
-	callSites []vmCallSite
-	strs      []string
-	interps   []vmInterpDesc
-	positions []token.Pos
+	scan           *listScan
+	warm           uint8
+	inline         bool
+	hot            []vmInst
+	entry          bool
+	listLoop       *listLoop
+	defaultsPC     int
+	rulePC, condPC []int
+	namedSites     [][]irNamedArg
+	slotEntry      []int
+	needsOwner     bool
+	jit            jitLoop
+	cd             *compiledDef
+	numParams      int
+	numSlots       int
+	numRegs        int
+	code           []vmInst
+	slotPC         []int
+	consts         []vmVal
+	defs           []*compiledDef
+	builtins       []*BuiltinDef
+	callSites      []vmCallSite
+	strs           []string
+	interps        []vmInterpDesc
+	positions      []token.Pos
 }
 
 type vmFrame struct {
-	fn          *vmFunc
-	parent      *NodeInstance
-	base        int
-	pc          int
-	dstReg      uint16
-	memoPending bool
-	memoKey     resultKey
+	triggerConstructed bool
+	callPos            token.Pos
+	hof                *vmHOF
+	// owner is the lexical activation. publish survives tail jumps and owns
+	// the call-by-need result of a retained node, if there is one.
+	owner, publish *NodeInstance
+	fn             *vmFunc
+	parent         *NodeInstance
+	base           int
+	pc             int
+	dstReg         uint16
+	memoPending    bool
+	memoKey        resultKey
 }
 
 type vmSlotRet struct {
-	retPC   int
-	dstReg  uint16
-	slotReg uint16
+	selection *vmSelection
+	retPC     int
+	dstReg    uint16
+	slotReg   uint16
 }
 
 // compileAllVM compiles all eligible compiledDefs into unboxed register bytecode.
@@ -279,28 +309,10 @@ func (rt *Runtime) compileAllVM() {
 }
 
 func (rt *Runtime) vmEligibilityReason(cd *compiledDef) string {
-	if cd == nil || cd.Output == nil || cd.OutputIR == nil {
+	if cd == nil || cd.OutputIR == nil && cd.SlotCount == 0 && !cd.HasDefaults {
 		return "no_output"
 	}
-	if cd.UsesSelf {
-		return "uses_self"
-	}
-	if cd.HasDefaults {
-		return "has_defaults"
-	}
-	if len(cd.NestedDefs) > 0 {
-		return "has_nested_defs"
-	}
-	if cd.SlotCount > 0 {
-		if cd.FastSlotIR == nil {
-			return "guarded_or_tuple_using"
-		}
-		for i := 0; i < cd.SlotCount; i++ {
-			if cd.FastSlotIR[i] == nil {
-				return "guarded_or_tuple_using"
-			}
-		}
-	}
+
 	return ""
 }
 
@@ -359,44 +371,49 @@ func (rt *Runtime) compileDefToVM(cd *compiledDef) string {
 		c.listPrims = listCD.BuiltinNested
 	}
 
-	// Compile main output expression in tail position.
+	fn.needsOwner = cd.UsesSelf || len(cd.NestedDefs) > 0
 	resReg := c.allocReg()
-	c.compileExpr(cd.OutputIR, resReg, true)
-	if !c.failed {
-		c.emit(vmInst{op: opRet, a: uint16(resReg)}, cd.Decl.Pos)
+	if cd.OutputIR != nil {
+		c.compileExpr(cd.OutputIR, resReg, true)
+		if !c.failed {
+			c.emit(vmInst{op: opRet, a: uint16(resReg)}, cd.Decl.Pos)
+		}
 	}
+	// Each slot runs in a separate temporary window. A reentrant force of
+	// the same owner must observe the owner's evaluating sentinel.
+	if fn.numSlots > 0 {
+		fn.slotPC = make([]int, fn.numSlots)
+		fn.slotEntry = make([]int, fn.numSlots)
+		for si := range fn.numSlots {
+			fn.slotEntry[si] = len(fn.code)
+			c.emit(vmInst{op: opForceSlot, a: uint16(resReg), b: uint16(si)}, cd.Decl.Pos)
+			c.emit(vmInst{op: opRet, a: uint16(resReg)}, cd.Decl.Pos)
+			if cd.FastSlotIR == nil || cd.FastSlotIR[si] == nil {
+				fn.needsOwner = true
+				fn.slotPC[si] = len(fn.code)
+				c.emit(vmInst{op: opSelectRule, b: uint16(si)}, cd.Decl.Pos)
+				continue
+			}
+			c.nextReg = c.maxReg
+			fn.slotPC[si] = len(fn.code)
+			slotRes := c.allocReg()
+			c.compileExpr(cd.FastSlotIR[si], slotRes, false)
+			c.emit(vmInst{op: opSlotRet, a: uint16(slotRes)}, cd.Decl.Pos)
+		}
+	}
+	c.compileSuspensions(resReg)
 	if c.failed {
 		if c.failReason != "" {
 			return c.failReason
 		}
 		return "unsupported_ir"
 	}
-
-	// Compile each lazy `using` slot with its own disjoint temporary register window
-	// so forcing a slot mid-expression can NEVER clobber live caller temporaries.
-	// Evaluate into a separate result register `slotRes` rather than `slotReg` so
-	// `slotReg` keeps its `vmEvaluating` sentinel until `opSlotRet` publishes the value.
-	if fn.numSlots > 0 {
-		fn.slotPC = make([]int, fn.numSlots)
-		for si := 0; si < fn.numSlots; si++ {
-			fn.slotPC[si] = len(fn.code)
-			c.nextReg = c.maxReg
-			slotRes := c.allocReg()
-			c.compileExpr(cd.FastSlotIR[si], slotRes, false)
-			if c.failed {
-				if c.failReason != "" {
-					return c.failReason
-				}
-				return "unsupported_ir"
-			}
-			c.emit(vmInst{op: opSlotRet, a: uint16(slotRes)}, cd.Decl.Pos)
-		}
-	}
-
 	if c.maxReg > 60000 {
 		return "too_many_regs"
 	}
 	fn.numRegs = c.maxReg
+	fn.listLoop = c.compileListLoop()
+	fn.scan = c.compileScan()
 	return ""
 }
 
@@ -604,17 +621,15 @@ func (c *vmCompiler) compileExpr(expr fastExpr, dst int, tail bool) {
 		si := c.addDef(e.subCD)
 		c.emit(vmInst{op: opLoadTopNested, a: uint16(dst), b: ti, c: si}, token.Pos{})
 
+	case *irSelf:
+		c.emit(vmInst{op: opSelf, a: uint16(dst), b: uint16(e.up)}, token.Pos{})
 	case *irNestedDef:
-		if e.up < 1 {
-			c.failed = true
-			return
-		}
 		di := c.addDef(e.cd)
 		c.emit(vmInst{op: opLoadUpNested, a: uint16(dst), b: uint16(e.up), c: di}, token.Pos{})
 
 	case *irBuiltinDef:
-		bi := c.addBuiltin(e.b)
-		c.emit(vmInst{op: opLoadBuiltin, a: uint16(dst), b: bi}, token.Pos{})
+		ci := c.addConst(vmVal{tag: vmObj, obj: e.ref})
+		c.emit(vmInst{op: opLoadConst, a: uint16(dst), b: ci}, token.Pos{})
 
 	case *irUnary:
 		r := c.compileToReg(e.right)
@@ -630,6 +645,10 @@ func (c *vmCompiler) compileExpr(expr fastExpr, dst int, tail bool) {
 		}
 
 	case *irBinary:
+		if lit := foldConstants(e); lit != nil {
+			c.compileExpr(lit, dst, tail)
+			return
+		}
 		if e.op == token.AND {
 			c.compileExpr(e.left, dst, false)
 			jIdx := c.emit(vmInst{op: opJmpFalse, a: uint16(dst)}, e.pos)
@@ -728,6 +747,14 @@ func (c *vmCompiler) compileExpr(expr fastExpr, dst int, tail bool) {
 		c.emit(vmInst{op: op, a: uint16(dst), b: uint16(lr), c: uint16(rr)}, e.pos)
 
 	case *irTernary:
+		if lit, ok := e.cond.(*irLit); ok {
+			branch := e.els
+			if IsTruthy(lit.val) {
+				branch = e.then
+			}
+			c.compileExpr(branch, dst, tail)
+			return
+		}
 		condReg := c.compileToReg(e.cond)
 		jElse := c.emit(vmInst{op: opJmpFalse, a: uint16(condReg)}, token.Pos{})
 		c.compileExpr(e.then, dst, tail)
@@ -809,24 +836,50 @@ func (c *vmCompiler) compileExpr(expr fastExpr, dst int, tail bool) {
 		c.compileTrigger(e, dst, tail)
 
 	case *irCall:
-		if len(e.namedArgs) > 0 {
-			c.failed = true
-			c.failReason = "named_args"
-			return
-		}
-		calleeReg := c.compileToReg(e.callee)
-		n := len(e.args)
-		base := c.allocRegs(n)
-		for i, a := range e.args {
-			c.compileExpr(a, base+i, false)
-		}
-		c.emit(vmInst{op: opCallDyn, a: uint16(dst), b: uint16(calleeReg), c: uint16(base), imm: int32(n)}, e.pos)
-
+		c.compileDynamic(nil, e.callee, e.args, e.namedArgs, e.pos, dst)
+	case *irPipe:
+		c.compileDynamic(e.left, e.right, e.restArgs, e.namedArgs, e.pos, dst)
+		c.emit(vmInst{op: opTrigger, a: uint16(dst), b: uint16(dst)}, e.pos)
+	case *irUnresolved:
+		c.emit(vmInst{op: opMissing, a: uint16(dst), b: c.addStr(e.name)}, e.pos)
 	default:
-		// irNestedDef, irSelf, irPipe, irUnresolved -> fall back cleanly to evalIR for this def.
 		c.failed = true
 		c.failReason = fmt.Sprintf("unsupported_ir:%T", expr)
 	}
+}
+
+// Pipelines evaluate their first argument before looking up the callee.
+func (c *vmCompiler) compileDynamic(first, callee fastExpr, args []fastExpr, named []irNamedArg, pos token.Pos, dst int) {
+	n := len(args)
+	if first != nil {
+		n++
+	}
+	base := c.allocRegs(n + len(named))
+	idx := base
+	if first != nil {
+		c.compileExpr(first, idx, false)
+		idx++
+	}
+	calleeReg := c.compileToReg(callee)
+	for _, a := range args {
+		c.compileExpr(a, idx, false)
+		idx++
+	}
+	in := vmInst{op: opCallDyn, a: uint16(dst), b: uint16(calleeReg), c: uint16(base), imm: int32(n)}
+	if len(named) > 0 {
+		for _, a := range named {
+			c.compileExpr(a.value, idx, false)
+			idx++
+		}
+		c.fn.namedSites = append(c.fn.namedSites, named)
+		if len(c.fn.namedSites) > 65535 {
+			c.failed = true
+			return
+		}
+		in.op = opCallNamed
+		in.imm |= int32(len(c.fn.namedSites)-1) << 16
+	}
+	c.emit(in, pos)
 }
 
 func (c *vmCompiler) compileBuiltinCall(e *irDirectBuiltinCall, dst int) {
@@ -930,15 +983,11 @@ func (c *vmCompiler) compileBuiltinCall(e *irDirectBuiltinCall, dst int) {
 }
 
 func (c *vmCompiler) compileTrigger(e *irTrigger, dst int, tail bool) {
-	// Fast path 1: direct builtin call `bytes.get(b, i):`
-	if bc, ok := e.target.(*irDirectBuiltinCall); ok {
-		c.compileBuiltinCall(bc, dst)
-		return
-	}
-	// Fast path 2: direct parameterized user def call `foo(args):`
+	// An irDirectBuiltinCall already includes one trigger. If it is
+	// itself the target, keep the outer colon for the returned value.
 	// Zero-argument defs must go through `opMakeNode` + `opTrigger` so global singletons
 	// share their cached `defaultVal` and trigger `CycleError` on re-entry.
-	if dc, ok := e.target.(*irDirectDefCall); ok && dc.subCD.vm != nil && len(dc.args) > 0 && len(dc.args) == len(dc.subCD.Params) {
+	if dc, ok := e.target.(*irDirectDefCall); ok && !c.fn.entry && dc.subCD.vm != nil && dc.subCD.OutputIR != nil && !dc.subCD.UsesSelf && len(dc.args) > 0 && len(dc.args) == len(dc.subCD.Params) {
 		n := len(dc.args)
 		base := c.allocRegs(n)
 		for i, a := range dc.args {
@@ -1114,21 +1163,22 @@ func (rt *Runtime) ensureVMRegs(need int) {
 	if newCap < need {
 		newCap = need + 256
 	}
+	if need <= vmMaxRegisters {
+		newCap = min(newCap, vmMaxRegisters)
+	}
 	grown := make([]vmVal, newCap)
 	copy(grown, rt.vmRegs[:rt.vmRegTop])
 	rt.vmRegs = grown
 }
 
-func (rt *Runtime) resolveCallSiteParent(cs vmCallSite, curParent *NodeInstance) (*NodeInstance, error) {
+func (rt *Runtime) resolveCallSiteParent(cs *vmCallSite, curParent *NodeInstance) (*NodeInstance, error) {
 	switch cs.up {
 	case -1:
 		return nil, nil
 	case -2:
 		return rt.resolveTopSingleton(cs.targetCD)
 	case 0:
-		// In compileExprIR, up == 0 for sibling inside same parent def actually uses up == 1;
-		// up == 0 would mean child of current node (which is impossible since VM defs have no NestedDefs).
-		return curParent, nil
+		return rt.vmFrames[len(rt.vmFrames)-1].owner, nil
 	default:
 		p := curParent
 		for i := 1; i < cs.up && p != nil; i++ {
@@ -1139,27 +1189,13 @@ func (rt *Runtime) resolveCallSiteParent(cs vmCallSite, curParent *NodeInstance)
 }
 
 // runVM executes fn(args) on the unboxed register VM. Re-entrant safe for HOF callbacks.
-func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value, error) {
-	entryRegTop := rt.vmRegTop
-	entryFrameTop := len(rt.vmFrames)
-	entrySlotTop := len(rt.vmSlotStack)
-
-	unwind := func(err error) (Value, error) {
-		for i := len(rt.vmFrames) - 1; i >= entryFrameTop; i-- {
-			if rt.vmFrames[i].memoPending {
-				rt.vmFrames[i].memoKey.def.memo.active = false
-			}
-		}
-		if rt.vmRegTop > entryRegTop {
-			clear(rt.vmRegs[entryRegTop:rt.vmRegTop])
-		}
-		rt.vmRegTop = entryRegTop
-		rt.vmFrames = rt.vmFrames[:entryFrameTop]
-		rt.vmSlotStack = rt.vmSlotStack[:entrySlotTop]
-		return nil, err
+func (rt *Runtime) runVM(fn *vmFunc, node *NodeInstance) (Value, error) {
+	parent, args := node.Parent, node.ArgList
+	mark := rt.vmMark()
+	if !rt.roomVM(fn) {
+		return nil, depthError(fn.cd.Decl.Name)
 	}
-
-	base := entryRegTop
+	base := mark.reg
 	need := base + fn.numRegs
 	rt.ensureVMRegs(need)
 	rt.vmRegTop = need
@@ -1171,7 +1207,8 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			var err error
 			a, err = rt.resolveValue(a)
 			if err != nil {
-				return unwind(err)
+				rt.unwindVM(mark)
+				return nil, err
 			}
 			regs = rt.vmRegs
 		}
@@ -1182,21 +1219,40 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 	}
 
 	rt.vmFrames = append(rt.vmFrames, vmFrame{
+		owner:  node,
 		fn:     fn,
 		parent: parent,
 		base:   base,
 		pc:     0,
 	})
 
-	curFn := fn
-	curCode := fn.code
-	curParent := parent
-	pc := 0
+	rt.countVM()
 	if rt.TraceDefs != nil {
-		rt.recordExec(curFn.cd, 0)
+		rt.recordExec(fn.cd, 0)
 	}
+	for {
+		v, err := rt.dispatch(mark.frame, mark.slot)
+		if err == nil {
+			return v, nil
+		}
+		if !rt.catchGuard(mark.slot, err) {
+			rt.unwindVM(mark)
+			return nil, err
+		}
+	}
+}
+
+// Return errors to the boundary of this dispatch. A guarded expression
+// can resume at its saved selection point after a failed candidate.
+func (rt *Runtime) dispatch(entryFrameTop, entrySlotTop int) (Value, error) {
+	top := &rt.vmFrames[len(rt.vmFrames)-1]
+	curFn, curParent, base, pc := top.fn, top.parent, top.base, top.pc
+	curCode := rt.instructions(curFn)
+	regs := rt.vmRegs
 
 	for {
+		var request *NodeInstance
+		requestedSlot := -1
 		inst := curCode[pc]
 		pc++
 
@@ -1207,6 +1263,21 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 		case opLoadBool:
 			regs[base+int(inst.a)] = vmVal{tag: vmBool, i: int64(inst.imm)}
 
+		case opBranchImm:
+			a := regs[base+int(inst.b)]
+			regs[base+int(inst.a)] = vmVal{tag: vmInt, i: int64(inst.imm)}
+			if a.tag == vmInt {
+				c, j := curCode[pc], curCode[pc+1]
+				v := vmVal{tag: vmBool}
+				if intRelation(c.op, a.i, int64(inst.imm)) {
+					v.i = 1
+					pc += 2
+				} else {
+					pc = int(j.imm)
+				}
+				regs[base+int(c.a)] = v
+				rt.Stats.FastBranches++
+			}
 		case opLoadInt:
 			regs[base+int(inst.a)] = vmVal{tag: vmInt, i: int64(inst.imm)}
 
@@ -1216,8 +1287,34 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 		case opMove:
 			regs[base+int(inst.a)] = regs[base+int(inst.b)]
 
+		case opMissing:
+			return nil, newRuntimeErr(ErrUndefined, curFn.positions[pc-1], "undefined identifier %q", curFn.strs[inst.b])
+		case opSelf:
+			p := rt.vmFrames[len(rt.vmFrames)-1].owner
+			for i := 0; i < int(inst.b); i++ {
+				p = p.Parent
+			}
+			markEscaped(p)
+			regs[base+int(inst.a)] = vmVal{tag: vmObj, obj: p}
 		case opForceSlot:
 			slotReg := curFn.numParams + int(inst.b)
+			owner := rt.vmFrames[len(rt.vmFrames)-1].owner
+			if owner != nil {
+				idx := int(inst.b)
+				th := &owner.Slots[idx]
+				switch th.State {
+				case stateDone:
+					regs[base+int(inst.a)] = toVMVal(th.Val)
+					continue
+				case stateEvaluating:
+					return nil, rt.makeCycleError(evalFrame{owner, idx})
+				}
+				// A failed guard can have unwound an in-flight read of this
+				// slot. The owner's unforced state takes precedence over its mirror.
+				regs[base+slotReg] = vmVal{}
+				th.State = stateEvaluating
+				rt.evalStack = append(rt.evalStack, evalFrame{owner, idx})
+			}
 			sv := regs[base+slotReg]
 			if sv.tag >= vmNil {
 				regs[base+int(inst.a)] = sv
@@ -1225,12 +1322,14 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			}
 			if sv.tag == vmEvaluating {
 				name := fmt.Sprintf("%s.%s", curFn.cd.Decl.Name, curFn.cd.SlotNames[inst.b])
-				return unwind(&CycleError{
+				return nil, &CycleError{
 					Chain: []string{name, name},
-				})
+				}
 			}
 			regs[base+slotReg].tag = vmEvaluating
-			rt.Stats.ThunksForced++
+			if curCode[curFn.slotPC[inst.b]].op != opSelectRule {
+				rt.Stats.ThunksForced++
+			}
 			rt.vmSlotStack = append(rt.vmSlotStack, vmSlotRet{
 				retPC:   pc,
 				dstReg:  inst.a,
@@ -1239,13 +1338,55 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			pc = curFn.slotPC[inst.b]
 
 		case opSlotRet:
-			n := len(rt.vmSlotStack) - 1
-			sr := rt.vmSlotStack[n]
-			rt.vmSlotStack = rt.vmSlotStack[:n]
 			val := regs[base+int(inst.a)]
+			if rt.vmFrames[len(rt.vmFrames)-1].owner != nil {
+				rt.finishVMSlot(curFn, base, &pc, val)
+				continue
+			}
+			// Only a materialized owner can run a guarded selection. A
+			// private slot has no heap state or selection to publish.
+			last := len(rt.vmSlotStack) - 1
+			sr := rt.vmSlotStack[last]
+			rt.vmSlotStack = rt.vmSlotStack[:last]
 			regs[base+int(sr.slotReg)] = val
 			regs[base+int(sr.dstReg)] = val
 			pc = sr.retPC
+		case opSelectRule:
+			err := rt.selectVMRule(curFn, base, &pc, int(inst.b))
+			if err != nil {
+				return nil, err
+			}
+		case opCondRet, opRuleRet:
+			sr := &rt.vmSlotStack[len(rt.vmSlotStack)-1]
+			sel := sr.selection
+			v := unwrapOrMarkEscape(fromVMVal(regs[base+int(inst.a)]))
+			sel.pending.Val = v
+			sel.pending.State = stateDone
+			sel.pending = nil
+			pc = sel.pc
+			if inst.op == opRuleRet {
+				val, err := projectRule(sel.chosen, v)
+				if err != nil {
+					return nil, err
+				}
+				rt.finishVMSlot(curFn, base, &pc, toVMVal(val))
+			}
+		case opBound:
+			if regs[base+int(inst.a)].tag != vmUnforced {
+				pc = int(inst.imm)
+			} else if inst.b == 0 {
+				return nil, fmt.Errorf("%s: def %q missing required parameter %q", rt.vmFrames[len(rt.vmFrames)-1].callPos, curFn.cd.Decl.Name, curFn.cd.Params[inst.a])
+			}
+		case opConstruct:
+			f := &rt.vmFrames[len(rt.vmFrames)-1]
+			n := f.owner
+			for i := range n.ArgList {
+				n.ArgList[i] = unwrapOrMarkEscape(fromVMVal(regs[base+i]))
+			}
+			regs[base+int(inst.a)] = vmVal{tag: vmObj, obj: n}
+			if !f.triggerConstructed {
+				pc++
+			}
 
 		case opLoadUpParam:
 			p := curParent
@@ -1254,13 +1395,13 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			}
 			v := p.ArgList[inst.c]
 			if v == nil {
-				return unwind(fmt.Errorf("parameter %q referenced before initialization", p.Compiled.Params[inst.c]))
+				return nil, fmt.Errorf("parameter %q referenced before initialization", p.Compiled.Params[inst.c])
 			}
 			if _, isLazy := v.(LazySlot); isLazy {
 				var err error
 				v, err = rt.resolveValue(v)
 				if err != nil {
-					return unwind(err)
+					return nil, err
 				}
 				regs = rt.vmRegs
 			}
@@ -1271,19 +1412,15 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			for i := 1; i < int(inst.b) && p != nil; i++ {
 				p = p.Parent
 			}
-			v, err := rt.forceSlot(LazySlot{Owner: p, SlotIdx: int(inst.c)})
-			if err != nil {
-				return unwind(err)
-			}
-			regs = rt.vmRegs
-			regs[base+int(inst.a)] = toVMVal(v)
+			request = p
+			requestedSlot = int(inst.c)
 
 		case opLoadTopDef:
 			cd := curFn.defs[inst.b]
 			if isZeroArgDataDef(cd) {
 				v, err := rt.resolveTopSingleton(cd)
 				if err != nil {
-					return unwind(err)
+					return nil, err
 				}
 				regs = rt.vmRegs
 				regs[base+int(inst.a)] = vmVal{tag: vmObj, obj: v}
@@ -1298,22 +1435,25 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			scd := curFn.defs[inst.c]
 			p, err := rt.resolveTopSingleton(tcd)
 			if err != nil {
-				return unwind(err)
+				return nil, err
 			}
 			if isZeroArgDataDef(scd) {
 				v, err := rt.instantiateUserDef(scd, p, nil)
 				if err != nil {
-					return unwind(err)
+					return nil, err
 				}
 				regs = rt.vmRegs
 				regs[base+int(inst.a)] = vmVal{tag: vmObj, obj: v}
 			} else {
 				regs = rt.vmRegs
-				regs[base+int(inst.a)] = vmVal{tag: vmObj, obj: &DefRefVal{Name: scd.Decl.Name, Compiled: scd, Parent: p}}
+				regs[base+int(inst.a)] = nestedVMRef(scd, p)
 			}
 
 		case opLoadUpNested:
 			p := curParent
+			if inst.b == 0 {
+				p = rt.vmFrames[len(rt.vmFrames)-1].owner
+			}
 			for i := 1; i < int(inst.b) && p != nil; i++ {
 				p = p.Parent
 			}
@@ -1322,26 +1462,24 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			if isZeroArgDataDef(scd) {
 				v, err := rt.instantiateUserDef(scd, p, nil)
 				if err != nil {
-					return unwind(err)
+					return nil, err
 				}
 				regs = rt.vmRegs
 				regs[base+int(inst.a)] = vmVal{tag: vmObj, obj: v}
 			} else {
-				regs[base+int(inst.a)] = vmVal{tag: vmObj, obj: &DefRefVal{Name: scd.Decl.Name, Compiled: scd, Parent: p}}
+				regs[base+int(inst.a)] = nestedVMRef(scd, p)
 			}
-
-		case opLoadBuiltin:
-			b := curFn.builtins[inst.b]
-			regs[base+int(inst.a)] = vmVal{tag: vmObj, obj: &DefRefVal{Name: b.Name, Builtin: b}}
 
 		case opAddImm:
 			lv := regs[base+int(inst.b)]
 			if lv.tag == vmInt {
 				regs[base+int(inst.a)] = vmVal{tag: vmInt, i: lv.i + int64(inst.imm)}
+			} else if lv.tag == vmFloat {
+				regs[base+int(inst.a)] = floatVM(scalarFloat(lv) + float64(inst.imm))
 			} else {
 				v, err := evalArith(fromVMVal(lv), boxInt(int64(inst.imm)), token.PLUS, curFn.positions[pc-1])
 				if err != nil {
-					return unwind(err)
+					return nil, err
 				}
 				regs[base+int(inst.a)] = toVMVal(v)
 			}
@@ -1350,10 +1488,12 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			lv := regs[base+int(inst.b)]
 			if lv.tag == vmInt {
 				regs[base+int(inst.a)] = vmVal{tag: vmInt, i: lv.i - int64(inst.imm)}
+			} else if lv.tag == vmFloat {
+				regs[base+int(inst.a)] = floatVM(scalarFloat(lv) - float64(inst.imm))
 			} else {
 				v, err := evalArith(fromVMVal(lv), boxInt(int64(inst.imm)), token.MINUS, curFn.positions[pc-1])
 				if err != nil {
-					return unwind(err)
+					return nil, err
 				}
 				regs[base+int(inst.a)] = toVMVal(v)
 			}
@@ -1363,8 +1503,8 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			rv := regs[base+int(inst.c)]
 			if lv.tag == vmInt && rv.tag == vmInt {
 				regs[base+int(inst.a)] = vmVal{tag: vmInt, i: lv.i + rv.i}
-			} else if lv.tag == vmFloat && rv.tag == vmFloat {
-				f := math.Float64frombits(uint64(lv.i)) + math.Float64frombits(uint64(rv.i))
+			} else if numericPair(lv, rv) {
+				f := scalarFloat(lv) + scalarFloat(rv)
 				regs[base+int(inst.a)] = vmVal{tag: vmFloat, i: int64(math.Float64bits(f))}
 			} else {
 				lb, rb := fromVMVal(lv), fromVMVal(rv)
@@ -1376,7 +1516,7 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 				}
 				v, err := evalArith(lb, rb, token.PLUS, curFn.positions[pc-1])
 				if err != nil {
-					return unwind(err)
+					return nil, err
 				}
 				regs[base+int(inst.a)] = toVMVal(v)
 			}
@@ -1386,13 +1526,13 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			rv := regs[base+int(inst.c)]
 			if lv.tag == vmInt && rv.tag == vmInt {
 				regs[base+int(inst.a)] = vmVal{tag: vmInt, i: lv.i - rv.i}
-			} else if lv.tag == vmFloat && rv.tag == vmFloat {
-				f := math.Float64frombits(uint64(lv.i)) - math.Float64frombits(uint64(rv.i))
+			} else if numericPair(lv, rv) {
+				f := scalarFloat(lv) - scalarFloat(rv)
 				regs[base+int(inst.a)] = vmVal{tag: vmFloat, i: int64(math.Float64bits(f))}
 			} else {
 				v, err := evalArith(fromVMVal(lv), fromVMVal(rv), token.MINUS, curFn.positions[pc-1])
 				if err != nil {
-					return unwind(err)
+					return nil, err
 				}
 				regs[base+int(inst.a)] = toVMVal(v)
 			}
@@ -1402,13 +1542,13 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			rv := regs[base+int(inst.c)]
 			if lv.tag == vmInt && rv.tag == vmInt {
 				regs[base+int(inst.a)] = vmVal{tag: vmInt, i: lv.i * rv.i}
-			} else if lv.tag == vmFloat && rv.tag == vmFloat {
-				f := math.Float64frombits(uint64(lv.i)) * math.Float64frombits(uint64(rv.i))
+			} else if numericPair(lv, rv) {
+				f := scalarFloat(lv) * scalarFloat(rv)
 				regs[base+int(inst.a)] = vmVal{tag: vmFloat, i: int64(math.Float64bits(f))}
 			} else {
 				v, err := evalArith(fromVMVal(lv), fromVMVal(rv), token.STAR, curFn.positions[pc-1])
 				if err != nil {
-					return unwind(err)
+					return nil, err
 				}
 				regs[base+int(inst.a)] = toVMVal(v)
 			}
@@ -1418,13 +1558,18 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			rv := regs[base+int(inst.c)]
 			if lv.tag == vmInt && rv.tag == vmInt {
 				if rv.i == 0 {
-					return unwind(newRuntimeErr(ErrDivZero, curFn.positions[pc-1], "division by zero"))
+					return nil, newRuntimeErr(ErrDivZero, curFn.positions[pc-1], "division by zero")
 				}
 				regs[base+int(inst.a)] = vmVal{tag: vmInt, i: lv.i / rv.i}
+			} else if numericPair(lv, rv) {
+				if scalarFloat(rv) == 0 {
+					return nil, newRuntimeErr(ErrDivZero, curFn.positions[pc-1], "division by zero")
+				}
+				regs[base+int(inst.a)] = floatVM(scalarFloat(lv) / scalarFloat(rv))
 			} else {
 				v, err := evalArith(fromVMVal(lv), fromVMVal(rv), token.SLASH, curFn.positions[pc-1])
 				if err != nil {
-					return unwind(err)
+					return nil, err
 				}
 				regs[base+int(inst.a)] = toVMVal(v)
 			}
@@ -1434,13 +1579,13 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			rv := regs[base+int(inst.c)]
 			if lv.tag == vmInt && rv.tag == vmInt {
 				if rv.i == 0 {
-					return unwind(newRuntimeErr(ErrModZero, curFn.positions[pc-1], "modulo by zero"))
+					return nil, newRuntimeErr(ErrModZero, curFn.positions[pc-1], "modulo by zero")
 				}
 				regs[base+int(inst.a)] = vmVal{tag: vmInt, i: lv.i % rv.i}
 			} else {
 				v, err := evalArith(fromVMVal(lv), fromVMVal(rv), token.PERCENT, curFn.positions[pc-1])
 				if err != nil {
-					return unwind(err)
+					return nil, err
 				}
 				regs[base+int(inst.a)] = toVMVal(v)
 			}
@@ -1448,79 +1593,79 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 		case opBandImm:
 			lv := regs[base+int(inst.b)]
 			if lv.tag != vmInt {
-				return unwind(newRuntimeErr(ErrType, curFn.positions[pc-1], "bitwise operator & requires Int operands, got %s and Int", fromVMVal(lv).TypeName()))
+				return nil, newRuntimeErr(ErrType, curFn.positions[pc-1], "bitwise operator & requires Int operands, got %s and Int", fromVMVal(lv).TypeName())
 			}
 			regs[base+int(inst.a)] = vmVal{tag: vmInt, i: lv.i & int64(inst.imm)}
 
 		case opBand:
 			lv, rv := regs[base+int(inst.b)], regs[base+int(inst.c)]
 			if lv.tag != vmInt || rv.tag != vmInt {
-				return unwind(newRuntimeErr(ErrType, curFn.positions[pc-1], "bitwise operator & requires Int operands, got %s and %s", fromVMVal(lv).TypeName(), fromVMVal(rv).TypeName()))
+				return nil, newRuntimeErr(ErrType, curFn.positions[pc-1], "bitwise operator & requires Int operands, got %s and %s", fromVMVal(lv).TypeName(), fromVMVal(rv).TypeName())
 			}
 			regs[base+int(inst.a)] = vmVal{tag: vmInt, i: lv.i & rv.i}
 
 		case opBor:
 			lv, rv := regs[base+int(inst.b)], regs[base+int(inst.c)]
 			if lv.tag != vmInt || rv.tag != vmInt {
-				return unwind(newRuntimeErr(ErrType, curFn.positions[pc-1], "bitwise operator | requires Int operands, got %s and %s", fromVMVal(lv).TypeName(), fromVMVal(rv).TypeName()))
+				return nil, newRuntimeErr(ErrType, curFn.positions[pc-1], "bitwise operator | requires Int operands, got %s and %s", fromVMVal(lv).TypeName(), fromVMVal(rv).TypeName())
 			}
 			regs[base+int(inst.a)] = vmVal{tag: vmInt, i: lv.i | rv.i}
 
 		case opBxor:
 			lv, rv := regs[base+int(inst.b)], regs[base+int(inst.c)]
 			if lv.tag != vmInt || rv.tag != vmInt {
-				return unwind(newRuntimeErr(ErrType, curFn.positions[pc-1], "bitwise operator ^ requires Int operands, got %s and %s", fromVMVal(lv).TypeName(), fromVMVal(rv).TypeName()))
+				return nil, newRuntimeErr(ErrType, curFn.positions[pc-1], "bitwise operator ^ requires Int operands, got %s and %s", fromVMVal(lv).TypeName(), fromVMVal(rv).TypeName())
 			}
 			regs[base+int(inst.a)] = vmVal{tag: vmInt, i: lv.i ^ rv.i}
 
 		case opShlImm:
 			lv := regs[base+int(inst.b)]
 			if lv.tag != vmInt {
-				return unwind(newRuntimeErr(ErrType, curFn.positions[pc-1], "bitwise operator << requires Int operands, got %s and Int", fromVMVal(lv).TypeName()))
+				return nil, newRuntimeErr(ErrType, curFn.positions[pc-1], "bitwise operator << requires Int operands, got %s and Int", fromVMVal(lv).TypeName())
 			}
 			regs[base+int(inst.a)] = vmVal{tag: vmInt, i: lv.i << uint(inst.imm)}
 
 		case opShl:
 			lv, rv := regs[base+int(inst.b)], regs[base+int(inst.c)]
 			if lv.tag != vmInt || rv.tag != vmInt {
-				return unwind(newRuntimeErr(ErrType, curFn.positions[pc-1], "bitwise operator << requires Int operands, got %s and %s", fromVMVal(lv).TypeName(), fromVMVal(rv).TypeName()))
+				return nil, newRuntimeErr(ErrType, curFn.positions[pc-1], "bitwise operator << requires Int operands, got %s and %s", fromVMVal(lv).TypeName(), fromVMVal(rv).TypeName())
 			}
 			if rv.i < 0 {
-				return unwind(newRuntimeErr(ErrNegShift, curFn.positions[pc-1], "negative shift count %d", rv.i))
+				return nil, newRuntimeErr(ErrNegShift, curFn.positions[pc-1], "negative shift count %d", rv.i)
 			}
 			regs[base+int(inst.a)] = vmVal{tag: vmInt, i: lv.i << uint(rv.i)}
 
 		case opShrImm:
 			lv := regs[base+int(inst.b)]
 			if lv.tag != vmInt {
-				return unwind(newRuntimeErr(ErrType, curFn.positions[pc-1], "bitwise operator >> requires Int operands, got %s and Int", fromVMVal(lv).TypeName()))
+				return nil, newRuntimeErr(ErrType, curFn.positions[pc-1], "bitwise operator >> requires Int operands, got %s and Int", fromVMVal(lv).TypeName())
 			}
 			regs[base+int(inst.a)] = vmVal{tag: vmInt, i: lv.i >> uint(inst.imm)}
 
 		case opShr:
 			lv, rv := regs[base+int(inst.b)], regs[base+int(inst.c)]
 			if lv.tag != vmInt || rv.tag != vmInt {
-				return unwind(newRuntimeErr(ErrType, curFn.positions[pc-1], "bitwise operator >> requires Int operands, got %s and %s", fromVMVal(lv).TypeName(), fromVMVal(rv).TypeName()))
+				return nil, newRuntimeErr(ErrType, curFn.positions[pc-1], "bitwise operator >> requires Int operands, got %s and %s", fromVMVal(lv).TypeName(), fromVMVal(rv).TypeName())
 			}
 			if rv.i < 0 {
-				return unwind(newRuntimeErr(ErrNegShift, curFn.positions[pc-1], "negative shift count %d", rv.i))
+				return nil, newRuntimeErr(ErrNegShift, curFn.positions[pc-1], "negative shift count %d", rv.i)
 			}
 			regs[base+int(inst.a)] = vmVal{tag: vmInt, i: lv.i >> uint(rv.i)}
 
 		case opUshrImm:
 			lv := regs[base+int(inst.b)]
 			if lv.tag != vmInt {
-				return unwind(newRuntimeErr(ErrType, curFn.positions[pc-1], "bitwise operator >>> requires Int operands, got %s and Int", fromVMVal(lv).TypeName()))
+				return nil, newRuntimeErr(ErrType, curFn.positions[pc-1], "bitwise operator >>> requires Int operands, got %s and Int", fromVMVal(lv).TypeName())
 			}
 			regs[base+int(inst.a)] = vmVal{tag: vmInt, i: int64(uint64(lv.i) >> uint(inst.imm))}
 
 		case opUshr:
 			lv, rv := regs[base+int(inst.b)], regs[base+int(inst.c)]
 			if lv.tag != vmInt || rv.tag != vmInt {
-				return unwind(newRuntimeErr(ErrType, curFn.positions[pc-1], "bitwise operator >>> requires Int operands, got %s and %s", fromVMVal(lv).TypeName(), fromVMVal(rv).TypeName()))
+				return nil, newRuntimeErr(ErrType, curFn.positions[pc-1], "bitwise operator >>> requires Int operands, got %s and %s", fromVMVal(lv).TypeName(), fromVMVal(rv).TypeName())
 			}
 			if rv.i < 0 {
-				return unwind(newRuntimeErr(ErrNegShift, curFn.positions[pc-1], "negative shift count %d", rv.i))
+				return nil, newRuntimeErr(ErrNegShift, curFn.positions[pc-1], "negative shift count %d", rv.i)
 			}
 			regs[base+int(inst.a)] = vmVal{tag: vmInt, i: int64(uint64(lv.i) >> uint(rv.i))}
 
@@ -1532,7 +1677,7 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 				f := -math.Float64frombits(uint64(rv.i))
 				regs[base+int(inst.a)] = vmVal{tag: vmFloat, i: int64(math.Float64bits(f))}
 			} else {
-				return unwind(newRuntimeErr(ErrType, curFn.positions[pc-1], "unary `-` expects number, got %s", fromVMVal(rv).TypeName()))
+				return nil, newRuntimeErr(ErrType, curFn.positions[pc-1], "unary `-` expects number, got %s", fromVMVal(rv).TypeName())
 			}
 
 		case opNot:
@@ -1552,7 +1697,7 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 		case opBnot:
 			rv := regs[base+int(inst.b)]
 			if rv.tag != vmInt {
-				return unwind(newRuntimeErr(ErrType, curFn.positions[pc-1], "unary `~` expects Int, got %s", fromVMVal(rv).TypeName()))
+				return nil, newRuntimeErr(ErrType, curFn.positions[pc-1], "unary `~` expects Int, got %s", fromVMVal(rv).TypeName())
 			}
 			regs[base+int(inst.a)] = vmVal{tag: vmInt, i: ^rv.i}
 
@@ -1600,7 +1745,7 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			} else {
 				cmp, err := Compare(fromVMVal(lv), fromVMVal(rv))
 				if err != nil {
-					return unwind(wrapRuntimePos(curFn.positions[pc-1], err))
+					return nil, wrapRuntimePos(curFn.positions[pc-1], err)
 				}
 				res = cmp < 0
 			}
@@ -1618,7 +1763,7 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			} else {
 				cmp, err := Compare(fromVMVal(lv), fromVMVal(rv))
 				if err != nil {
-					return unwind(wrapRuntimePos(curFn.positions[pc-1], err))
+					return nil, wrapRuntimePos(curFn.positions[pc-1], err)
 				}
 				res = cmp <= 0
 			}
@@ -1636,7 +1781,7 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			} else {
 				cmp, err := Compare(fromVMVal(lv), fromVMVal(rv))
 				if err != nil {
-					return unwind(wrapRuntimePos(curFn.positions[pc-1], err))
+					return nil, wrapRuntimePos(curFn.positions[pc-1], err)
 				}
 				res = cmp > 0
 			}
@@ -1654,7 +1799,7 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			} else {
 				cmp, err := Compare(fromVMVal(lv), fromVMVal(rv))
 				if err != nil {
-					return unwind(wrapRuntimePos(curFn.positions[pc-1], err))
+					return nil, wrapRuntimePos(curFn.positions[pc-1], err)
 				}
 				res = cmp >= 0
 			}
@@ -1686,7 +1831,7 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 				for i := 0; i < n; i++ {
 					elems[i] = unwrapOrMarkEscape(fromVMVal(regs[base+int(inst.b)+i]))
 				}
-				regs[base+int(inst.a)] = vmVal{tag: vmObj, obj: NewListVal(elems)}
+				regs[base+int(inst.a)] = vmVal{tag: vmObj, obj: newOwnedList(elems)}
 			}
 
 		case opMakeTuple:
@@ -1709,7 +1854,7 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 						var err error
 						v, err = rt.deepResolveValue(v)
 						if err != nil {
-							return unwind(err)
+							return nil, err
 						}
 						regs = rt.vmRegs
 					}
@@ -1721,30 +1866,72 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 		case opField:
 			v, err := rt.evalFieldAccess(fromVMVal(regs[base+int(inst.b)]), curFn.strs[inst.c], curFn.positions[pc-1])
 			if err != nil {
-				return unwind(err)
+				return nil, err
 			}
-			if _, isSlot := v.(LazySlot); isSlot {
-				v, err = rt.resolveValue(v)
+			regs = rt.vmRegs
+			if slot, ok := v.(LazySlot); ok {
+				request = slot.Owner
+				requestedSlot = slot.SlotIdx
+				break
+			}
+			regs[base+int(inst.a)] = toVMVal(v)
+		case opTrigger:
+			frame := &rt.vmFrames[len(rt.vmFrames)-1]
+			if h := frame.hof; h != nil {
+				val, err := h.receive(rt, fromVMVal(regs[base+int(inst.a)]))
 				if err != nil {
-					return unwind(err)
+					return nil, err
+				}
+				if val == nil {
+					request, requestedSlot = h.next(rt)
+					pc--
+					break
+				}
+				h.node.defaultVal = val
+				h.node.defaultState = stateDone
+				rt.popEvalFrame()
+				frame.hof = nil
+				regs[base+int(inst.a)] = toVMVal(val)
+				continue
+			}
+			v := fromVMVal(regs[base+int(inst.b)])
+			if n, ok := v.(*NodeInstance); ok && n.Builtin != nil {
+				if h := rt.beginHOF(n); h != nil {
+					frame.hof = h
+					request, requestedSlot = h.next(rt)
+					pc--
+					break
 				}
 			}
-			regs = rt.vmRegs
-			regs[base+int(inst.a)] = toVMVal(v)
-
-		case opTrigger:
-			v, err := rt.triggerValue(fromVMVal(regs[base+int(inst.b)]))
+			if ref, ok := v.(*DefRefVal); ok && ref.Compiled != nil {
+				if ref.Compiled.HasDefaults && ref.Compiled.vm != nil {
+					request = rt.acquireNode(ref.Compiled, ref.Parent, make([]Value, len(ref.Compiled.Params)), false)
+					requestedSlot = vmBind
+					break
+				}
+				var err error
+				v, err = rt.instantiateZeroArgRef(ref, token.Pos{})
+				if err != nil {
+					return nil, err
+				}
+				regs = rt.vmRegs
+			}
+			if n, ok := v.(*NodeInstance); ok && n.Compiled != nil && n.Compiled.vm != nil && n.Compiled.OutputIR != nil {
+				request = n
+				break
+			}
+			val, err := rt.triggerValue(v)
 			if err != nil {
-				return unwind(err)
+				return nil, err
 			}
 			regs = rt.vmRegs
-			regs[base+int(inst.a)] = toVMVal(v)
+			regs[base+int(inst.a)] = toVMVal(val)
 
 		case opMakeNode:
-			cs := curFn.callSites[inst.imm]
+			cs := &curFn.callSites[inst.imm]
 			p, err := rt.resolveCallSiteParent(cs, curParent)
 			if err != nil {
-				return unwind(err)
+				return nil, err
 			}
 			regs = rt.vmRegs
 			n := int(inst.c)
@@ -1755,7 +1942,7 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			instNode, err := rt.instantiateUserDef(cs.subCD, p, rt.argStack[argBase:])
 			rt.popArgStack(argBase)
 			if err != nil {
-				return unwind(err)
+				return nil, err
 			}
 			regs = rt.vmRegs
 			regs[base+int(inst.a)] = vmVal{tag: vmObj, obj: instNode}
@@ -1770,24 +1957,39 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			res, err := b.FastCall(rt, rt.argStack[argBase:])
 			rt.popArgStack(argBase)
 			if err != nil {
-				return unwind(err)
+				return nil, err
 			}
 			regs = rt.vmRegs
 			regs[base+int(inst.a)] = toVMVal(res)
 
-		case opCallDyn:
+		case opCallDyn, opCallNamed:
 			callee := fromVMVal(regs[base+int(inst.b)])
-			n := int(inst.imm)
-			var args []Value
-			if n > 0 {
-				args = make([]Value, n)
-				for i := 0; i < n; i++ {
-					args[i] = fromVMVal(regs[base+int(inst.c)+i])
+			n := int(uint16(inst.imm))
+			start := base + int(inst.c)
+			var named []namedArgVal
+			if inst.op == opCallNamed {
+				names := curFn.namedSites[uint16(inst.imm>>16)]
+				named = make([]namedArgVal, len(names))
+				for i, x := range names {
+					named[i] = namedArgVal{Name: x.name, Pos: x.pos, Val: fromVMVal(regs[start+n+i])}
 				}
 			}
-			res, err := rt.evalCallValue(callee, args, nil, curFn.positions[pc-1])
+			args := make([]Value, n)
+			for i, v := range regs[start : start+n] {
+				args[i] = fromVMVal(v)
+			}
+			if ref, ok := callee.(*DefRefVal); ok && ref.Compiled != nil && ref.Compiled.HasDefaults && ref.Compiled.vm != nil && n+len(named) < len(ref.Compiled.Params) {
+				args, err := bindExplicit(ref.Compiled, args, named, curFn.positions[pc-1])
+				if err != nil {
+					return nil, err
+				}
+				request = rt.acquireNode(ref.Compiled, ref.Parent, args, false)
+				requestedSlot = vmBind
+				break
+			}
+			res, err := rt.evalCallValue(callee, args, named, curFn.positions[pc-1])
 			if err != nil {
-				return unwind(err)
+				return nil, err
 			}
 			regs = rt.vmRegs
 			regs[base+int(inst.a)] = toVMVal(res)
@@ -1796,11 +1998,11 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			rb := regs[base+int(inst.b)]
 			bv, ok := rb.obj.(*BytesVal)
 			if !ok || rb.tag != vmObj {
-				return unwind(newRuntimeErr(ErrType, token.Pos{}, "bytes.get: expected Bytes, got %s", fromVMVal(rb).TypeName()))
+				return nil, newRuntimeErr(ErrType, token.Pos{}, "bytes.get: expected Bytes, got %s", fromVMVal(rb).TypeName())
 			}
 			iv := regs[base+int(inst.c)]
 			if iv.tag != vmInt {
-				return unwind(newRuntimeErr(ErrType, token.Pos{}, "bytes.get(b, i): index must be Int, got %s", fromVMVal(iv).TypeName()))
+				return nil, newRuntimeErr(ErrType, token.Pos{}, "bytes.get(b, i): index must be Int, got %s", fromVMVal(iv).TypeName())
 			}
 			bs := bv.Bytes()
 			idx := iv.i
@@ -1808,7 +2010,7 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 				idx += int64(len(bs))
 			}
 			if idx < 0 || idx >= int64(len(bs)) {
-				return unwind(newRuntimeErr(ErrOutOfRange, token.Pos{}, "bytes.get(%d) out of range [0, %d)", iv.i, len(bs)))
+				return nil, newRuntimeErr(ErrOutOfRange, token.Pos{}, "bytes.get(%d) out of range [0, %d)", iv.i, len(bs))
 			}
 			regs[base+int(inst.a)] = vmVal{tag: vmInt, i: int64(bs[idx])}
 
@@ -1816,7 +2018,7 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			rb := regs[base+int(inst.b)]
 			bv, ok := rb.obj.(*BytesVal)
 			if !ok || rb.tag != vmObj {
-				return unwind(newRuntimeErr(ErrType, token.Pos{}, "bytes.len: expected Bytes, got %s", fromVMVal(rb).TypeName()))
+				return nil, newRuntimeErr(ErrType, token.Pos{}, "bytes.len: expected Bytes, got %s", fromVMVal(rb).TypeName())
 			}
 			regs[base+int(inst.a)] = vmVal{tag: vmInt, i: int64(bv.length)}
 
@@ -1824,14 +2026,14 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			rb := regs[base+int(inst.b)]
 			bv, ok := rb.obj.(*BytesVal)
 			if !ok || rb.tag != vmObj {
-				return unwind(newRuntimeErr(ErrType, token.Pos{}, "bytes.push_byte: expected Bytes, got %s", fromVMVal(rb).TypeName()))
+				return nil, newRuntimeErr(ErrType, token.Pos{}, "bytes.push_byte: expected Bytes, got %s", fromVMVal(rb).TypeName())
 			}
 			vv := regs[base+int(inst.c)]
 			if vv.tag != vmInt {
-				return unwind(newRuntimeErr(ErrType, token.Pos{}, "bytes.push_byte: byte must be Int, got %s", fromVMVal(vv).TypeName()))
+				return nil, newRuntimeErr(ErrType, token.Pos{}, "bytes.push_byte: byte must be Int, got %s", fromVMVal(vv).TypeName())
 			}
 			if vv.i < 0 || vv.i > 255 {
-				return unwind(newRuntimeErr(ErrOutOfRange, token.Pos{}, "bytes.push_byte: byte must be in 0..255, got %d", vv.i))
+				return nil, newRuntimeErr(ErrOutOfRange, token.Pos{}, "bytes.push_byte: byte must be in 0..255, got %d", vv.i)
 			}
 			regs[base+int(inst.a)] = vmVal{tag: vmObj, obj: ConcatBytes(bv, singleByteVals[byte(vv.i)])}
 
@@ -1855,43 +2057,43 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			rb := regs[base+int(inst.b)]
 			bv, ok := rb.obj.(*BytesVal)
 			if !ok || rb.tag != vmObj {
-				return unwind(newRuntimeErr(ErrType, token.Pos{}, "bytes.%s: expected Bytes, got %s", wordName(inst.imm), fromVMVal(rb).TypeName()))
+				return nil, newRuntimeErr(ErrType, token.Pos{}, "bytes.%s: expected Bytes, got %s", wordName(inst.imm), fromVMVal(rb).TypeName())
 			}
 			ov := regs[base+int(inst.c)]
 			if ov.tag != vmInt {
-				return unwind(newRuntimeErr(ErrType, token.Pos{}, "bytes.%s: offset must be Int, got %s", wordName(inst.imm), fromVMVal(ov).TypeName()))
+				return nil, newRuntimeErr(ErrType, token.Pos{}, "bytes.%s: offset must be Int, got %s", wordName(inst.imm), fromVMVal(ov).TypeName())
 			}
 			bs := bv.Bytes()
 			off := ov.i
 			switch inst.imm {
 			case wordU16BE:
 				if !checkBytesWordBounds(len(bs), off, 2) {
-					return unwind(newRuntimeErr(ErrOutOfRange, token.Pos{}, "bytes.get_u16_be(%d) out of range [0, %d]", off, len(bs)-2))
+					return nil, newRuntimeErr(ErrOutOfRange, token.Pos{}, "bytes.get_u16_be(%d) out of range [0, %d]", off, len(bs)-2)
 				}
 				regs[base+int(inst.a)] = vmVal{tag: vmInt, i: int64(binary.BigEndian.Uint16(bs[off:]))}
 			case wordU16LE:
 				if !checkBytesWordBounds(len(bs), off, 2) {
-					return unwind(newRuntimeErr(ErrOutOfRange, token.Pos{}, "bytes.get_u16_le(%d) out of range [0, %d]", off, len(bs)-2))
+					return nil, newRuntimeErr(ErrOutOfRange, token.Pos{}, "bytes.get_u16_le(%d) out of range [0, %d]", off, len(bs)-2)
 				}
 				regs[base+int(inst.a)] = vmVal{tag: vmInt, i: int64(binary.LittleEndian.Uint16(bs[off:]))}
 			case wordU32BE:
 				if !checkBytesWordBounds(len(bs), off, 4) {
-					return unwind(newRuntimeErr(ErrOutOfRange, token.Pos{}, "bytes.get_u32_be(%d) out of range [0, %d]", off, len(bs)-4))
+					return nil, newRuntimeErr(ErrOutOfRange, token.Pos{}, "bytes.get_u32_be(%d) out of range [0, %d]", off, len(bs)-4)
 				}
 				regs[base+int(inst.a)] = vmVal{tag: vmInt, i: int64(binary.BigEndian.Uint32(bs[off:]))}
 			case wordU32LE:
 				if !checkBytesWordBounds(len(bs), off, 4) {
-					return unwind(newRuntimeErr(ErrOutOfRange, token.Pos{}, "bytes.get_u32_le(%d) out of range [0, %d]", off, len(bs)-4))
+					return nil, newRuntimeErr(ErrOutOfRange, token.Pos{}, "bytes.get_u32_le(%d) out of range [0, %d]", off, len(bs)-4)
 				}
 				regs[base+int(inst.a)] = vmVal{tag: vmInt, i: int64(binary.LittleEndian.Uint32(bs[off:]))}
 			case wordU64BE:
 				if !checkBytesWordBounds(len(bs), off, 8) {
-					return unwind(newRuntimeErr(ErrOutOfRange, token.Pos{}, "bytes.get_u64_be(%d) out of range [0, %d]", off, len(bs)-8))
+					return nil, newRuntimeErr(ErrOutOfRange, token.Pos{}, "bytes.get_u64_be(%d) out of range [0, %d]", off, len(bs)-8)
 				}
 				regs[base+int(inst.a)] = vmVal{tag: vmInt, i: int64(binary.BigEndian.Uint64(bs[off:]))}
 			case wordU64LE:
 				if !checkBytesWordBounds(len(bs), off, 8) {
-					return unwind(newRuntimeErr(ErrOutOfRange, token.Pos{}, "bytes.get_u64_le(%d) out of range [0, %d]", off, len(bs)-8))
+					return nil, newRuntimeErr(ErrOutOfRange, token.Pos{}, "bytes.get_u64_le(%d) out of range [0, %d]", off, len(bs)-8)
 				}
 				regs[base+int(inst.a)] = vmVal{tag: vmInt, i: int64(binary.LittleEndian.Uint64(bs[off:]))}
 			}
@@ -1900,11 +2102,11 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			ra := regs[base+int(inst.b)]
 			av, ok := ra.obj.(*IArrayVal)
 			if !ok || ra.tag != vmObj {
-				return unwind(newRuntimeErr(ErrType, token.Pos{}, "iarray.get: expected IArray, got %s", fromVMVal(ra).TypeName()))
+				return nil, newRuntimeErr(ErrType, token.Pos{}, "iarray.get: expected IArray, got %s", fromVMVal(ra).TypeName())
 			}
 			iv := regs[base+int(inst.c)]
 			if iv.tag != vmInt {
-				return unwind(newRuntimeErr(ErrType, token.Pos{}, "iarray.get(arr, i): index must be Int, got %s", fromVMVal(iv).TypeName()))
+				return nil, newRuntimeErr(ErrType, token.Pos{}, "iarray.get(arr, i): index must be Int, got %s", fromVMVal(iv).TypeName())
 			}
 			idx := iv.i
 			n := int64(av.length)
@@ -1912,7 +2114,7 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 				idx += n
 			}
 			if idx < 0 || idx >= n {
-				return unwind(newRuntimeErr(ErrOutOfRange, token.Pos{}, "iarray.get(%d) out of range [0, %d)", iv.i, n))
+				return nil, newRuntimeErr(ErrOutOfRange, token.Pos{}, "iarray.get(%d) out of range [0, %d)", iv.i, n)
 			}
 			if d := av.node.data; d != nil {
 				regs[base+int(inst.a)] = vmVal{tag: vmInt, i: d[idx]}
@@ -1924,12 +2126,12 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			ra := regs[base+int(inst.b)]
 			av, ok := ra.obj.(*IArrayVal)
 			if !ok || ra.tag != vmObj {
-				return unwind(newRuntimeErr(ErrType, token.Pos{}, "iarray.set: expected IArray, got %s", fromVMVal(ra).TypeName()))
+				return nil, newRuntimeErr(ErrType, token.Pos{}, "iarray.set: expected IArray, got %s", fromVMVal(ra).TypeName())
 			}
 			iv := regs[base+int(inst.c)]
 			vv := regs[base+int(inst.imm)]
 			if iv.tag != vmInt || vv.tag != vmInt {
-				return unwind(newRuntimeErr(ErrType, token.Pos{}, "iarray.set(arr, i, v): expects (IArray, Int, Int)"))
+				return nil, newRuntimeErr(ErrType, token.Pos{}, "iarray.set(arr, i, v): expects (IArray, Int, Int)")
 			}
 			idx := iv.i
 			n := int64(av.length)
@@ -1937,7 +2139,7 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 				idx += n
 			}
 			if idx < 0 || idx >= n {
-				return unwind(newRuntimeErr(ErrOutOfRange, token.Pos{}, "iarray.set(%d) out of range [0, %d)", iv.i, n))
+				return nil, newRuntimeErr(ErrOutOfRange, token.Pos{}, "iarray.set(%d) out of range [0, %d)", iv.i, n)
 			}
 			regs[base+int(inst.a)] = vmVal{tag: vmObj, obj: av.Set(int(idx), vv.i)}
 
@@ -1945,11 +2147,11 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			ra := regs[base+int(inst.b)]
 			av, ok := ra.obj.(*IArrayVal)
 			if !ok || ra.tag != vmObj {
-				return unwind(newRuntimeErr(ErrType, token.Pos{}, "iarray.push: expected IArray, got %s", fromVMVal(ra).TypeName()))
+				return nil, newRuntimeErr(ErrType, token.Pos{}, "iarray.push: expected IArray, got %s", fromVMVal(ra).TypeName())
 			}
 			vv := regs[base+int(inst.c)]
 			if vv.tag != vmInt {
-				return unwind(newRuntimeErr(ErrType, token.Pos{}, "iarray.push(arr, v): value must be Int, got %s", fromVMVal(vv).TypeName()))
+				return nil, newRuntimeErr(ErrType, token.Pos{}, "iarray.push(arr, v): value must be Int, got %s", fromVMVal(vv).TypeName())
 			}
 			regs[base+int(inst.a)] = vmVal{tag: vmObj, obj: av.Push(vv.i)}
 
@@ -1957,7 +2159,7 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			ra := regs[base+int(inst.b)]
 			av, ok := ra.obj.(*IArrayVal)
 			if !ok || ra.tag != vmObj {
-				return unwind(newRuntimeErr(ErrType, token.Pos{}, "iarray.len: expected IArray, got %s", fromVMVal(ra).TypeName()))
+				return nil, newRuntimeErr(ErrType, token.Pos{}, "iarray.len: expected IArray, got %s", fromVMVal(ra).TypeName())
 			}
 			regs[base+int(inst.a)] = vmVal{tag: vmInt, i: int64(av.length)}
 
@@ -1965,11 +2167,11 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			rl := regs[base+int(inst.b)]
 			lv, ok := rl.obj.(*ListVal)
 			if !ok || rl.tag != vmObj {
-				return unwind(newRuntimeErr(ErrType, token.Pos{}, "list.get: expected List, got %s", fromVMVal(rl).TypeName()))
+				return nil, newRuntimeErr(ErrType, token.Pos{}, "list.get: expected List, got %s", fromVMVal(rl).TypeName())
 			}
 			iv := regs[base+int(inst.c)]
 			if iv.tag != vmInt {
-				return unwind(newRuntimeErr(ErrType, token.Pos{}, "list.get(xs, i): index must be Int, got %s", fromVMVal(iv).TypeName()))
+				return nil, newRuntimeErr(ErrType, token.Pos{}, "list.get(xs, i): index must be Int, got %s", fromVMVal(iv).TypeName())
 			}
 			idx := iv.i
 			n := int64(lv.Len())
@@ -1977,7 +2179,7 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 				idx += n
 			}
 			if idx < 0 || idx >= n {
-				return unwind(newRuntimeErr(ErrOutOfRange, token.Pos{}, "list.get(%d) out of range for list of length %d", iv.i, n))
+				return nil, newRuntimeErr(ErrOutOfRange, token.Pos{}, "list.get(%d) out of range for list of length %d", iv.i, n)
 			}
 			regs[base+int(inst.a)] = toVMVal(lv.Get(int(idx)))
 
@@ -1985,7 +2187,7 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			rl := regs[base+int(inst.b)]
 			lv, ok := rl.obj.(*ListVal)
 			if !ok || rl.tag != vmObj {
-				return unwind(newRuntimeErr(ErrType, token.Pos{}, "list.len: expected List, got %s", fromVMVal(rl).TypeName()))
+				return nil, newRuntimeErr(ErrType, token.Pos{}, "list.len: expected List, got %s", fromVMVal(rl).TypeName())
 			}
 			regs[base+int(inst.a)] = vmVal{tag: vmInt, i: int64(lv.Len())}
 
@@ -1999,7 +2201,7 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			// builtin so type and bounds errors keep the source operation.
 			v, err := curFn.builtins[inst.imm].FastCall(rt, []Value{fromVMVal(arg)})
 			if err != nil {
-				return unwind(err)
+				return nil, err
 			}
 			regs[base+int(inst.a)] = toVMVal(v)
 
@@ -2007,11 +2209,11 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			rtv := regs[base+int(inst.b)]
 			tv, ok := rtv.obj.(*TupleVal)
 			if !ok || rtv.tag != vmObj {
-				return unwind(newRuntimeErr(ErrType, token.Pos{}, "tuple.get: expected Tuple, got %s", fromVMVal(rtv).TypeName()))
+				return nil, newRuntimeErr(ErrType, token.Pos{}, "tuple.get: expected Tuple, got %s", fromVMVal(rtv).TypeName())
 			}
 			iv := regs[base+int(inst.c)]
 			if iv.tag != vmInt {
-				return unwind(newRuntimeErr(ErrType, token.Pos{}, "tuple.get(t, i): index must be Int, got %s", fromVMVal(iv).TypeName()))
+				return nil, newRuntimeErr(ErrType, token.Pos{}, "tuple.get(t, i): index must be Int, got %s", fromVMVal(iv).TypeName())
 			}
 			idx := iv.i
 			n := int64(len(tv.Elems))
@@ -2019,38 +2221,38 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 				idx += n
 			}
 			if idx < 0 || idx >= n {
-				return unwind(newRuntimeErr(ErrOutOfRange, token.Pos{}, "tuple.get(%d) out of range for tuple of length %d", iv.i, n))
+				return nil, newRuntimeErr(ErrOutOfRange, token.Pos{}, "tuple.get(%d) out of range for tuple of length %d", iv.i, n)
 			}
 			regs[base+int(inst.a)] = toVMVal(tv.Elems[idx])
 
 		case opBitsOp:
 			r0 := regs[base+int(inst.b)]
 			if r0.tag != vmInt {
-				return unwind(newRuntimeErr(ErrType, token.Pos{}, "bits.%s: expected Int, got %s", vmBitsNames[inst.imm], fromVMVal(r0).TypeName()))
+				return nil, newRuntimeErr(ErrType, token.Pos{}, "bits.%s: expected Int, got %s", vmBitsNames[inst.imm], fromVMVal(r0).TypeName())
 			}
 			switch inst.imm {
 			case bitsOpRotl32:
 				r1 := regs[base+int(inst.c)]
 				if r1.tag != vmInt {
-					return unwind(newRuntimeErr(ErrType, token.Pos{}, "bits.rotl32: expected Int, got %s", fromVMVal(r1).TypeName()))
+					return nil, newRuntimeErr(ErrType, token.Pos{}, "bits.rotl32: expected Int, got %s", fromVMVal(r1).TypeName())
 				}
 				regs[base+int(inst.a)] = vmVal{tag: vmInt, i: int64(bits.RotateLeft32(uint32(r0.i), int(r1.i)))}
 			case bitsOpRotr32:
 				r1 := regs[base+int(inst.c)]
 				if r1.tag != vmInt {
-					return unwind(newRuntimeErr(ErrType, token.Pos{}, "bits.rotr32: expected Int, got %s", fromVMVal(r1).TypeName()))
+					return nil, newRuntimeErr(ErrType, token.Pos{}, "bits.rotr32: expected Int, got %s", fromVMVal(r1).TypeName())
 				}
 				regs[base+int(inst.a)] = vmVal{tag: vmInt, i: int64(bits.RotateLeft32(uint32(r0.i), -int(r1.i)))}
 			case bitsOpRotl64:
 				r1 := regs[base+int(inst.c)]
 				if r1.tag != vmInt {
-					return unwind(newRuntimeErr(ErrType, token.Pos{}, "bits.rotl64: expected Int, got %s", fromVMVal(r1).TypeName()))
+					return nil, newRuntimeErr(ErrType, token.Pos{}, "bits.rotl64: expected Int, got %s", fromVMVal(r1).TypeName())
 				}
 				regs[base+int(inst.a)] = vmVal{tag: vmInt, i: int64(bits.RotateLeft64(uint64(r0.i), int(r1.i)))}
 			case bitsOpRotr64:
 				r1 := regs[base+int(inst.c)]
 				if r1.tag != vmInt {
-					return unwind(newRuntimeErr(ErrType, token.Pos{}, "bits.rotr64: expected Int, got %s", fromVMVal(r1).TypeName()))
+					return nil, newRuntimeErr(ErrType, token.Pos{}, "bits.rotr64: expected Int, got %s", fromVMVal(r1).TypeName())
 				}
 				regs[base+int(inst.a)] = vmVal{tag: vmInt, i: int64(bits.RotateLeft64(uint64(r0.i), -int(r1.i)))}
 			case bitsOpClz32:
@@ -2064,10 +2266,10 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			case bitsOpBitrev:
 				r1 := regs[base+int(inst.c)]
 				if r1.tag != vmInt {
-					return unwind(newRuntimeErr(ErrType, token.Pos{}, "bits.bitrev: expected Int, got %s", fromVMVal(r1).TypeName()))
+					return nil, newRuntimeErr(ErrType, token.Pos{}, "bits.bitrev: expected Int, got %s", fromVMVal(r1).TypeName())
 				}
 				if r1.i < 0 || r1.i > 64 {
-					return unwind(newRuntimeErr(ErrOutOfRange, token.Pos{}, "bits.bitrev: width must be in 0..64, got %d", r1.i))
+					return nil, newRuntimeErr(ErrOutOfRange, token.Pos{}, "bits.bitrev: width must be in 0..64, got %d", r1.i)
 				}
 				if r1.i == 0 {
 					regs[base+int(inst.a)] = vmVal{tag: vmInt, i: 0}
@@ -2077,14 +2279,14 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			case bitsOpMul64Hi:
 				r1 := regs[base+int(inst.c)]
 				if r1.tag != vmInt {
-					return unwind(newRuntimeErr(ErrType, token.Pos{}, "bits.mul64_hi: expected Int, got %s", fromVMVal(r1).TypeName()))
+					return nil, newRuntimeErr(ErrType, token.Pos{}, "bits.mul64_hi: expected Int, got %s", fromVMVal(r1).TypeName())
 				}
 				hi, _ := bits.Mul64(uint64(r0.i), uint64(r1.i))
 				regs[base+int(inst.a)] = vmVal{tag: vmInt, i: int64(hi)}
 			case bitsOpU64Lt:
 				r1 := regs[base+int(inst.c)]
 				if r1.tag != vmInt {
-					return unwind(newRuntimeErr(ErrType, token.Pos{}, "bits.u64_lt: expected Int, got %s", fromVMVal(r1).TypeName()))
+					return nil, newRuntimeErr(ErrType, token.Pos{}, "bits.u64_lt: expected Int, got %s", fromVMVal(r1).TypeName())
 				}
 				if uint64(r0.i) < uint64(r1.i) {
 					regs[base+int(inst.a)] = vmVal{tag: vmBool, i: 1}
@@ -2094,7 +2296,7 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			case bitsOpU64Lte:
 				r1 := regs[base+int(inst.c)]
 				if r1.tag != vmInt {
-					return unwind(newRuntimeErr(ErrType, token.Pos{}, "bits.u64_lte: expected Int, got %s", fromVMVal(r1).TypeName()))
+					return nil, newRuntimeErr(ErrType, token.Pos{}, "bits.u64_lte: expected Int, got %s", fromVMVal(r1).TypeName())
 				}
 				if uint64(r0.i) <= uint64(r1.i) {
 					regs[base+int(inst.a)] = vmVal{tag: vmBool, i: 1}
@@ -2104,19 +2306,19 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			case bitsOpU64Div:
 				r1 := regs[base+int(inst.c)]
 				if r1.tag != vmInt {
-					return unwind(newRuntimeErr(ErrType, token.Pos{}, "bits.u64_div: expected Int, got %s", fromVMVal(r1).TypeName()))
+					return nil, newRuntimeErr(ErrType, token.Pos{}, "bits.u64_div: expected Int, got %s", fromVMVal(r1).TypeName())
 				}
 				if r1.i == 0 {
-					return unwind(newRuntimeErr(ErrDivZero, token.Pos{}, "bits.u64_div: division by zero"))
+					return nil, newRuntimeErr(ErrDivZero, token.Pos{}, "bits.u64_div: division by zero")
 				}
 				regs[base+int(inst.a)] = vmVal{tag: vmInt, i: int64(uint64(r0.i) / uint64(r1.i))}
 			case bitsOpU64Mod:
 				r1 := regs[base+int(inst.c)]
 				if r1.tag != vmInt {
-					return unwind(newRuntimeErr(ErrType, token.Pos{}, "bits.u64_mod: expected Int, got %s", fromVMVal(r1).TypeName()))
+					return nil, newRuntimeErr(ErrType, token.Pos{}, "bits.u64_mod: expected Int, got %s", fromVMVal(r1).TypeName())
 				}
 				if r1.i == 0 {
-					return unwind(newRuntimeErr(ErrModZero, token.Pos{}, "bits.u64_mod: modulo by zero"))
+					return nil, newRuntimeErr(ErrModZero, token.Pos{}, "bits.u64_mod: modulo by zero")
 				}
 				regs[base+int(inst.a)] = vmVal{tag: vmInt, i: int64(uint64(r0.i) % uint64(r1.i))}
 			}
@@ -2126,17 +2328,35 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			n := int(inst.c)
 			copy(regs[base:base+n], regs[srcBase:srcBase+n])
 			clear(regs[base+n : base+curFn.numRegs])
+			rt.vmFrames[len(rt.vmFrames)-1].owner = rt.materialize(curFn, curParent, base)
+			rt.Stats.VMCalls++
+			if curFn.hot == nil {
+				curCode = rt.instructions(curFn)
+			}
 			pc = 0
 			if rt.TraceDefs != nil {
 				rt.recordExec(curFn.cd, 0)
+			} else if curFn.listLoop != nil {
+				n := curFn.listLoop.run(regs[base : base+curFn.numParams])
+				rt.Stats.VMCalls += uint64(n)
+				rt.Stats.ListBuildSteps += int64(n)
+			} else if p := curFn.scan; p != nil {
+				n := p.run(regs[base : base+curFn.numParams])
+				rt.Stats.VMCalls += uint64(n)
+				rt.Stats.ListScanSteps += int64(n)
+				if p.slot {
+					rt.Stats.ThunksForced += int64(n)
+				}
+			} else if jitSupported && !curFn.jit.rejected && !rt.jit.disabled {
+				rt.runJIT(curFn, regs[base:base+curFn.numParams])
 			}
 
 		case opTailCallVM:
-			cs := curFn.callSites[inst.imm]
+			cs := &curFn.callSites[inst.imm]
 			calleeVM := cs.subCD.vm
 			p, err := rt.resolveCallSiteParent(cs, curParent)
 			if err != nil {
-				return unwind(err)
+				return nil, err
 			}
 			regs = rt.vmRegs
 			n := int(inst.c)
@@ -2155,17 +2375,15 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 					rt.releaseNode(instNode)
 				}
 				if err != nil {
-					return unwind(err)
+					return nil, err
 				}
 				regs = rt.vmRegs
 				topIdx := len(rt.vmFrames) - 1
 				fr := rt.vmFrames[topIdx]
+				rt.vmFrames[topIdx] = vmFrame{}
 				rt.vmFrames = rt.vmFrames[:topIdx]
 				res := toVMVal(val)
-				if fr.memoPending {
-					fr.memoKey.def.memo.active = false
-					rt.storeAutoMemoVM(fr.memoKey.def, fr.memoKey, res)
-				}
+				rt.publishVM(&fr, res)
 				clear(regs[base : base+curFn.numRegs])
 				rt.vmRegTop = base
 				if topIdx == entryFrameTop {
@@ -2175,7 +2393,7 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 				caller := &rt.vmFrames[topIdx-1]
 				base = caller.base
 				curFn = caller.fn
-				curCode = curFn.code
+				curCode = rt.instructions(curFn)
 				curParent = caller.parent
 				pc = caller.pc
 				regs[base+int(fr.dstReg)] = res
@@ -2183,6 +2401,9 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			}
 			if calleeVM.numRegs > curFn.numRegs {
 				need := base + calleeVM.numRegs
+				if need > vmMaxRegisters {
+					return nil, depthError(calleeVM.cd.Decl.Name)
+				}
 				rt.ensureVMRegs(need)
 				regs = rt.vmRegs
 				rt.vmRegTop = need
@@ -2195,23 +2416,25 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			clear(regs[base+n : base+clearEnd])
 			rt.vmRegTop = base + calleeVM.numRegs
 			curFn = calleeVM
-			curCode = calleeVM.code
+			curCode = rt.instructions(calleeVM)
 			curParent = p
 			topIdx := len(rt.vmFrames) - 1
 			rt.vmFrames[topIdx].fn = curFn
 			rt.vmFrames[topIdx].parent = curParent
+			rt.vmFrames[topIdx].owner = rt.materialize(curFn, curParent, base)
+			rt.countVM()
 			pc = 0
 			if rt.TraceDefs != nil {
 				rt.recordExec(curFn.cd, 0)
 			}
 
 		case opCallVM:
-			cs := curFn.callSites[inst.imm]
+			cs := &curFn.callSites[inst.imm]
 			calleeCD := cs.subCD
 			calleeVM := calleeCD.vm
 			p, err := rt.resolveCallSiteParent(cs, curParent)
 			if err != nil {
-				return unwind(err)
+				return nil, err
 			}
 			regs = rt.vmRegs
 			n := int(inst.c)
@@ -2229,7 +2452,7 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 					rt.releaseNode(instNode)
 				}
 				if err != nil {
-					return unwind(err)
+					return nil, err
 				}
 				regs = rt.vmRegs
 				regs[base+int(inst.a)] = toVMVal(val)
@@ -2237,43 +2460,37 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			}
 			argSlice := regs[base+int(inst.b) : base+int(inst.b)+n]
 
-			// Preserve exact bounded adaptive auto_memo semantics for non-tail calls.
-			var memoPending bool
-			var memoKey resultKey
+			if !rt.roomVM(calleeVM) {
+				return nil, depthError(calleeCD.Decl.Name)
+			}
+			// Reserve the zeroed next frame in place. A memo hit never
+			// writes it. No reentrant operation is allowed before commit.
+			top := len(rt.vmFrames)
+			if cap(rt.vmFrames) == top {
+				rt.vmFrames = append(rt.vmFrames, vmFrame{})[:top]
+			}
+			fr := &rt.vmFrames[:top+1][top]
 			if n > 0 {
 				if key, ok := makeResultKeyVM(calleeCD, p, argSlice); ok {
-					mp := &calleeCD.memo
-					if mp.active && !mp.recursive {
-						mp.recursive = true
-						mp.last = nil
-					}
-					var hit Value
-					if mp.recursive {
-						hit = rt.results.values[key]
-					} else if mp.last != nil && mp.last.key == key {
-						hit = mp.last.value
-					}
-					if hit != nil {
-						rt.Stats.AutoHits++
-						rt.Stats.MemoHits++
+					if hit := rt.startMemo(fr, key); hit != nil {
 						regs[base+int(inst.a)] = toVMVal(hit)
 						continue
 					}
-					rt.Stats.AutoMisses++
-					rt.Stats.MemoMisses++
-					mp.active = true
-					memoPending = true
-					memoKey = key
 				}
 			}
-
-			if len(rt.vmFrames) >= vmMaxFrames {
-				if memoPending {
-					calleeCD.memo.active = false
+			if calleeVM.inline && rt.TraceDefs == nil {
+				if val, ok := inlineInt(calleeVM.code[0], argSlice); ok {
+					rt.Stats.InlineCalls++
+					rt.Stats.VMCalls++
+					if fr.memoPending {
+						rt.publishVM(fr, val)
+						*fr = vmFrame{}
+					}
+					clear(argSlice)
+					regs[base+int(inst.a)] = val
+					continue
 				}
-				return unwind(newRuntimeErr(ErrStackDepth, token.Pos{}, "maximum call depth (%d) exceeded in %s", vmMaxFrames, calleeCD.Decl.Name))
 			}
-
 			// Save caller PC and push callee frame.
 			rt.vmFrames[len(rt.vmFrames)-1].pc = pc
 			newBase := base + curFn.numRegs
@@ -2291,18 +2508,15 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			for i := 0; i < calleeVM.numSlots; i++ {
 				regs[newBase+n+i] = vmVal{}
 			}
-			rt.vmFrames = append(rt.vmFrames, vmFrame{
-				fn:          calleeVM,
-				parent:      p,
-				base:        newBase,
-				pc:          0,
-				dstReg:      inst.a,
-				memoPending: memoPending,
-				memoKey:     memoKey,
-			})
+			fr.fn, fr.parent, fr.dstReg, fr.base = calleeVM, p, inst.a, newBase
+			if calleeVM.needsOwner {
+				fr.owner = rt.materialize(calleeVM, p, newBase)
+			}
+			rt.vmFrames = rt.vmFrames[:top+1]
+			rt.countVM()
 			base = newBase
 			curFn = calleeVM
-			curCode = calleeVM.code
+			curCode = rt.instructions(calleeVM)
 			curParent = p
 			pc = 0
 			if rt.TraceDefs != nil {
@@ -2312,13 +2526,13 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 		case opRet:
 			res := regs[base+int(inst.a)]
 			topIdx := len(rt.vmFrames) - 1
-			fr := rt.vmFrames[topIdx]
-			rt.vmFrames = rt.vmFrames[:topIdx]
-
-			if fr.memoPending {
-				fr.memoKey.def.memo.active = false
-				rt.storeAutoMemoVM(fr.memoKey.def, fr.memoKey, res)
+			fr := &rt.vmFrames[topIdx]
+			dst := fr.dstReg
+			if fr.publish != nil || fr.memoPending {
+				rt.publishVM(fr, res)
 			}
+			*fr = vmFrame{}
+			rt.vmFrames = rt.vmFrames[:topIdx]
 
 			// Clear popped frame registers so dead frames never retain GC objects.
 			clear(regs[base : base+curFn.numRegs])
@@ -2332,10 +2546,87 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 			caller := &rt.vmFrames[topIdx-1]
 			base = caller.base
 			curFn = caller.fn
-			curCode = curFn.code
+			curCode = rt.instructions(curFn)
 			curParent = caller.parent
 			pc = caller.pc
-			regs[base+int(fr.dstReg)] = res
+			regs[base+int(dst)] = res
+		}
+		if request == nil {
+			continue
+		}
+
+		// An external field or retained output needs its own activation. Preserve
+		// the caller PC, and resume it directly on return, even across closures.
+		n := request
+		callee := n.Compiled.vm
+		fr := vmFrame{fn: callee, owner: n, parent: n.Parent, dstReg: inst.a, base: rt.vmRegTop}
+		if requestedSlot >= 0 {
+			th := &n.Slots[requestedSlot]
+			if th.State == stateDone {
+				regs[base+int(inst.a)] = toVMVal(th.Val)
+				continue
+			}
+			if callee == nil {
+				v, err := rt.forceSlot(LazySlot{Owner: n, SlotIdx: requestedSlot})
+				if err != nil {
+					return nil, err
+				}
+				regs = rt.vmRegs
+				regs[base+int(inst.a)] = toVMVal(v)
+				continue
+			}
+		} else {
+			switch n.defaultState {
+			case stateDone:
+				regs[base+int(inst.a)] = toVMVal(n.defaultVal)
+				continue
+			case stateEvaluating:
+				return nil, rt.makeCycleError(evalFrame{n, -1})
+			}
+		}
+		if !rt.roomVM(callee) {
+			return nil, depthError(n.Name)
+		}
+		start := 0
+		if requestedSlot == vmBind {
+			start = callee.defaultsPC
+			fr.triggerConstructed = inst.op == opTrigger
+			fr.callPos = curFn.positions[pc-1]
+		} else if requestedSlot >= 0 {
+			start = callee.slotEntry[requestedSlot]
+		} else {
+			if len(n.ArgList) > 0 {
+				if key, ok := makeResultKey(n); ok {
+					if hit := rt.startMemo(&fr, key); hit != nil {
+						n.defaultState = stateDone
+						n.defaultVal = hit
+						regs[base+int(inst.a)] = toVMVal(hit)
+						continue
+					}
+				}
+			}
+			n.defaultState = stateEvaluating
+			rt.evalStack = append(rt.evalStack, evalFrame{n, -1})
+			fr.publish = n
+		}
+		rt.vmFrames[len(rt.vmFrames)-1].pc = pc
+		base = fr.base
+		rt.ensureVMRegs(base + callee.numRegs)
+		rt.vmRegTop = base + callee.numRegs
+		regs = rt.vmRegs
+		for i, v := range n.ArgList {
+			if v == nil {
+				regs[base+i] = vmVal{}
+			} else {
+				regs[base+i] = toVMVal(v)
+			}
+		}
+		clear(regs[base+callee.numParams : base+callee.numParams+callee.numSlots])
+		rt.vmFrames = append(rt.vmFrames, fr)
+		rt.countVM()
+		curFn, curParent, curCode, pc = callee, n.Parent, rt.instructions(callee), start
+		if requestedSlot == -1 && rt.TraceDefs != nil {
+			rt.recordExec(callee.cd, 0)
 		}
 	}
 }
@@ -2343,6 +2634,7 @@ func (rt *Runtime) runVM(fn *vmFunc, parent *NodeInstance, args []Value) (Value,
 // DisableVM disables the bytecode VM across all compiled definitions so the runtime executes
 // purely via the IR/AST evaluators (used for differential equivalence testing).
 func (rt *Runtime) DisableVM() {
+	rt.entryCode = nil
 	var clearVM func(cd *compiledDef)
 	clearVM = func(cd *compiledDef) {
 		if cd == nil {
@@ -2361,6 +2653,8 @@ func (rt *Runtime) DisableVM() {
 // DisableIR disables both the bytecode VM and compiled IR so the runtime executes purely
 // via the reference AST tree-walker (used for 3-way VM/IR/AST differential testing).
 func (rt *Runtime) DisableIR() {
+	rt.entryCode = nil
+	rt.fusedEntries = nil
 	var clearIR func(cd *compiledDef)
 	clearIR = func(cd *compiledDef) {
 		if cd == nil {
@@ -2379,4 +2673,17 @@ func (rt *Runtime) DisableIR() {
 	for _, cd := range rt.TopDefs {
 		clearIR(cd)
 	}
+}
+
+// Only a singleton parent can be cached by a compiled definition.
+// Retaining ordinary parents would keep closures and their graphs alive.
+func nestedVMRef(cd *compiledDef, p *NodeInstance) vmVal {
+	if p != nil && p.IsGlobal && cd.globalRef != nil && cd.globalRef.Parent == p {
+		return vmVal{tag: vmObj, obj: cd.globalRef}
+	}
+	ref := &DefRefVal{Name: cd.Decl.Name, Compiled: cd, Parent: p}
+	if p != nil && p.IsGlobal {
+		cd.globalRef = ref
+	}
+	return vmVal{tag: vmObj, obj: ref}
 }

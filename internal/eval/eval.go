@@ -14,6 +14,13 @@ import (
 
 // Stats records runtime graph & memoization telemetry.
 type Stats struct {
+	ListScanSteps                            int64
+	Specialized, InlineCalls, FastBranches   uint64
+	ListBuildSteps                           int64
+	PeakFrames, PeakRegisters, PeakHostDepth int
+	VMCalls, IRCalls                         uint64
+	JITCompiles, JITIterations               int64
+	FusedPipelines                           uint64
 	// Memo counters include singletons and automatic result reuse.
 	MemoHits      int64
 	MemoMisses    int64
@@ -37,6 +44,12 @@ func (e *CycleError) Error() string {
 type evalFrame struct {
 	node    *NodeInstance
 	slotIdx int // >=0 for named using slot, -1 for default `:`
+}
+
+func (rt *Runtime) popEvalFrame() {
+	i := len(rt.evalStack) - 1
+	rt.evalStack[i] = evalFrame{}
+	rt.evalStack = rt.evalStack[:i]
 }
 
 func frameLabel(f evalFrame) string {
@@ -74,6 +87,10 @@ type DefExecCounts struct {
 
 // Runtime executes a validated pure Soli AST Program.
 type Runtime struct {
+	entryCode       map[*ast.EntryDecl]*compiledDef
+	hostDepth       int
+	jit             jitRuntime
+	fusedEntries    map[*ast.EntryDecl]fastExpr
 	Program         *ast.Program
 	TopDefs         map[string]*compiledDef
 	hostCD          *compiledDef // std/host identity (cannot be spoofed by user `def host`)
@@ -231,9 +248,17 @@ func (rt *Runtime) RunEntry(entryName string) (Value, error) {
 		}
 	}
 
+	defer rt.trimStacks()
 	defer rt.closeAllFDs()
+	defer rt.releaseJIT()
 
-	val, err := rt.evalExpr(target.Expr, nil, nil)
+	var val Value
+	var err error
+	if entry := rt.entryCode[target]; entry != nil {
+		val, err = rt.computeOutput(&NodeInstance{Compiled: entry, Name: entry.Decl.Name})
+	} else {
+		val, err = rt.evalEntryFused(target)
+	}
 	if err != nil {
 		_ = rt.Flush()
 		return nil, fmt.Errorf("%s: entry %q: %w", target.Pos, target.Name, err)
@@ -605,7 +630,7 @@ func (rt *Runtime) deepResolveValue(v Value) (Value, error) {
 		if resErr != nil {
 			return nil, resErr
 		}
-		return NewListVal(elems), nil
+		return newOwnedList(elems), nil
 	case *NodeInstance:
 		resolvedArgs := make([]Value, len(x.ArgList))
 		for i, el := range x.ArgList {
@@ -640,9 +665,7 @@ func (rt *Runtime) forceSlot(slot LazySlot) (Value, error) {
 	th.State = stateEvaluating
 	frame := evalFrame{node: owner, slotIdx: slot.SlotIdx}
 	rt.evalStack = append(rt.evalStack, frame)
-	defer func() {
-		rt.evalStack = rt.evalStack[:len(rt.evalStack)-1]
-	}()
+	defer rt.popEvalFrame()
 
 	if owner.Compiled.FastSlotIR != nil {
 		if fastIR := owner.Compiled.FastSlotIR[slot.SlotIdx]; fastIR != nil {
@@ -1111,9 +1134,7 @@ func (rt *Runtime) triggerNode(node *NodeInstance) (Value, error) {
 	}
 	node.defaultState = stateEvaluating
 	rt.evalStack = append(rt.evalStack, evalFrame{node: node, slotIdx: -1})
-	defer func() {
-		rt.evalStack = rt.evalStack[:len(rt.evalStack)-1]
-	}()
+	defer rt.popEvalFrame()
 
 	var (
 		val Value
@@ -1223,14 +1244,21 @@ func (rt *Runtime) recordExec(cd *compiledDef, engine int) {
 }
 
 func (rt *Runtime) computeOutput(node *NodeInstance) (Value, error) {
-	if node.Compiled != nil && node.Compiled.vm != nil && (node.transient || node.Compiled.SlotCount == 0) {
-		return rt.runVM(node.Compiled.vm, node.Parent, node.ArgList)
+	if rt.hostDepth >= maxHostDepth {
+		return nil, depthError(node.Name)
+	}
+	rt.hostDepth++
+	defer func() { rt.hostDepth-- }()
+	rt.Stats.PeakHostDepth = max(rt.Stats.PeakHostDepth, rt.hostDepth)
+	if node.Compiled != nil && node.Compiled.vm != nil && node.Compiled.OutputIR != nil {
+		return rt.runVM(node.Compiled.vm, node)
 	}
 	scope := rt.acquireOutputFrame()
 	for {
 		var val Value
 		var err error
 		if ir := node.Compiled.OutputIR; ir != nil {
+			rt.Stats.IRCalls++
 			if rt.TraceDefs != nil {
 				rt.recordExec(node.Compiled, 1)
 			}
@@ -1488,7 +1516,7 @@ func (rt *Runtime) evalExpr(expr ast.Expr, node *NodeInstance, frame *outputFram
 			}
 			elems[i] = unwrapOrMarkEscape(el)
 		}
-		return NewListVal(elems), nil
+		return newOwnedList(elems), nil
 
 	case *ast.TupleLit:
 		elems, err := rt.evalExprList(e.Elems, node, frame)
@@ -1616,7 +1644,7 @@ func (rt *Runtime) evalNamedArgs(named []ast.NamedArg, node *NodeInstance, frame
 	return out, nil
 }
 
-func (rt *Runtime) resolveDefArgs(cd *compiledDef, parent *NodeInstance, posArgs []Value, namedArgs []namedArgVal, pos token.Pos) ([]Value, error) {
+func bindExplicit(cd *compiledDef, posArgs []Value, namedArgs []namedArgVal, pos token.Pos) ([]Value, error) {
 	n := len(cd.Params)
 	if len(namedArgs) == 0 && len(posArgs) == n {
 		return posArgs, nil
@@ -1625,31 +1653,29 @@ func (rt *Runtime) resolveDefArgs(cd *compiledDef, parent *NodeInstance, posArgs
 		return nil, fmt.Errorf("%s: def %q expects at most %d parameter(s), got %d", pos, cd.Decl.Name, n, len(posArgs))
 	}
 	args := make([]Value, n)
-	var boundBuf [16]bool
-	var bound []bool
-	if n <= len(boundBuf) {
-		bound = boundBuf[:n]
-	} else {
-		bound = make([]bool, n)
-	}
-	for i, v := range posArgs {
-		args[i] = v
-		bound[i] = true
-	}
+	copy(args, posArgs)
 	for _, na := range namedArgs {
 		pi, ok := cd.paramIndex(na.Name)
 		if !ok {
 			return nil, fmt.Errorf("%s: def %q has no parameter %q", na.Pos, cd.Decl.Name, na.Name)
 		}
-		if bound[pi] {
+		if args[pi] != nil {
 			return nil, fmt.Errorf("%s: parameter %q of def %q specified more than once", na.Pos, na.Name, cd.Decl.Name)
 		}
 		args[pi] = na.Val
-		bound[pi] = true
 	}
+	return args, nil
+}
+
+func (rt *Runtime) resolveDefArgs(cd *compiledDef, parent *NodeInstance, posArgs []Value, namedArgs []namedArgVal, pos token.Pos) ([]Value, error) {
+	args, err := bindExplicit(cd, posArgs, namedArgs, pos)
+	if err != nil {
+		return nil, err
+	}
+	n := len(args)
 	var tmpNode *NodeInstance
 	for i := 0; i < n; i++ {
-		if bound[i] {
+		if args[i] != nil {
 			continue
 		}
 		if !cd.HasDefaults || i >= len(cd.ParamDefaults) || cd.ParamDefaults[i] == nil {
@@ -1680,7 +1706,7 @@ func (rt *Runtime) resolveDefArgs(cd *compiledDef, parent *NodeInstance, posArgs
 			}
 		}
 		args[i] = dv
-		bound[i] = true
+
 	}
 	return args, nil
 }

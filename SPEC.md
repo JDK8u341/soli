@@ -105,3 +105,7 @@ An entry returning a canonical `host` command starts Dialogue. The host performs
 ## 6. Static checking
 
 `check` checks structure and scope rules. `types`, `check --types` and `run --types` additionally apply [bounded type inference](docs/type-system.md) to all root entries before execution. No type syntax is required. Bounds, zero division, guard multiplicity, demanded cycles, termination and host failures remain runtime concerns.
+
+## 7. Current implementation limits
+
+The interpreter permits up to 131,072 concurrent VM frames, 4,194,304 register slots and 512 levels of host evaluation depth. Exceeding a stack budget raises an evaluation error. A single `range` accepts up to 16,777,216 elements, including in fused execution. These are [implementation limits](docs/runtime.md). Tail calls can reuse frames. There is no general step limit.

@@ -7,6 +7,7 @@ import (
 	"runtime/debug"
 	"time"
 
+	"github.com/JDK8u341/soli/internal/ast"
 	"github.com/JDK8u341/soli/internal/checker"
 	"github.com/JDK8u341/soli/internal/eval"
 	"github.com/JDK8u341/soli/internal/infer"
@@ -46,7 +47,7 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, `Soli %s — A Lazy Parameterized Singleton Graph Language
 
 Usage:
-  soli run [--entry <name>] [--stats] [--types] <file.soli> [-- <args>...]
+  soli run [--entry <name>] [--stats] [--types] [--no-jit] <file.soli> [-- <args>...]
   soli check [--types] <file.soli>
   soli types <file.soli>
   soli version
@@ -63,6 +64,7 @@ func cmdRun(args []string) int {
 	var (
 		entryName  string
 		showStats  bool
+		noJIT      bool
 		typed      bool
 		filePath   string
 		scriptArgs []string
@@ -74,6 +76,8 @@ func cmdRun(args []string) int {
 			break
 		}
 		switch {
+		case a == "--no-jit":
+			noJIT = true
 		case a == "--types":
 			typed = true
 		case a == "--stats" || a == "-stats":
@@ -120,14 +124,19 @@ func cmdRun(args []string) int {
 		return 1
 	}
 
+	var hints map[*ast.DefDecl]bool
 	if typed {
-		if _, err := infer.Infer(prog); err != nil {
+		if hints, err = infer.NumericDefs(prog); err != nil {
 			fmt.Fprintf(os.Stderr, "type error in %s:\n%v\n", path, err)
 			return 1
 		}
 	}
 	start := time.Now()
 	rt := eval.New(prog)
+	rt.Specialize(hints)
+	if noJIT {
+		rt.DisableJIT()
+	}
 	rt.Args = scriptArgs
 	_, err = rt.RunEntry(entryName)
 	elapsed := time.Since(start)
@@ -141,14 +150,14 @@ func cmdRun(args []string) int {
 	}
 
 	if showStats {
-		fmt.Fprintf(os.Stderr, "\n[soli stats] elapsed=%s memo_hits=%d memo_misses=%d auto_hits=%d auto_misses=%d auto_evictions=%d local_new=%d thunks_forced=%d dialogue_steps=%d\n",
+		fmt.Fprintf(os.Stderr, "\n[soli stats] elapsed=%s memo_hits=%d memo_misses=%d auto_hits=%d auto_misses=%d auto_evictions=%d local_new=%d thunks_forced=%d dialogue_steps=%d vm_calls=%d ir_calls=%d peak_frames=%d peak_regs=%d peak_host_depth=%d jit_compiles=%d jit_iterations=%d fused_pipelines=%d list_build_steps=%d list_scan_steps=%d specialized=%d inline_calls=%d fast_branches=%d\n",
 			elapsed.Round(time.Microsecond),
 			rt.Stats.MemoHits,
 			rt.Stats.MemoMisses,
 			rt.Stats.AutoHits, rt.Stats.AutoMisses, rt.Stats.AutoEvictions,
 			rt.Stats.LocalNewNodes,
 			rt.Stats.ThunksForced,
-			rt.Stats.DialogueSteps,
+			rt.Stats.DialogueSteps, rt.Stats.VMCalls, rt.Stats.IRCalls, rt.Stats.PeakFrames, rt.Stats.PeakRegisters, rt.Stats.PeakHostDepth, rt.Stats.JITCompiles, rt.Stats.JITIterations, rt.Stats.FusedPipelines, rt.Stats.ListBuildSteps, rt.Stats.ListScanSteps, rt.Stats.Specialized, rt.Stats.InlineCalls, rt.Stats.FastBranches,
 		)
 	}
 	return 0

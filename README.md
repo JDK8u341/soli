@@ -1,6 +1,6 @@
 # Soli
 
-[简体中文](README.zh-CN.md) · [Language specification](SPEC.md) · [Type inference](docs/type-system.md) · [Standard library](docs/library.md) · [Testing and WYPN](docs/verification.md)
+[简体中文](README.zh-CN.md) · [Language specification](SPEC.md) · [Type inference](docs/type-system.md) · [Standard library](docs/library.md) · [Testing and WYPN](docs/verification.md) · [Interpreter and benchmarks](docs/runtime.md)
 
 Soli is a pure, lazy graph language implemented in Go. Its four keywords are `import`, `def`, `using` and `entry`. A program builds immutable nodes. A colon asks a node for its output. The host performs I/O by following commands returned from an entry.
 
@@ -45,7 +45,7 @@ entry (add(2, 3):, add("so", "li"):, twice(wrap, 7):, choose(0):)
 ## Command line
 
 ```text
-soli run [--entry NAME] [--stats] [--types] FILE [-- ARG...]
+soli run [--entry NAME] [--stats] [--types] [--no-jit] FILE [-- ARG...]
 soli check [--types] FILE
 soli types FILE
 soli version
@@ -54,7 +54,8 @@ soli version
 * `types` shows open templates, demanded instances and entry types. `check --types` performs the same strict analysis without executing the program. A failure stops `run --types` before any program I/O. All root entries are checked, even when `--entry` selects one.
 * Static checking is opt-in in 0.4. Plain `check` checks structure. Plain `run` retains runtime truthiness. `soli FILE` is shorthand for `soli run FILE`. Use `--` to pass arguments to `host.args`.
 * The first entry named `prod` or `default` runs unless selected explicitly. If neither exists, the first entry runs. Returning a pure value does not print it. Use `host.write_stdout(value, host.done())` to print.
-* `--stats` writes elapsed time, cache counters, local node creation, forced thunks and Dialogue steps to stderr. `soli help` prints usage.
+* `--stats` reports time, caches, node creation, lazy evaluation, Dialogue steps, stack peaks, JIT, pipeline fusion and list counters on stderr.
+* `--no-jit` disables native code generation and keeps bytecode and collection optimizations. Windows x64 tries to compile hot numeric loops by default. Other platforms use the portable interpreter. See [execution and cross-language benchmarks](docs/runtime.md).
 
 ## Migrating older programs
 
