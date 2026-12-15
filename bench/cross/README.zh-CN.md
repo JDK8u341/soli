@@ -19,6 +19,18 @@ node bench/cross/run.mjs --soli bin/soli.exe --baseline C:/bench/old-soli.exe --
 * `--out` 在全部对照通过后保存 JSON 报告，记录平台、工具链版本、二进制 SHA-256、输入、预期答案、各轮耗时及中位数（毫秒），以及 Soli 常驻进程的统计信息。
 * 当前 Soli 在计时前单独执行一次 `check --types`。`Soli` 行使用 `run`，`Soli VM` 行使用 `--no-jit` 关闭原生编译，保留其他优化。`Soli old` 需要兼容相同程序、Dialogue 协议和 `run --stats`，无需支持新 JIT 开关。判断原生编译和管线融合是否生效时，请核对报告中的 `jit_iterations` 和 `fused_pipelines`。原生代码能否运行取决于平台和环境。
 
+## 加入 Haskell 和 Common Lisp
+
+```sh
+node bench/cross/run.mjs --functional --runs 5 --out functional.json
+```
+
+`--functional` 需要原生 64 位 GHC 和 SBCL。可以用环境变量 `GHC` 和 `SBCL` 指定可执行文件路径。为保证计时可比，请让所有进程运行在同一操作系统，使用 WSL 时在 WSL 内启动整个测试。默认命令不需要这两套工具链。
+
+- [Haskell](Kernels.hs) 采用 GHC `-O2`。数值循环使用严格累加器，管道使用 `map`、`filter` 和 `foldl'`，随机访问使用 `UArray Int Int`。
+- [Common Lisp](kernels.lisp) 使用 SBCL 的原生编译器，声明数值类型和 `(speed 3) (safety 1)`。测试前用 `save-lisp-and-die` 保存可执行映像。管道使用单次循环，随机访问使用 64 位有符号整数数组。新建进程耗时包含映像加载。
+- 额外的第 6 号任务 `nats` 只比较 Soli、Haskell 和 SBCL。一次请求从 16 个连续种子分别构造无限自然数流，每个取前 4,000 项（`--quick` 取 400 项），返回所有前缀元素之和。Soli 复用 [nats 示例](../../examples/nats.soli)的 `using` 和递归 `concat` 写法。Haskell 用 `iterate`、`take`、`foldl'`，允许编译器融合。SBCL 用按需缓存后继的结构体、`collect` 和 `reduce`。按等差数列公式校验结果。耗时是整批 16 个前缀的总时间。各实现创建的中间节点数量可能不同。
+
 ## 两列时间的含义
 
 | 列名 | 计时范围 |

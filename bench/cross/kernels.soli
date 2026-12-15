@@ -27,6 +27,17 @@ def materialize(n, seed) {
     visit(xs, n, n, 0):
 }
 
+// Same stream and prefix construction as examples/nats.soli.
+def nats(head) { using nats(head + 1) -> tail }
+def take_stream(k, s) {
+    using take_stream(k - 1, s.tail) -> rest
+    k <= 0 ? [] : concat([s.head], rest:):
+}
+def prefixes(k, n, seed, acc) {
+    k <= 0 ? acc :
+    prefixes(k - 1, n, seed + 1, acc + sum(take_stream(n, nats(seed)):):):
+}
+
 def run_case(job, n, seed) {
     n < 1 || n > 100000000 || seed < 0 || seed > 2147483647 ? panic("bad input"): :
     job == 0 ? seed :
@@ -35,6 +46,7 @@ def run_case(job, n, seed) {
     job == 3 ? pipeline(n, seed): :
     job == 4 ? damp(n, to_float(seed):): :
     job == 5 && (n & (n - 1)) == 0 ? materialize(n, seed): :
+    job == 6 ? prefixes(16, n, seed, 0): :
     panic("bad job"):
 }
 

@@ -59,6 +59,22 @@ Each cell shows **resident / fresh process** median milliseconds. Resident timin
 
 Clang can reduce the summation to a formula. With a barrier keeping the loop, the C `sum` measured 3.548 / 72.46 ms. Integer `mix` is close across the current implementations. Binary64 `damp`, list traversal and pipeline processing still show significant gaps. The `list` case includes materialization and permuted reads. Soli uses a persistent list and the other implementations use contiguous numeric arrays. The other languages use a single loop for `pipeline`. See the [methodology](../bench/cross/README.md). These kernels cannot predict an application-wide speedup.
 
+### Haskell and Common Lisp
+
+A separate run of the [extended suite](../bench/cross/README.md) used `--functional --runs 5` with two resident warmups on the same machine. Windows x64 native GHC 9.6.7 (`-O2`) and SBCL 2.5.11 (saved executable image) joined the run. All 564 answers across implementations matched. GHC 9.6.7 on WSL Ubuntu 22.04 also reproduced all 84 quick and full inputs outside timing. Cells show median resident / fresh process milliseconds.
+
+| Task | Soli | Soli VM | Haskell | SBCL |
+|---|---:|---:|---:|---:|
+| ipc | 0.080 / 100.00 | 0.035 / 98.51 | 0.079 / 127.49 | 0.038 / 116.13 |
+| sum | 9.543 / 102.77 | 446.868 / 544.68 | 7.264 / 139.11 | 4.490 / 112.97 |
+| mix | 15.162 / 113.52 | 480.510 / 579.69 | 15.680 / 145.65 | 17.142 / 125.09 |
+| pipeline | 7.614 / 98.28 | 7.521 / 99.93 | 0.716 / 131.57 | 0.357 / 113.53 |
+| damp | 5.804 / 104.20 | 92.124 / 187.72 | 3.709 / 136.89 | 3.178 / 114.87 |
+| list | 8.655 / 100.79 | 9.616 / 116.99 | 0.401 / 123.05 | 0.952 / 106.62 |
+| nats | 75.635 / 184.86 | 77.600 / 176.42 | 0.101 / 132.60 | 2.244 / 115.20 |
+
+Soli and GHC samples overlap on `mix`. The `list` case compares persistent lists with unboxed arrays. Each `nats` request sums 16 prefixes of 4,000 items with different starts, including generation and consumption. Optimized Core from `ghc -O2 -ddump-simpl -dsuppress-all` shows GHC fusing `iterate → take → foldl'` into an integer loop. Soli constructs stream nodes and prefix lists. SBCL allocates successors on demand and collects each prefix. The GHC time is close to `ipc`, making a ratio unreliable for estimating pure computation speed.
+
 ### Lazy streams and controls
 
 We reused the definitions in [nats](../examples/nats.soli) with the original `take_stream(k, nats(1)):` expression. Each trial used a new runtime with garbage collection before timing. We timed `RunEntry` and checked every element afterward. Results are medians of seven trials after one warmup. Cumulative allocation includes memory reclaimed during execution.

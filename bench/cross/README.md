@@ -19,6 +19,18 @@ node bench/cross/run.mjs --soli bin/soli.exe --baseline C:/bench/old-soli.exe --
 * `--out` saves the JSON report after every comparison succeeds. It includes platform, toolchain versions, binary SHA-256 hashes, requests, expected answers, measurements in milliseconds, medians and resident Soli statistics.
 * The current Soli build runs `check --types` once, outside timing. The `Soli` row uses `run`. `Soli VM` adds `--no-jit` while keeping other optimizations. `Soli old` requires the same program and Dialogue protocol plus `run --stats`. It does not need the new JIT flag. Check `jit_iterations` and `fused_pipelines` in the report before attributing a change to either optimization. Native execution is optional and platform dependent.
 
+## Including Haskell and Common Lisp
+
+```sh
+node bench/cross/run.mjs --functional --runs 5 --out functional.json
+```
+
+`--functional` requires native 64-bit GHC and SBCL. Set `GHC` or `SBCL` to override the executable paths. Keep all workers on the same operating system for timing. When using WSL, run the entire suite inside WSL. The default suite needs neither compiler.
+
+- [Haskell](Kernels.hs) uses GHC `-O2`, strict accumulators for numeric loops, `map`, `filter` and `foldl'` for the pipeline, and `UArray Int Int` for random access.
+- [Common Lisp](kernels.lisp) uses SBCL native compilation with numeric type declarations and `(speed 3) (safety 1)`. The driver saves an executable image via `save-lisp-and-die` before timing. The pipeline uses one loop and random access uses a signed 64-bit array. Fresh process timing includes image loading.
+- Additional job 6, `nats`, compares only Soli, Haskell and SBCL. A request takes 4,000 values (400 with `--quick`) from each of 16 infinite natural-number streams with consecutive starting seeds and sums the prefixes. Soli uses `using` and recursive `concat` as in [nats](../../examples/nats.soli). Haskell uses `iterate`, `take` and `foldl'` with fusion allowed. SBCL uses a structure that caches its successor on demand, `collect` and `reduce`. An arithmetic series formula verifies the sum. The time covers all 16 prefixes. The implementations can allocate different amounts of intermediate data.
+
 ## What the two columns mean
 
 | Column | Measurement |

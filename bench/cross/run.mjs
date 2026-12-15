@@ -13,6 +13,7 @@ const exe = process.platform === 'win32' ? '.exe' : '';
 const string = { type: 'string' };
 const { values: opt } = parseArgs({options: {
   runs: string, warmup: string, out: string, soli: string, baseline: string, quick: {type: 'boolean'},
+  functional: {type: 'boolean'},
 }});
 const runs = Number(opt.runs ?? (opt.quick ? 3 : 5));
 const warmup = Number(opt.warmup ?? 2);
@@ -28,6 +29,7 @@ const tasks = [
   ['damp', 2_000_000, 50_000],
   ['list', 131_072, 8192],
 ];
+if (opt.functional) tasks.push(['nats', 4000, 400]);
 
 // Independent oracles, outside both timing intervals. In particular, mix
 // uses an exact-in-Number product and modulus instead of the worker's imul,
@@ -59,6 +61,9 @@ function reference(job, n, seed) {
         sum = ((sum + y) ^ i) & 0x7fffffff;
       }
       return sum;
+    case 6:
+      // Sixteen prefixes, each with its own starting point.
+      return 16n * BigInt(n) * (BigInt(seed) + 7n) + 8n * BigInt(n) * BigInt(n);
     default: throw Error('bad job');
   }
 }
@@ -68,8 +73,8 @@ const median = a => a.slice().sort((x, y) => x - y)[Math.floor(a.length / 2)];
 const childOptions = {cwd: root, windowsHide: true};
 const timeout = 120_000;
 
-function command(file, args, input = '') {
-  const r = spawnSync(file, args, {...childOptions, encoding:'utf8', input, timeout});
+function command(file, args, input = '', env = process.env) {
+  const r = spawnSync(file, args, {...childOptions, env, encoding:'utf8', input, timeout});
   if (r.error || r.status !== 0)
     throw Error([file, ...args, r.error ?? r.signal ?? r.status, r.stderr].join(' '));
   return r.stdout.trim();
@@ -154,6 +159,24 @@ try {
     {name:'C loop', file:loop, args:[], sumOnly:true},
     {name:'Node', file:process.execPath, args:[join(here,'kernels.mjs')]},
   ];
+  const functional = {};
+  if (opt.functional) {
+    const hs = binary('hsbench'), cl = binary('clbench');
+    const ghc = process.env.GHC || 'ghc', sbcl = process.env.SBCL || 'sbcl';
+    const ghcFlags = ['-O2','-Wall'];
+    functional.ghc = command(ghc, ['--numeric-version']);
+    functional.ghcFlags = ghcFlags;
+    functional.sbcl = command(sbcl, ['--version']);
+    created.push(join(temp,'Main.hi'),join(temp,'Main.o'));
+    command(ghc,[...ghcFlags,'-outputdir',temp,'-o',hs,join(here,'Kernels.hs')]);
+    // Save a compiled executable. Never reload the source during timing.
+    command(sbcl,['--noinform','--no-sysinit','--no-userinit','--non-interactive',
+      '--load',join(here,'kernels.lisp'),'--eval',
+      "(sb-ext:save-lisp-and-die (sb-ext:posix-getenv \"SOLI_CL_OUTPUT\") :toplevel #'main :executable t)"],
+      '', {...process.env,SOLI_CL_OUTPUT:cl});
+    engines.push({name:'Haskell',file:hs,args:[],stream:true},
+                 {name:'SBCL',file:cl,args:[],stream:true});
+  }
   if (opt.baseline) engines.push({name:'Soli old',file:resolve(opt.baseline),args:['run',source],sol:true});
 
   const report = {
@@ -161,6 +184,7 @@ try {
     cpu: cpus()[0]?.model, os: [process.platform,release(),process.arch].join(' '),
     go: command('go',['version']), clang: command('clang',['--version']).split(/\r?\n/)[0],
     cflags: flags, node: process.version, soli: command(soli,['version']),
+    ...functional,
     sha256: Object.fromEntries(engines.map(e => [e.name,hash(e.file)])),
     tasks: [],
   };
@@ -174,6 +198,7 @@ try {
     const results = [];
     for (const engine of engines) {
       if (engine.sumOnly && name !== 'sum') continue;
+      if (name === 'nats' && !engine.stream && !engine.sol) continue;
       const {times:residentMs,stats} = await resident(engine,samples);
       const processMs = [];
       for (const sample of samples.slice(warmup)) {
