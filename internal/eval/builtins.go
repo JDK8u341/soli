@@ -44,10 +44,12 @@ func newBuiltins() map[string]*BuiltinDef {
 		"is":       builtinIs(),
 
 		// Built-in primitive modules (`list` and `str` primitives merge onto stdlib defs)
-		"bytes": builtinBytesModule(),
-		"tuple": builtinTupleModule(),
-		"float": builtinFloatModule(),
-		"int":   builtinIntModule(),
+		"bytes":  builtinBytesModule(),
+		"tuple":  builtinTupleModule(),
+		"float":  builtinFloatModule(),
+		"int":    builtinIntModule(),
+		"bits":   builtinBitsModule(),
+		"iarray": builtinIArrayModule(),
 
 		// Collections & HOFs
 		"concat":     builtinConcat(),
@@ -395,6 +397,8 @@ func builtinLen() *BuiltinDef {
 		case StrVal:
 			return boxInt(int64(utf8.RuneCountInString(x.V))), nil
 		case *BytesVal:
+			return boxInt(int64(x.Len())), nil
+		case *IArrayVal:
 			return boxInt(int64(x.Len())), nil
 		default:
 			return nil, fmt.Errorf("len: unsupported type %s", v.TypeName())

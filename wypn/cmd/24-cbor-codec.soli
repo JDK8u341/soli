@@ -1,0 +1,106 @@
+// WYPN #24: cbor-codec — RFC 8949 CBOR Binary Codec & IEEE-754 Float16/32/64
+// 4-keyword Pure Soli + Dialogue I/O.
+
+import "../lib/binx.soli"
+import "../lib/jsonx.soli"
+import "../lib/cborx.soli"
+
+def cbor_codec_app {
+    def parse_flags(mode, allow_canon, args, i, n, use_hex, canon, file) {
+        using list.get(args, i): -> a
+        i >= n ? result.ok((mode, use_hex, canon, file)) :
+        a == "--hex" ? parse_flags(mode, allow_canon, args, i + 1, n, true, canon, file): :
+        a == "--canonical" && allow_canon ? parse_flags(mode, allow_canon, args, i + 1, n, use_hex, true, file): :
+        str.starts_with(a, "-"): && a != "-" ? result.err("unknown flag '{a}'") :
+        !is_nil(file): ? result.err("too many positional arguments") :
+        parse_flags(mode, allow_canon, args, i + 1, n, use_hex, canon, a):
+    }
+
+    def parse_cli(args) {
+        using list.len(args): -> n
+        using list.get(args, 0): -> sub
+        n == 0 ? result.err("usage: cbor-codec <decode|encode|from-json|to-json> [--hex] [--canonical] [FILE]") :
+        sub == "decode" ? parse_flags(1, false, args, 1, n, false, false, nil): :
+        sub == "encode" ? parse_flags(2, true, args, 1, n, false, false, nil): :
+        sub == "from-json" ? parse_flags(3, false, args, 1, n, false, false, nil): :
+        sub == "to-json" ? parse_flags(4, false, args, 1, n, false, false, nil): :
+        result.err("unknown subcommand '{sub}'")
+    }
+
+    def read_all_fd(fd, acc, then) {
+        def on_chunk(chunk) {
+            bytes.is_empty(chunk):
+                ? host.close_if_open(fd, then(acc):):
+                : read_all_fd(fd, bytes.concat(acc, chunk):, then):
+        }
+        host.read_source(fd, 65536, on_chunk):
+    }
+
+    def run_decode(raw, use_hex) {
+        using use_hex ? binx.hex_decode(raw, true): : result.ok(raw) -> br
+        using cborx.decode_root(br.value): -> dr
+        !is(br, result.ok): ? host.fail(1, "cbor-codec: invalid hex input: {br.error}\n"): :
+        !is(dr, result.ok): ? host.fail(1, "cbor-codec: {dr.error}\n"): :
+        host.write_stdout(bytes.push_byte(cborx.to_tagged_json(dr.value):, 0x0A):, host.done())
+    }
+
+    def run_encode(raw, use_hex, canon) {
+        using cborx.encode_tagged_bytes(raw, canon): -> er
+        !is(er, result.ok): ? host.fail(1, "cbor-codec: {er.error}\n"): :
+        use_hex
+            ? host.write_stdout(bytes.push_byte(binx.hex_encode_lower(er.value):, 0x0A):, host.done())
+            : host.write_stdout(er.value, host.done())
+    }
+
+    def run_from_json(raw, use_hex) {
+        using jsonx.parse(raw, 1024): -> jr
+        using cborx.from_plain_json(jr.value): -> ir
+        using cborx.encode_item(ir.value, true): -> er
+        !is(jr, result.ok): ? host.fail(1, "cbor-codec: invalid JSON input: {jr.error}\n"): :
+        !is(ir, result.ok): ? host.fail(1, "cbor-codec: {ir.error}\n"): :
+        !is(er, result.ok): ? host.fail(1, "cbor-codec: {er.error}\n"): :
+        use_hex
+            ? host.write_stdout(bytes.push_byte(binx.hex_encode_lower(er.value):, 0x0A):, host.done())
+            : host.write_stdout(er.value, host.done())
+    }
+
+    def run_to_json(raw, use_hex) {
+        using use_hex ? binx.hex_decode(raw, true): : result.ok(raw) -> br
+        using cborx.decode_root(br.value): -> dr
+        using cborx.to_plain_json(dr.value): -> jr
+        !is(br, result.ok): ? host.fail(1, "cbor-codec: invalid hex input: {br.error}\n"): :
+        !is(dr, result.ok): ? host.fail(1, "cbor-codec: {dr.error}\n"): :
+        !is(jr, result.ok): ? host.fail(1, "cbor-codec: {jr.error}\n"): :
+        host.write_stdout(bytes.push_byte(jr.value, 0x0A):, host.done())
+    }
+
+    def dispatch(cmd, raw) {
+        using tuple.get(cmd, 0): -> mode
+        using tuple.get(cmd, 1): -> use_hex
+        using tuple.get(cmd, 2): -> canon
+        mode == 1 ? run_decode(raw, use_hex): :
+        mode == 2 ? run_encode(raw, use_hex, canon): :
+        mode == 3 ? run_from_json(raw, use_hex): :
+        run_to_json(raw, use_hex):
+    }
+
+    def main {
+        def on_args(args) {
+            using parse_cli(args): -> parsed
+            using parsed.value -> cmd
+            using tuple.get(cmd, 3): -> file
+            def on_input(raw) { dispatch(cmd, raw): }
+            def on_open(res) {
+                !is(res, result.ok):
+                    ? host.fail(1, "cbor-codec: cannot open '{file}': {res.error}\n"):
+                    : read_all_fd(res.value, bytes.empty:, on_input):
+            }
+            !is(parsed, result.ok): ? host.fail(2, "cbor-codec: {parsed.error}\n"): :
+            is_nil(file): || file == "-" ? read_all_fd(nil, bytes.empty:, on_input): :
+            host.open_read(file, on_open)
+        }
+        host.args(on_args)
+    }
+}
+
+entry cbor_codec_app.main:

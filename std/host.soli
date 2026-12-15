@@ -25,6 +25,8 @@ def host {
     def rename_file(old_path, new_path, then)
     def remove_file(path, then)
     def file_exists(path, then)
+    def file_size(path, then)
+    def mkdir_all(path, then)
 
     def done_val(v) { done(v) }
 
@@ -35,7 +37,7 @@ def host {
             is(v, open_read): || is(v, open_write): || is(v, read_fd): || is(v, write_fd): ||
             is(v, flush_fd): || is(v, close_fd): ||
             is(v, read_file): || is(v, write_file): || is(v, rename_file): || is(v, remove_file): ||
-            is(v, file_exists):)
+            is(v, file_exists): || is(v, file_size): || is(v, mkdir_all):)
     }
 
     def read_source(fd, n, then) {

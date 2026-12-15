@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/JDK8u341/soli/internal/ast"
+	"github.com/JDK8u341/soli/internal/token"
 )
 
 const (
@@ -214,9 +215,10 @@ type slotCandidate struct {
 }
 
 type compiledDef struct {
-	memo   memoProfile
-	Decl   *ast.DefDecl
-	Output ast.Expr
+	qualifiedName string // lexical path, independent of runtime activations
+	memo          memoProfile
+	Decl          *ast.DefDecl
+	Output        ast.Expr
 
 	NestedDefs      map[string]*compiledDef
 	BuiltinNested   map[string]*BuiltinDef
@@ -235,16 +237,19 @@ type compiledDef struct {
 	CondCount       int
 	OutputIR        fastExpr
 
-	RuleExprIRs   []fastExpr
-	FastSlotIR    []fastExpr
-	CondExprIRs   map[int]fastExpr
-	SingletonRef  *DefRefVal
-	SingletonNode *NodeInstance
+	RuleExprIRs    []fastExpr
+	FastSlotIR     []fastExpr
+	CondExprIRs    map[int]fastExpr
+	SingletonRef   *DefRefVal
+	SingletonNode  *NodeInstance
+	vm             *vmFunc
+	vmRejectReason string
 }
 
-func compileDef(d *ast.DefDecl) *compiledDef {
+func compileDef(d *ast.DefDecl, qualifiedName string) *compiledDef {
 	cd := &compiledDef{
-		Decl: d,
+		qualifiedName: qualifiedName,
+		Decl:          d,
 
 		NestedDefs:    make(map[string]*compiledDef),
 		Params:        d.Params,
@@ -269,7 +274,7 @@ func compileDef(d *ast.DefDecl) *compiledDef {
 		}
 	}
 	for _, child := range d.Members {
-		cd.NestedDefs[child.Name] = compileDef(child)
+		cd.NestedDefs[child.Name] = compileDef(child, qualifiedName+"."+child.Name)
 	}
 	cd.Output = d.Result
 	cd.IsDataDef = cd.Output == nil && len(cd.NestedDefs) == 0
@@ -572,7 +577,7 @@ func intEqualFloat(i int64, f float64) bool {
 
 func intCompareFloat(i int64, f float64) (int, error) {
 	if math.IsNaN(f) {
-		return 0, fmt.Errorf("cannot compare NaN")
+		return 0, newRuntimeErr(ErrCompare, token.Pos{}, "cannot compare NaN")
 	}
 	if math.IsInf(f, 1) {
 		return -1, nil
@@ -632,7 +637,7 @@ func Compare(a, b Value) (int, error) {
 			return -c, err
 		case FloatVal:
 			if math.IsNaN(av.V) || math.IsNaN(bv.V) {
-				return 0, fmt.Errorf("cannot compare NaN")
+				return 0, newRuntimeErr(ErrCompare, token.Pos{}, "cannot compare NaN")
 			}
 			if av.V < bv.V {
 				return -1, nil
@@ -669,7 +674,7 @@ func Compare(a, b Value) (int, error) {
 			return compareSlice(av.Elems, bv.Elems)
 		}
 	}
-	return 0, fmt.Errorf("cannot compare %s and %s", a.TypeName(), b.TypeName())
+	return 0, newRuntimeErr(ErrCompare, token.Pos{}, "cannot compare %s and %s", a.TypeName(), b.TypeName())
 }
 
 func compareSlice(a, b []Value) (int, error) {

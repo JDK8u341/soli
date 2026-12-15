@@ -1,0 +1,401 @@
+// WYPN #25: tar-arch — POSIX.1-1988 USTAR Archive Codec & Zip-Slip Verifier
+// 4-keyword Pure Soli + Dialogue I/O, O(1) RAM streaming.
+
+import "../lib/coreio.soli"
+import "../lib/jsonx.soli"
+import "../lib/tarx.soli"
+
+def tar_arch_app {
+    // --- CLI parsing ---
+    def parse_create(args, i, n, out_p, mtime, files) {
+        using list.get(args, i): -> a
+        i >= n ? (
+            is_nil(out_p): ? result.err("create: missing required --output") :
+            list.len(files): == 0 ? result.err("create: requires at least one input file") :
+            result.ok((1, out_p, mtime, files))
+        ) :
+        a == "--output" ? (
+            i + 1 >= n ? result.err("create: --output requires path") :
+            parse_create(args, i + 2, n, list.get(args, i + 1):, mtime, files):
+        ) :
+        a == "--mtime" ? (
+            i + 1 >= n ? result.err("create: --mtime requires epoch seconds") :
+            coreio.parse_uint_ascii(list.get(args, i + 1):): < 0 ? result.err("create: --mtime must be non-negative integer") :
+            parse_create(args, i + 2, n, out_p, coreio.parse_uint_ascii(list.get(args, i + 1):):, files):
+        ) :
+        str.starts_with(a, "-"): ? result.err("create: unknown flag '{a}'") :
+        parse_create(args, i + 1, n, out_p, mtime, list.push(files, a):):
+    }
+
+    def parse_single_arch(sub, mode, args, i, n, arch) {
+        using list.get(args, i): -> a
+        i >= n ? (
+            is_nil(arch): ? result.err("{sub}: missing archive path") : result.ok((mode, arch))
+        ) :
+        str.starts_with(a, "-"): && a != "-" ? result.err("{sub}: unknown flag '{a}'") :
+        !is_nil(arch): ? result.err("{sub}: too many arguments") :
+        parse_single_arch(sub, mode, args, i + 1, n, a):
+    }
+
+    def parse_extract(args, i, n, dest, arch) {
+        using list.get(args, i): -> a
+        i >= n ? (
+            is_nil(dest): ? result.err("extract: missing required --dest") :
+            is_nil(arch): ? result.err("extract: missing archive path") :
+            result.ok((4, dest, arch))
+        ) :
+        a == "--dest" ? (
+            i + 1 >= n ? result.err("extract: --dest requires directory") :
+            parse_extract(args, i + 2, n, list.get(args, i + 1):, arch):
+        ) :
+        str.starts_with(a, "-"): && a != "-" ? result.err("extract: unknown flag '{a}'") :
+        !is_nil(arch): ? result.err("extract: too many arguments") :
+        parse_extract(args, i + 1, n, dest, a):
+    }
+
+    def parse_extract_one(args, i, n, target, arch) {
+        using list.get(args, i): -> a
+        i >= n ? (
+            is_nil(target): ? result.err("extract-one: missing required --path") :
+            is_nil(arch): ? result.err("extract-one: missing archive path") :
+            result.ok((5, target, arch))
+        ) :
+        a == "--path" ? (
+            i + 1 >= n ? result.err("extract-one: --path requires POSIX path") :
+            parse_extract_one(args, i + 2, n, list.get(args, i + 1):, arch):
+        ) :
+        str.starts_with(a, "-"): && a != "-" ? result.err("extract-one: unknown flag '{a}'") :
+        !is_nil(arch): ? result.err("extract-one: too many arguments") :
+        parse_extract_one(args, i + 1, n, target, a):
+    }
+
+    def parse_cli(args) {
+        using list.len(args): -> n
+        using list.get(args, 0): -> sub
+        n == 0 ? result.err("usage: tar-arch <create|list|verify|extract|extract-one> ...") :
+        sub == "create" ? parse_create(args, 1, n, nil, 0, []): :
+        sub == "list" ? parse_single_arch("list", 2, args, 1, n, nil): :
+        sub == "verify" ? parse_single_arch("verify", 3, args, 1, n, nil): :
+        sub == "extract" ? parse_extract(args, 1, n, nil, nil): :
+        sub == "extract-one" ? parse_extract_one(args, 1, n, nil, nil): :
+        result.err("unknown subcommand '{sub}'")
+    }
+
+    // --- Create (deterministic lexicographic sort + streaming copy) ---
+    def norm_all_paths(files, i, n, acc) {
+        using tarx.normalize_create_path(list.get(files, i):): -> nr
+        i >= n ? result.ok(acc) :
+        !is(nr, result.ok): ? nr :
+        norm_all_paths(files, i + 1, n, list.push(acc, (nr.value, list.get(files, i):)):):
+    }
+
+    def pair_key(p) { tuple.first(p): }
+
+    def copy_file_to_tar(in_fd, out_fd, rem, pad_n, on_done) {
+        def on_chunk(chunk) {
+            using bytes.len(chunk): -> cn
+            def on_wrote(wres) {
+                !is(wres, result.ok):
+                    ? host.close_fd(in_fd, host.close_fd(out_fd, host.fail(1, "tar-arch: write error: {wres.error}\n"):))
+                    : copy_file_to_tar(in_fd, out_fd, rem - cn, pad_n, on_done):
+            }
+            def on_pad(pres) {
+                !is(pres, result.ok):
+                    ? host.close_fd(in_fd, host.close_fd(out_fd, host.fail(1, "tar-arch: write pad error: {pres.error}\n"):))
+                    : host.close_fd(in_fd, on_done():)
+            }
+            cn == 0 ? (
+                rem != 0
+                    ? host.close_fd(in_fd, host.close_fd(out_fd, host.fail(1, "tar-arch: file size changed during read\n"):))
+                    : (pad_n == 0
+                        ? host.close_fd(in_fd, on_done():)
+                        : host.write_fd(out_fd, bytes.repeat(0, pad_n):, on_pad))
+            ) :
+            cn > rem ? host.close_fd(in_fd, host.close_fd(out_fd, host.fail(1, "tar-arch: file grew during read\n"):)) :
+            host.write_fd(out_fd, chunk, on_wrote)
+        }
+        host.read_fd(in_fd, 65536, on_chunk)
+    }
+
+    def write_tar_entries(entries, i, n, out_fd, mtime) {
+        using list.get(entries, i): -> pair
+        using tuple.first(pair): -> arch_path
+        using tuple.second(pair): -> disk_path
+        def after_eof(wres) {
+            !is(wres, result.ok):
+                ? host.close_fd(out_fd, host.fail(1, "tar-arch: write EOF error: {wres.error}\n"):)
+                : host.close_fd(out_fd, host.done())
+        }
+        def on_size(sres) {
+            using sres.value -> fsize
+            using tarx.build_header(arch_path, fsize, mtime): -> hres
+            using (512 - (fsize & 511)) & 511 -> pad_n
+            def next_entry() { write_tar_entries(entries, i + 1, n, out_fd, mtime): }
+            def on_hdr_wrote(hwres) {
+                def on_in_open(ores) {
+                    !is(ores, result.ok):
+                        ? host.close_fd(out_fd, host.fail(1, "tar-arch: cannot open '{disk_path}': {ores.error}\n"):)
+                        : copy_file_to_tar(ores.value, out_fd, fsize, pad_n, next_entry):
+                }
+                !is(hwres, result.ok):
+                    ? host.close_fd(out_fd, host.fail(1, "tar-arch: write header error: {hwres.error}\n"):)
+                    : (fsize == 0 ? next_entry(): : host.open_read(disk_path, on_in_open))
+            }
+            !is(sres, result.ok):
+                ? host.close_fd(out_fd, host.fail(1, "tar-arch: stat '{disk_path}': {sres.error}\n"):)
+                : !is(hres, result.ok):
+                ? host.close_fd(out_fd, host.fail(1, "tar-arch: {hres.error}\n"):)
+                : host.write_fd(out_fd, hres.value, on_hdr_wrote)
+        }
+        i >= n ? host.write_fd(out_fd, tarx.eof_blocks:, after_eof) :
+        host.file_size(disk_path, on_size)
+    }
+
+    def run_create(out_p, mtime, files) {
+        using norm_all_paths(files, 0, list.len(files):, []): -> nres
+        using sort_by(nres.value, pair_key): -> sorted
+        def on_open_out(ores) {
+            !is(ores, result.ok):
+                ? host.fail(1, "tar-arch: cannot create '{out_p}': {ores.error}\n"):
+                : write_tar_entries(sorted, 0, list.len(sorted):, ores.value, mtime):
+        }
+        !is(nres, result.ok):
+            ? host.fail(1, "tar-arch: {nres.error}\n"):
+            : host.open_write(out_p, on_open_out)
+    }
+
+    // --- Streaming reader for list (mode 2), verify (mode 3), extract-one (mode 5) ---
+    // State: (phase, rem_payload, rem_pad, zero_blocks, entries_count, total_bytes, list_json_acc, found_one, cur_match)
+    // phase: 0 = expecting header, 1 = consuming payload, 2 = consuming padding, 3 = done (saw 2 zero blocks)
+    def format_list_item(hdr, is_first) {
+        using tuple.get(hdr, 0): -> path_s
+        using tuple.get(hdr, 1): -> type_s
+        using tuple.get(hdr, 2): -> sz
+        using tuple.get(hdr, 3): -> mode_s
+        using tuple.get(hdr, 4): -> mtime
+        using tuple.get(hdr, 5): -> link_s
+        using is_first ? "" : "," -> sep
+        using type_s == "symlink" || type_s == "hardlink"
+            ? bytes.concat(",\"linkname\":", jsonx.encode_string(link_s):):
+            : bytes.empty: -> link_part
+        bytes.concat(
+            sep, "\{\"path\":", jsonx.encode_string(path_s):,
+            ",\"type\":", jsonx.encode_string(type_s):,
+            ",\"size\":", to_str(sz):,
+            ",\"mode\":", jsonx.encode_string(mode_s):,
+            ",\"mtime\":", to_str(mtime):,
+            link_part, "}"
+        ):
+    }
+
+    def process_stream_buf(buf, pos, bn, mode, target, phase, rem_pay, rem_pad, zblks, cnt, tot, acc, found, matching, out_chunk) {
+        using bn - pos -> avail
+        using avail < rem_pay ? avail : rem_pay -> take_pay
+        using matching ? bytes.concat(out_chunk, bytes.slice(buf, pos, pos + take_pay):): : out_chunk -> out_pay
+        using rem_pay - take_pay -> nrp
+        using avail < rem_pad ? avail : rem_pad -> take_pad
+        using rem_pad - take_pad -> npad
+        phase == 3 ? result.ok((buf, bn, 3, 0, 0, zblks, cnt, tot, acc, found, false, out_chunk)) :
+        phase == 1 ? (
+            avail == 0 ? result.ok((bytes.empty:, 0, 1, rem_pay, rem_pad, zblks, cnt, tot, acc, found, matching, out_chunk)) :
+            nrp == 0
+                ? process_stream_buf(buf, pos + take_pay, bn, mode, target, rem_pad > 0 ? 2 : 0, 0, rem_pad, zblks, cnt, tot, acc, found, false, out_pay):
+                : process_stream_buf(buf, pos + take_pay, bn, mode, target, 1, nrp, rem_pad, zblks, cnt, tot, acc, found, matching, out_pay):
+        ) :
+        phase == 2 ? (
+            avail == 0 ? result.ok((bytes.empty:, 0, 2, 0, rem_pad, zblks, cnt, tot, acc, found, false, out_chunk)) :
+            process_stream_buf(buf, pos + take_pad, bn, mode, target, npad == 0 ? 0 : 2, 0, npad, zblks, cnt, tot, acc, found, false, out_chunk):
+        ) :
+        // phase == 0: header
+        avail < 512 ? result.ok((pos == 0 ? buf : bytes.slice(buf, pos, bn):, avail, 0, 0, 0, zblks, cnt, tot, acc, found, false, out_chunk)) :
+        tarx.is_zero_block(buf, pos): ? (
+            zblks + 1 >= 2
+                ? result.ok((bytes.empty:, 0, 3, 0, 0, 2, cnt, tot, acc, found, false, out_chunk))
+                : process_stream_buf(buf, pos + 512, bn, mode, target, 0, 0, 0, zblks + 1, cnt, tot, acc, found, false, out_chunk):
+        ) :
+        process_header_step(buf, pos, bn, mode, target, cnt, tot, acc, found, out_chunk):
+    }
+
+    def process_header_step(buf, pos, bn, mode, target, cnt, tot, acc, found, out_chunk) {
+        using tarx.parse_header(buf, pos): -> hres
+        using hres.value -> hdr
+        using tuple.get(hdr, 0): -> path_s
+        using tuple.get(hdr, 1): -> type_s
+        using tuple.get(hdr, 2): -> sz
+        using tuple.get(hdr, 5): -> link_s
+        using tarx.validate_entry_safety(path_s, type_s, link_s): -> sres
+        using (512 - (sz & 511)) & 511 -> pad_n
+        using mode == 2 ? bytes.concat(acc, format_list_item(hdr, cnt == 0):): : acc -> acc2
+        using mode == 5 && !found && path_s == target && type_s == "file" -> is_match
+        using found || is_match -> found2
+        !is(hres, result.ok): ? hres :
+        (mode == 3 || mode == 5) && !is(sres, result.ok): ? sres :
+        sz == 0
+            ? process_stream_buf(buf, pos + 512, bn, mode, target, 0, 0, 0, 0, cnt + 1, tot, acc2, found2, false, out_chunk):
+            : process_stream_buf(buf, pos + 512, bn, mode, target, 1, sz, pad_n, 0, cnt + 1, tot + sz, acc2, found2, is_match, out_chunk):
+    }
+
+    def stream_read_arch(fd, mode, target, carry, phase, rem_pay, rem_pad, zblks, cnt, tot, acc, found, matching) {
+        def on_chunk(chunk) {
+            using bytes.is_empty(chunk): -> eof
+            using bytes.is_empty(carry): ? chunk : bytes.concat(carry, chunk): -> buf
+            using bytes.len(buf): -> bn
+            using process_stream_buf(buf, 0, bn, mode, target, phase, rem_pay, rem_pad, zblks, cnt, tot, acc, found, matching, bytes.empty:): -> pr
+            using pr.value -> st
+            using tuple.get(st, 11): -> out_c
+            using stream_read_arch(
+                fd, mode, target,
+                tuple.get(st, 0):, tuple.get(st, 2):, tuple.get(st, 3):, tuple.get(st, 4):,
+                tuple.get(st, 5):, tuple.get(st, 6):, tuple.get(st, 7):, tuple.get(st, 8):,
+                tuple.get(st, 9):, tuple.get(st, 10):
+            ) -> next_step
+            eof ? (
+                phase == 1 || phase == 2 ? host.close_if_open(fd, host.fail(1, "tar-arch: truncated tar entry payload/padding\n"):): :
+                !bytes.is_empty(carry): ? host.close_if_open(fd, host.fail(1, "tar-arch: truncated tar header\n"):): :
+                mode == 2 ? host.write_stdout(bytes.concat("[", acc, "]\n"):, host.close_if_open(fd, host.done()):) :
+                mode == 3 ? host.write_stdout("OK entries={cnt} bytes={tot}\n", host.close_if_open(fd, host.done()):) :
+                !found ? host.close_if_open(fd, host.fail(1, "tar-arch: entry '{target}' not found\n"):): :
+                host.close_if_open(fd, host.done()):
+            ) :
+            !is(pr, result.ok): ? host.close_if_open(fd, host.fail(1, "tar-arch: {pr.error}\n"):): :
+            bytes.is_empty(out_c): ? next_step: :
+            host.write_stdout(out_c, next_step:)
+        }
+        host.read_source(fd, 65536, on_chunk):
+    }
+
+    // --- Streaming extract --dest <DIR> (O(1) RAM, strict Zip-Slip check before any write) ---
+    def strip_trailing_slash(p) {
+        str.ends_with(p, "/"): && str.len(p): > 1 ? strip_trailing_slash(str.slice(p, 0, str.len(p): - 1):): : p
+    }
+
+    def join_dest(dest, rel) {
+        using strip_trailing_slash(dest): -> d
+        rel == "" ? d : "{d}/{rel}"
+    }
+
+    def stream_extract(fd, dest, carry, phase, rem_pay, rem_pad, zblks, out_fd) {
+        def fail_extract(msg) {
+            host.close_if_open(out_fd, host.close_if_open(fd, host.fail(1, "tar-arch: {msg}\n"):):):
+        }
+        def step_buf(buf, pos, bn, ph, rp, rpad, zb, ofd) {
+            using bn - pos -> avail
+            using avail < rp ? avail : rp -> take_pay
+            using bytes.slice(buf, pos, pos + take_pay): -> piece
+            using rp - take_pay -> nrp
+            using avail < rpad ? avail : rpad -> take_pad
+            using rpad - take_pad -> npad
+            def after_write(wres) {
+                !is(wres, result.ok): ? fail_extract("write error: {wres.error}"): :
+                nrp == 0
+                    ? host.close_if_open(ofd, step_buf(buf, pos + take_pay, bn, rpad > 0 ? 2 : 0, 0, rpad, zb, nil):):
+                    : step_buf(buf, pos + take_pay, bn, 1, nrp, rpad, zb, ofd):
+            }
+            ph == 3 ? host.close_if_open(ofd, host.close_if_open(fd, host.done()):): :
+            ph == 1 ? (
+                avail == 0 ? stream_extract(fd, dest, bytes.empty:, 1, rp, rpad, zb, ofd): :
+                is_nil(ofd):
+                    ? step_buf(buf, pos + take_pay, bn, nrp == 0 ? (rpad > 0 ? 2 : 0) : 1, nrp, rpad, zb, nil):
+                    : host.write_fd(ofd, piece, after_write)
+            ) :
+            ph == 2 ? (
+                avail == 0 ? stream_extract(fd, dest, bytes.empty:, 2, 0, rpad, zb, nil): :
+                step_buf(buf, pos + take_pad, bn, npad == 0 ? 0 : 2, 0, npad, zb, nil):
+            ) :
+            // ph == 0: header
+            avail < 512 ? stream_extract(fd, dest, pos == 0 ? buf : bytes.slice(buf, pos, bn):, 0, 0, 0, zb, nil): :
+            tarx.is_zero_block(buf, pos): ? (
+                zb + 1 >= 2
+                    ? host.close_if_open(fd, host.done()):
+                    : step_buf(buf, pos + 512, bn, 0, 0, 0, zb + 1, nil):
+            ) :
+            handle_extract_header(buf, pos, bn):
+        }
+        def handle_extract_header(buf, pos, bn) {
+            using tarx.parse_header(buf, pos): -> hres
+            using hres.value -> hdr
+            using tuple.get(hdr, 0): -> path_s
+            using tuple.get(hdr, 1): -> type_s
+            using tuple.get(hdr, 2): -> sz
+            using tuple.get(hdr, 5): -> link_s
+            using tarx.validate_entry_safety(path_s, type_s, link_s): -> sres
+            using (512 - (sz & 511)) & 511 -> pad_n
+            using join_dest(dest, path_s): -> full_dst
+            using join_dest(dest, tarx.dirname_posix(path_s):): -> parent_dst
+            def after_mkdir_dir(mres) {
+                !is(mres, result.ok): ? fail_extract("mkdir '{full_dst}': {mres.error}"): :
+                step_buf(buf, pos + 512, bn, sz > 0 ? 1 : 0, sz, pad_n, 0, nil):
+            }
+            def after_mkdir_parent(mres) {
+                def on_open_file(ores) {
+                    !is(ores, result.ok): ? fail_extract("create '{full_dst}': {ores.error}"): :
+                    sz == 0
+                        ? host.close_fd(ores.value, step_buf(buf, pos + 512, bn, 0, 0, 0, 0, nil):)
+                        : step_buf(buf, pos + 512, bn, 1, sz, pad_n, 0, ores.value):
+                }
+                !is(mres, result.ok): ? fail_extract("mkdir '{parent_dst}': {mres.error}"): :
+                host.open_write(full_dst, on_open_file)
+            }
+            !is(hres, result.ok): ? fail_extract(hres.error): :
+            !is(sres, result.ok): ? fail_extract(sres.error): :
+            type_s == "dir" ? host.mkdir_all(full_dst, after_mkdir_dir) :
+            type_s == "file" ? host.mkdir_all(parent_dst, after_mkdir_parent) :
+            step_buf(buf, pos + 512, bn, sz > 0 ? 1 : 0, sz, pad_n, 0, nil):
+        }
+        def on_chunk(chunk) {
+            using bytes.is_empty(chunk): -> eof
+            using bytes.is_empty(carry): ? chunk : bytes.concat(carry, chunk): -> buf
+            eof ? (
+                phase == 1 || phase == 2 ? fail_extract("truncated tar payload/padding"): :
+                !bytes.is_empty(carry): ? fail_extract("truncated tar header"): :
+                host.close_if_open(out_fd, host.close_if_open(fd, host.done()):):
+            ) :
+            step_buf(buf, 0, bytes.len(buf):, phase, rem_pay, rem_pad, zblks, out_fd):
+        }
+        host.read_source(fd, 65536, on_chunk):
+    }
+
+    def open_arch_and(arch, on_fd) {
+        def on_open(res) {
+            !is(res, result.ok):
+                ? host.fail(1, "tar-arch: cannot open '{arch}': {res.error}\n"):
+                : on_fd(res.value):
+        }
+        arch == "-" ? on_fd(nil): : host.open_read(arch, on_open)
+    }
+
+    def run_stream_mode(mode, target, arch) {
+        def start(fd) {
+            stream_read_arch(fd, mode, target, bytes.empty:, 0, 0, 0, 0, 0, 0, bytes.empty:, false, false):
+        }
+        open_arch_and(arch, start):
+    }
+
+    def run_extract(dest, arch) {
+        def after_root_dir(mres) {
+            def start(fd) { stream_extract(fd, dest, bytes.empty:, 0, 0, 0, 0, nil): }
+            !is(mres, result.ok):
+                ? host.fail(1, "tar-arch: cannot create dest '{dest}': {mres.error}\n"):
+                : open_arch_and(arch, start):
+        }
+        host.mkdir_all(dest, after_root_dir)
+    }
+
+    def main {
+        def on_args(args) {
+            using parse_cli(args): -> parsed
+            using parsed.value -> cmd
+            using tuple.get(cmd, 0): -> mode
+            !is(parsed, result.ok):
+                ? host.fail(2, "tar-arch: {parsed.error}\n"):
+                : mode == 1 ? run_create(tuple.get(cmd, 1):, tuple.get(cmd, 2):, tuple.get(cmd, 3):): :
+                mode == 2 ? run_stream_mode(2, "", tuple.get(cmd, 1):): :
+                mode == 3 ? run_stream_mode(3, "", tuple.get(cmd, 1):): :
+                mode == 4 ? run_extract(tuple.get(cmd, 1):, tuple.get(cmd, 2):): :
+                run_stream_mode(5, tuple.get(cmd, 1):, tuple.get(cmd, 2):):
+        }
+        host.args(on_args)
+    }
+}
+
+entry tar_arch_app.main:

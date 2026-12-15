@@ -1,0 +1,472 @@
+// binx — Pure RFC 4648 Base16/32/64 streaming codec & canonical hexdump (#21).
+// All algorithms implemented in 4-keyword Pure Soli using unboxed iarray LUTs.
+
+def binx_tables {
+    def make_inv_loop(alpha, i, n, arr) {
+        i >= n ? arr :
+        make_inv_loop(alpha, i + 1, n, iarray.set(arr, bytes.get(alpha, i):, i):):
+    }
+
+    def make_inv(alpha_str) {
+        using bytes.from_str(alpha_str): -> bs
+        make_inv_loop(bs, 0, bytes.len(bs):, iarray.make(256, -1):):
+    }
+
+    def make_hex_inv_loop(i, arr) {
+        i >= 6 ? arr :
+        make_hex_inv_loop(
+            i + 1,
+            iarray.set(iarray.set(arr, 0x41 + i, 10 + i):, 0x61 + i, 10 + i):
+        ):
+    }
+
+    def make_hex_inv_digits(i, arr) {
+        i >= 10 ? make_hex_inv_loop(0, arr): :
+        make_hex_inv_digits(i + 1, iarray.set(arr, 0x30 + i, i):):
+    }
+
+    def hex_upper_arr { iarray.from_bytes("0123456789ABCDEF"): }
+    def hex_lower_arr { iarray.from_bytes("0123456789abcdef"): }
+    def b32_std_arr { iarray.from_bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"): }
+    def b32_hex_arr { iarray.from_bytes("0123456789ABCDEFGHIJKLMNOPQRSTUV"): }
+    def b64_std_arr { iarray.from_bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"): }
+    def b64_url_arr { iarray.from_bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"): }
+
+    def hex_inv { make_hex_inv_digits(0, iarray.make(256, -1):): }
+    def b32_std_inv { make_inv("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"): }
+    def b32_hex_inv { make_inv("0123456789ABCDEFGHIJKLMNOPQRSTUV"): }
+    def b64_std_inv { make_inv("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"): }
+    def b64_url_inv { make_inv("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"): }
+}
+
+def binx {
+    // --- Hex encoding & decoding ---
+    def hex_enc_loop(src, i, n, tab, out, o) {
+        using bytes.get(src, i): -> b
+        i >= n ? iarray.to_bytes(out, 0, o): :
+        hex_enc_loop(
+            src, i + 1, n, tab,
+            iarray.set(iarray.set(out, o, iarray.get(tab, b >>> 4):):, o + 1, iarray.get(tab, b & 15):):,
+            o + 2
+        ):
+    }
+
+    def hex_encode_upper(bs) {
+        using bytes.len(bs): -> n
+        n == 0 ? bytes.empty: : hex_enc_loop(bs, 0, n, binx_tables.hex_upper_arr:, iarray.make(n * 2, 0):, 0):
+    }
+
+    def hex_encode_lower(bs) {
+        using bytes.len(bs): -> n
+        n == 0 ? bytes.empty: : hex_enc_loop(bs, 0, n, binx_tables.hex_lower_arr:, iarray.make(n * 2, 0):, 0):
+    }
+
+    def hex_encode_str(bs) {
+        bytes.to_str(hex_encode_lower(bs):):
+    }
+
+    def hex_u32_lower(v) {
+        using binx_tables.hex_lower_arr: -> t
+        using iarray.make(8, 0): -> a0
+        using iarray.set(a0, 0, iarray.get(t, (v >>> 28) & 15):): -> a1
+        using iarray.set(a1, 1, iarray.get(t, (v >>> 24) & 15):): -> a2
+        using iarray.set(a2, 2, iarray.get(t, (v >>> 20) & 15):): -> a3
+        using iarray.set(a3, 3, iarray.get(t, (v >>> 16) & 15):): -> a4
+        using iarray.set(a4, 4, iarray.get(t, (v >>> 12) & 15):): -> a5
+        using iarray.set(a5, 5, iarray.get(t, (v >>> 8) & 15):): -> a6
+        using iarray.set(a6, 6, iarray.get(t, (v >>> 4) & 15):): -> a7
+        using iarray.set(a7, 7, iarray.get(t, v & 15):): -> a8
+        bytes.to_str(iarray.to_bytes(a8, 0, 8):):
+    }
+
+    def strip_ws_loop(src, i, n, out, o) {
+        using bytes.get(src, i): -> b
+        i >= n ? iarray.to_bytes(out, 0, o): :
+        b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D ? strip_ws_loop(src, i + 1, n, out, o): :
+        strip_ws_loop(src, i + 1, n, iarray.set(out, o, b):, o + 1):
+    }
+
+    def strip_ws(bs) {
+        using bytes.len(bs): -> n
+        n == 0 ? bytes.empty: :
+        bytes.index_of_any(bs, " \t\n\r", 0): < 0 ? bs :
+        strip_ws_loop(bs, 0, n, iarray.make(n, 0):, 0):
+    }
+
+    def hex_dec_loop(src, i, n, inv, out, o) {
+        using iarray.get(inv, bytes.get(src, i):): -> hi
+        using iarray.get(inv, bytes.get(src, i + 1):): -> lo
+        i >= n ? result.ok(iarray.to_bytes(out, 0, o):) :
+        hi < 0 || lo < 0 ? result.err("invalid hex character") :
+        hex_dec_loop(src, i + 2, n, inv, iarray.set(out, o, (hi << 4) | lo):, o + 1):
+    }
+
+    // Decode hex Bytes/Str; if ignore_ws is true, skip ASCII whitespace.
+    def hex_decode(raw, ignore_ws) {
+        using bytes.from_str(raw): -> b0
+        using ignore_ws ? strip_ws(b0): : b0 -> bs
+        using bytes.len(bs): -> n
+        n == 0 ? result.ok(bytes.empty:) :
+        (n & 1) != 0 ? result.err("odd-length hex input") :
+        hex_dec_loop(bs, 0, n, binx_tables.hex_inv:, iarray.make(n >>> 1, 0):, 0):
+    }
+
+    // --- Base64 / Base64URL encoding ---
+    def b64_enc_loop(src, i, limit, tab, out, o) {
+        using bytes.get(src, i): -> b0
+        using bytes.get(src, i + 1): -> b1
+        using bytes.get(src, i + 2): -> b2
+        using (b0 << 16) | (b1 << 8) | b2 -> w
+        using iarray.set(out, o, iarray.get(tab, w >>> 18):): -> o1
+        using iarray.set(o1, o + 1, iarray.get(tab, (w >>> 12) & 63):): -> o2
+        using iarray.set(o2, o + 2, iarray.get(tab, (w >>> 6) & 63):): -> o3
+        using iarray.set(o3, o + 3, iarray.get(tab, w & 63):): -> o4
+        i >= limit ? (out, o) :
+        b64_enc_loop(src, i + 3, limit, tab, o4, o + 4):
+    }
+
+    def b64_encode_chunk(src, is_url, no_pad, is_final) {
+        using bytes.len(src): -> n
+        using n - (n % 3) -> full
+        using is_url ? binx_tables.b64_url_arr: : binx_tables.b64_std_arr: -> tab
+        using n - full -> rem
+        using ((full / 3) * 4) + (is_final && rem > 0 ? (no_pad ? rem + 1 : 4) : 0) -> out_cap
+        using b64_enc_loop(src, 0, full, tab, iarray.make(out_cap, 0):, 0): -> res
+        using tuple.first(res): -> arr
+        using tuple.second(res): -> o
+        n == 0 ? bytes.empty: :
+        !is_final || rem == 0 ? iarray.to_bytes(arr, 0, o): :
+        rem == 1 ? (
+            b64_encode_tail1(bytes.get(src, full):, tab, arr, o, no_pad):
+        ) :
+        b64_encode_tail2(bytes.get(src, full):, bytes.get(src, full + 1):, tab, arr, o, no_pad):
+    }
+
+    def b64_encode_tail1(b0, tab, arr, o, no_pad) {
+        using iarray.set(arr, o, iarray.get(tab, b0 >>> 2):): -> a1
+        using iarray.set(a1, o + 1, iarray.get(tab, (b0 & 3) << 4):): -> a2
+        no_pad ? iarray.to_bytes(a2, 0, o + 2): :
+        iarray.to_bytes(iarray.set(iarray.set(a2, o + 2, 0x3D):, o + 3, 0x3D):, 0, o + 4):
+    }
+
+    def b64_encode_tail2(b0, b1, tab, arr, o, no_pad) {
+        using iarray.set(arr, o, iarray.get(tab, b0 >>> 2):): -> a1
+        using iarray.set(a1, o + 1, iarray.get(tab, ((b0 & 3) << 4) | (b1 >>> 4)):): -> a2
+        using iarray.set(a2, o + 2, iarray.get(tab, (b1 & 15) << 2):): -> a3
+        no_pad ? iarray.to_bytes(a3, 0, o + 3): :
+        iarray.to_bytes(iarray.set(a3, o + 3, 0x3D):, 0, o + 4):
+    }
+
+    def b64_encode(bs, is_url, no_pad) {
+        b64_encode_chunk(bs, is_url, no_pad, true):
+    }
+
+    // --- Base64 / Base64URL strict RFC 4648 §3.5 decoding ---
+    // Decodes all complete 4-char non-padded quanta up to `limit`, returning:
+    //   result.ok((bytes, hit_pad_flag)) or result.err(msg)
+    def b64_dec_full(src, i, limit, inv, out, o) {
+        using iarray.get(inv, bytes.get(src, i):): -> v0
+        using iarray.get(inv, bytes.get(src, i + 1):): -> v1
+        using iarray.get(inv, bytes.get(src, i + 2):): -> v2
+        using iarray.get(inv, bytes.get(src, i + 3):): -> v3
+        using (v0 << 18) | (v1 << 12) | (v2 << 6) | v3 -> w
+        using iarray.set(out, o, (w >>> 16) & 255): -> o1
+        using iarray.set(o1, o + 1, (w >>> 8) & 255): -> o2
+        using iarray.set(o2, o + 2, w & 255): -> o3
+        i >= limit ? result.ok((out, o)) :
+        v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0 ? result.err("invalid base64 character or mid-stream padding") :
+        b64_dec_full(src, i + 4, limit, inv, o3, o + 3):
+    }
+
+    def b64_dec_tail(src, off, rem, inv, no_pad, out, o) {
+        using bytes.get(src, off): -> c0
+        using bytes.get(src, off + 1): -> c1
+        using bytes.get(src, off + 2): -> c2
+        using bytes.get(src, off + 3): -> c3
+        using iarray.get(inv, c0): -> v0
+        using iarray.get(inv, c1): -> v1
+        using iarray.get(inv, c2): -> v2
+        using iarray.get(inv, c3): -> v3
+        rem == 0 ? result.ok(iarray.to_bytes(out, 0, o):) :
+        no_pad ? (
+            rem == 1 ? result.err("invalid unpadded base64 length (mod 4 == 1)") :
+            rem == 2 ? (
+                v0 < 0 || v1 < 0 ? result.err("invalid base64 character") :
+                (v1 & 0x0F) != 0 ? result.err("non-canonical trailing base64 pad bits") :
+                result.ok(iarray.to_bytes(iarray.set(out, o, (v0 << 2) | (v1 >>> 4)):, 0, o + 1):)
+            ) :
+            // rem == 3
+            v0 < 0 || v1 < 0 || v2 < 0 ? result.err("invalid base64 character") :
+            (v2 & 0x03) != 0 ? result.err("non-canonical trailing base64 pad bits") :
+            result.ok(iarray.to_bytes(iarray.set(iarray.set(out, o, (v0 << 2) | (v1 >>> 4)):, o + 1, ((v1 & 0x0F) << 4) | (v2 >>> 2)):, 0, o + 2):)
+        ) :
+        // Padded mode: rem MUST be 4 (we hold back final 4-char quantum at EOF)
+        rem != 4 ? result.err("base64 length must be a multiple of 4") :
+        c2 == 0x3D && c3 == 0x3D ? (
+            v0 < 0 || v1 < 0 ? result.err("invalid base64 character before padding") :
+            (v1 & 0x0F) != 0 ? result.err("non-canonical trailing base64 pad bits") :
+            result.ok(iarray.to_bytes(iarray.set(out, o, (v0 << 2) | (v1 >>> 4)):, 0, o + 1):)
+        ) :
+        c3 == 0x3D ? (
+            v0 < 0 || v1 < 0 || v2 < 0 ? result.err("invalid base64 character before padding") :
+            (v2 & 0x03) != 0 ? result.err("non-canonical trailing base64 pad bits") :
+            result.ok(iarray.to_bytes(iarray.set(iarray.set(out, o, (v0 << 2) | (v1 >>> 4)):, o + 1, ((v1 & 0x0F) << 4) | (v2 >>> 2)):, 0, o + 2):)
+        ) :
+        v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0 ? result.err("invalid base64 character") :
+        result.ok(iarray.to_bytes(
+            iarray.set(
+                iarray.set(
+                    iarray.set(out, o, (v0 << 2) | (v1 >>> 4)):,
+                    o + 1, ((v1 & 0x0F) << 4) | (v2 >>> 2)
+                ):,
+                o + 2, ((v2 & 3) << 6) | v3
+            ):,
+            0, o + 3
+        ):)
+    }
+
+    // Decode a complete chunk (if is_final == false, `src` length MUST be a multiple of 4 and contain no padding).
+    def b64_decode_chunk(src, is_url, no_pad, is_final) {
+        using bytes.len(src): -> n
+        using is_url ? binx_tables.b64_url_inv: : binx_tables.b64_std_inv: -> inv
+        using is_final ? (no_pad ? n - (n % 4) : (n >= 4 && (n % 4) == 0 ? n - 4 : 0)) : n -> full
+        using ((full / 4) * 3) + 3 -> out_cap
+        using b64_dec_full(src, 0, full, inv, iarray.make(out_cap, 0):, 0): -> fr
+        n == 0 ? result.ok(bytes.empty:) :
+        !is_final ? (
+            !is(fr, result.ok): ? fr :
+            result.ok(iarray.to_bytes(tuple.first(fr.value):, 0, tuple.second(fr.value):):)
+        ) :
+        !no_pad && (n % 4) != 0 ? result.err("base64 length must be a multiple of 4") :
+        !is(fr, result.ok): ? fr :
+        b64_dec_tail(src, full, n - full, inv, no_pad, tuple.first(fr.value):, tuple.second(fr.value):):
+    }
+
+    // --- Base32 / Base32HEX encoding ---
+    def b32_enc_loop(src, i, limit, tab, out, o) {
+        using bytes.get(src, i): -> b0
+        using bytes.get(src, i + 1): -> b1
+        using bytes.get(src, i + 2): -> b2
+        using bytes.get(src, i + 3): -> b3
+        using bytes.get(src, i + 4): -> b4
+        using iarray.set(out, o, iarray.get(tab, b0 >>> 3):): -> o1
+        using iarray.set(o1, o + 1, iarray.get(tab, ((b0 & 7) << 2) | (b1 >>> 6)):): -> o2
+        using iarray.set(o2, o + 2, iarray.get(tab, (b1 >>> 1) & 31):): -> o3
+        using iarray.set(o3, o + 3, iarray.get(tab, ((b1 & 1) << 4) | (b2 >>> 4)):): -> o4
+        using iarray.set(o4, o + 4, iarray.get(tab, ((b2 & 15) << 1) | (b3 >>> 7)):): -> o5
+        using iarray.set(o5, o + 5, iarray.get(tab, (b3 >>> 2) & 31):): -> o6
+        using iarray.set(o6, o + 6, iarray.get(tab, ((b3 & 3) << 3) | (b4 >>> 5)):): -> o7
+        using iarray.set(o7, o + 7, iarray.get(tab, b4 & 31):): -> o8
+        i >= limit ? (out, o) :
+        b32_enc_loop(src, i + 5, limit, tab, o8, o + 8):
+    }
+
+    def b32_pad_tail(arr, o, k, no_pad) {
+        no_pad || k >= 8 ? iarray.to_bytes(arr, 0, o + k): :
+        b32_pad_tail(iarray.set(arr, o + k, 0x3D):, o, k + 1, false):
+    }
+
+    def b32_enc_tail(src, off, rem, tab, arr, o, no_pad) {
+        using bytes.get(src, off): -> b0
+        using rem >= 2 ? bytes.get(src, off + 1): : 0 -> b1
+        using rem >= 3 ? bytes.get(src, off + 2): : 0 -> b2
+        using rem >= 4 ? bytes.get(src, off + 3): : 0 -> b3
+        using iarray.set(arr, o, iarray.get(tab, b0 >>> 3):): -> a1
+        using iarray.set(a1, o + 1, iarray.get(tab, ((b0 & 7) << 2) | (b1 >>> 6)):): -> a2
+        using iarray.set(a2, o + 2, iarray.get(tab, (b1 >>> 1) & 31):): -> a3
+        using iarray.set(a3, o + 3, iarray.get(tab, ((b1 & 1) << 4) | (b2 >>> 4)):): -> a4
+        using iarray.set(a4, o + 4, iarray.get(tab, ((b2 & 15) << 1) | (b3 >>> 7)):): -> a5
+        using iarray.set(a5, o + 5, iarray.get(tab, (b3 >>> 2) & 31):): -> a6
+        using iarray.set(a6, o + 6, iarray.get(tab, (b3 & 3) << 3):): -> a7
+        rem == 1 ? b32_pad_tail(a2, o, 2, no_pad): :
+        rem == 2 ? b32_pad_tail(a4, o, 4, no_pad): :
+        rem == 3 ? b32_pad_tail(a5, o, 5, no_pad): :
+        b32_pad_tail(a7, o, 7, no_pad):
+    }
+
+    def b32_encode_chunk(src, is_hex, no_pad, is_final) {
+        using bytes.len(src): -> n
+        using n - (n % 5) -> full
+        using is_hex ? binx_tables.b32_hex_arr: : binx_tables.b32_std_arr: -> tab
+        using n - full -> rem
+        using ((full / 5) * 8) + (is_final && rem > 0 ? 8 : 0) -> out_cap
+        using b32_enc_loop(src, 0, full, tab, iarray.make(out_cap, 0):, 0): -> res
+        n == 0 ? bytes.empty: :
+        !is_final || rem == 0 ? iarray.to_bytes(tuple.first(res):, 0, tuple.second(res):): :
+        b32_enc_tail(src, full, rem, tab, tuple.first(res):, tuple.second(res):, no_pad):
+    }
+
+    // --- Base32 / Base32HEX strict RFC 4648 §3.5 decoding ---
+    def b32_dec_full(src, i, limit, inv, out, o) {
+        using iarray.get(inv, bytes.get(src, i):): -> v0
+        using iarray.get(inv, bytes.get(src, i + 1):): -> v1
+        using iarray.get(inv, bytes.get(src, i + 2):): -> v2
+        using iarray.get(inv, bytes.get(src, i + 3):): -> v3
+        using iarray.get(inv, bytes.get(src, i + 4):): -> v4
+        using iarray.get(inv, bytes.get(src, i + 5):): -> v5
+        using iarray.get(inv, bytes.get(src, i + 6):): -> v6
+        using iarray.get(inv, bytes.get(src, i + 7):): -> v7
+        using iarray.set(out, o, (v0 << 3) | (v1 >>> 2)): -> o1
+        using iarray.set(o1, o + 1, ((v1 & 3) << 6) | (v2 << 1) | (v3 >>> 4)): -> o2
+        using iarray.set(o2, o + 2, ((v3 & 15) << 4) | (v4 >>> 1)): -> o3
+        using iarray.set(o3, o + 3, ((v4 & 1) << 7) | (v5 << 2) | (v6 >>> 3)): -> o4
+        using iarray.set(o4, o + 4, ((v6 & 7) << 5) | v7): -> o5
+        i >= limit ? result.ok((out, o)) :
+        v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0 || v4 < 0 || v5 < 0 || v6 < 0 || v7 < 0 ? result.err("invalid base32 character or mid-stream padding") :
+        b32_dec_full(src, i + 8, limit, inv, o5, o + 5):
+    }
+
+    def b32_count_trail_eq(src, off, i) {
+        i < 0 ? 8 :
+        bytes.get(src, off + i): != 0x3D ? 7 - i :
+        b32_count_trail_eq(src, off, i - 1):
+    }
+
+    def b32_dec_data_chars(src, off, data_len, inv, out, o) {
+        using iarray.get(inv, bytes.get(src, off):): -> v0
+        using iarray.get(inv, bytes.get(src, off + 1):): -> v1
+        using data_len >= 3 ? iarray.get(inv, bytes.get(src, off + 2):): : 0 -> v2
+        using data_len >= 4 ? iarray.get(inv, bytes.get(src, off + 3):): : 0 -> v3
+        using data_len >= 5 ? iarray.get(inv, bytes.get(src, off + 4):): : 0 -> v4
+        using data_len >= 6 ? iarray.get(inv, bytes.get(src, off + 5):): : 0 -> v5
+        using data_len >= 7 ? iarray.get(inv, bytes.get(src, off + 6):): : 0 -> v6
+        using data_len >= 8 ? iarray.get(inv, bytes.get(src, off + 7):): : 0 -> v7
+        v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0 || v4 < 0 || v5 < 0 || v6 < 0 || v7 < 0 ? result.err("invalid base32 character") :
+        data_len == 2 ? (
+            (v1 & 0x03) != 0 ? result.err("non-canonical trailing base32 pad bits") :
+            result.ok(iarray.to_bytes(iarray.set(out, o, (v0 << 3) | (v1 >>> 2)):, 0, o + 1):)
+        ) :
+        data_len == 4 ? (
+            (v3 & 0x0F) != 0 ? result.err("non-canonical trailing base32 pad bits") :
+            result.ok(iarray.to_bytes(
+                iarray.set(
+                    iarray.set(out, o, (v0 << 3) | (v1 >>> 2)):,
+                    o + 1, ((v1 & 3) << 6) | (v2 << 1) | (v3 >>> 4)
+                ):,
+                0, o + 2
+            ):)
+        ) :
+        data_len == 5 ? (
+            (v4 & 0x01) != 0 ? result.err("non-canonical trailing base32 pad bits") :
+            result.ok(iarray.to_bytes(
+                iarray.set(
+                    iarray.set(
+                        iarray.set(out, o, (v0 << 3) | (v1 >>> 2)):,
+                        o + 1, ((v1 & 3) << 6) | (v2 << 1) | (v3 >>> 4)
+                    ):,
+                    o + 2, ((v3 & 15) << 4) | (v4 >>> 1)
+                ):,
+                0, o + 3
+            ):)
+        ) :
+        data_len == 7 ? (
+            (v6 & 0x07) != 0 ? result.err("non-canonical trailing base32 pad bits") :
+            result.ok(iarray.to_bytes(
+                iarray.set(
+                    iarray.set(
+                        iarray.set(
+                            iarray.set(out, o, (v0 << 3) | (v1 >>> 2)):,
+                            o + 1, ((v1 & 3) << 6) | (v2 << 1) | (v3 >>> 4)
+                        ):,
+                        o + 2, ((v3 & 15) << 4) | (v4 >>> 1)
+                    ):,
+                    o + 3, ((v4 & 1) << 7) | (v5 << 2) | (v6 >>> 3)
+                ):,
+                0, o + 4
+            ):)
+        ) :
+        // data_len == 8
+        result.ok(iarray.to_bytes(
+            iarray.set(
+                iarray.set(
+                    iarray.set(
+                        iarray.set(
+                            iarray.set(out, o, (v0 << 3) | (v1 >>> 2)):,
+                            o + 1, ((v1 & 3) << 6) | (v2 << 1) | (v3 >>> 4)
+                        ):,
+                        o + 2, ((v3 & 15) << 4) | (v4 >>> 1)
+                    ):,
+                    o + 3, ((v4 & 1) << 7) | (v5 << 2) | (v6 >>> 3)
+                ):,
+                o + 4, ((v6 & 7) << 5) | v7
+            ):,
+            0, o + 5
+        ):)
+    }
+
+    def b32_decode_chunk(src, is_hex, no_pad, is_final) {
+        using bytes.len(src): -> n
+        using is_hex ? binx_tables.b32_hex_inv: : binx_tables.b32_std_inv: -> inv
+        using is_final ? (no_pad ? n - (n % 8) : (n >= 8 && (n % 8) == 0 ? n - 8 : 0)) : n -> full
+        using ((full / 8) * 5) + 5 -> out_cap
+        using b32_dec_full(src, 0, full, inv, iarray.make(out_cap, 0):, 0): -> fr
+        using n - full -> rem
+        using !no_pad && rem == 8 ? b32_count_trail_eq(src, full, 7): : 0 -> eq_cnt
+        n == 0 ? result.ok(bytes.empty:) :
+        !is_final ? (
+            !is(fr, result.ok): ? fr :
+            result.ok(iarray.to_bytes(tuple.first(fr.value):, 0, tuple.second(fr.value):):)
+        ) :
+        !no_pad && (n % 8) != 0 ? result.err("base32 length must be a multiple of 8") :
+        !is(fr, result.ok): ? fr :
+        rem == 0 ? result.ok(iarray.to_bytes(tuple.first(fr.value):, 0, tuple.second(fr.value):):) :
+        no_pad ? (
+            rem == 2 || rem == 4 || rem == 5 || rem == 7
+                ? b32_dec_data_chars(src, full, rem, inv, tuple.first(fr.value):, tuple.second(fr.value):):
+                : result.err("invalid unpadded base32 tail length")
+        ) :
+        eq_cnt == 0 || eq_cnt == 1 || eq_cnt == 3 || eq_cnt == 4 || eq_cnt == 6
+            ? b32_dec_data_chars(src, full, 8 - eq_cnt, inv, tuple.first(fr.value):, tuple.second(fr.value):):
+            : result.err("invalid base32 padding count")
+    }
+
+    // --- Canonical Hexdump ---
+    def hexdump_hex_slots(chunk, i, clen, width, tab, out, o) {
+        using i < clen ? bytes.get(chunk, i): : -1 -> b
+        using i > 0 ? iarray.set(out, o, 0x20): : out -> o0
+        using i > 0 ? o + 1 : o -> p0
+        i >= width ? (out, o) :
+        b >= 0 ? hexdump_hex_slots(
+            chunk, i + 1, clen, width, tab,
+            iarray.set(iarray.set(o0, p0, iarray.get(tab, b >>> 4):):, p0 + 1, iarray.get(tab, b & 15):):,
+            p0 + 2
+        ): :
+        hexdump_hex_slots(
+            chunk, i + 1, clen, width, tab,
+            iarray.set(iarray.set(o0, p0, 0x20):, p0 + 1, 0x20):,
+            p0 + 2
+        ):
+    }
+
+    def hexdump_ascii_loop(chunk, i, clen, out, o) {
+        using bytes.get(chunk, i): -> b
+        using b >= 0x20 && b <= 0x7E ? b : 0x2E -> ch
+        i >= clen ? (out, o) :
+        hexdump_ascii_loop(chunk, i + 1, clen, iarray.set(out, o, ch):, o + 1):
+    }
+
+    def hexdump_line(off, chunk, width) {
+        using bytes.len(chunk): -> clen
+        using binx_tables.hex_lower_arr: -> tab
+        using 8 + 2 + (width * 3 - 1) + 3 + clen + 2 -> line_len
+        using iarray.make(line_len, 0): -> a0
+        using iarray.set(a0, 0, iarray.get(tab, (off >>> 28) & 15):): -> a1
+        using iarray.set(a1, 1, iarray.get(tab, (off >>> 24) & 15):): -> a2
+        using iarray.set(a2, 2, iarray.get(tab, (off >>> 20) & 15):): -> a3
+        using iarray.set(a3, 3, iarray.get(tab, (off >>> 16) & 15):): -> a4
+        using iarray.set(a4, 4, iarray.get(tab, (off >>> 12) & 15):): -> a5
+        using iarray.set(a5, 5, iarray.get(tab, (off >>> 8) & 15):): -> a6
+        using iarray.set(a6, 6, iarray.get(tab, (off >>> 4) & 15):): -> a7
+        using iarray.set(a7, 7, iarray.get(tab, off & 15):): -> a8
+        using iarray.set(iarray.set(a8, 8, 0x20):, 9, 0x20): -> a9
+        using hexdump_hex_slots(chunk, 0, clen, width, tab, a9, 10): -> hr
+        using tuple.first(hr): -> ha
+        using tuple.second(hr): -> ho
+        using iarray.set(iarray.set(iarray.set(ha, ho, 0x20):, ho + 1, 0x20):, ho + 2, 0x7C): -> h2
+        using hexdump_ascii_loop(chunk, 0, clen, h2, ho + 3): -> ar
+        using tuple.first(ar): -> aa
+        using tuple.second(ar): -> ao
+        using iarray.set(iarray.set(aa, ao, 0x7C):, ao + 1, 0x0A): -> fin
+        iarray.to_bytes(fin, 0, ao + 2):
+    }
+}

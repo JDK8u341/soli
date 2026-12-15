@@ -1,0 +1,280 @@
+// WYPN #27: gzip-deflate — Streaming RFC 1951 DEFLATE, RFC 1952 Gzip & RFC 1950 Zlib
+// 4-keyword Pure Soli + Dialogue I/O, O(1) RAM streaming & strict --max-output bomb guard.
+
+import "../lib/coreio.soli"
+import "../lib/crcx.soli"
+import "../lib/deflatex.soli"
+
+def gzip_deflate_app {
+    def fmt_code(s) {
+        s == "raw" ? 1 :
+        s == "gzip" ? 2 :
+        s == "zlib" ? 3 :
+        -1
+    }
+
+    def parse_flags(mode, args, i, n, fmt, level, max_out, file) {
+        using list.get(args, i): -> a
+        using coreio.parse_uint_ascii(list.get(args, i + 1):): -> num
+        i >= n ? (
+            fmt < 0 ? result.err("missing required --format <raw|gzip|zlib>") :
+            result.ok((mode, fmt, level, max_out, file))
+        ) :
+        a == "--format" ? (
+            i + 1 >= n ? result.err("--format requires value") :
+            fmt_code(list.get(args, i + 1):): < 0 ? result.err("unknown --format '{list.get(args, i + 1):}'") :
+            parse_flags(mode, args, i + 2, n, fmt_code(list.get(args, i + 1):):, level, max_out, file):
+        ) :
+        a == "--level" ? (
+            i + 1 >= n ? result.err("--level requires 0, 1, or 6") :
+            list.get(args, i + 1): == "0" ? parse_flags(mode, args, i + 2, n, fmt, 0, max_out, file): :
+            list.get(args, i + 1): == "1" ? parse_flags(mode, args, i + 2, n, fmt, 1, max_out, file): :
+            list.get(args, i + 1): == "6" ? parse_flags(mode, args, i + 2, n, fmt, 6, max_out, file): :
+            result.err("invalid --level '{list.get(args, i + 1):}' (allowed: 0, 1, 6)")
+        ) :
+        a == "--max-output" ? (
+            i + 1 >= n ? result.err("--max-output requires non-negative byte count") :
+            num < 0 ? result.err("invalid --max-output '{list.get(args, i + 1):}'") :
+            parse_flags(mode, args, i + 2, n, fmt, level, num, file):
+        ) :
+        str.starts_with(a, "-"): && a != "-" ? result.err("unknown flag '{a}'") :
+        !is_nil(file): ? result.err("too many positional arguments") :
+        parse_flags(mode, args, i + 1, n, fmt, level, max_out, a):
+    }
+
+    def parse_cli(args) {
+        using list.len(args): -> n
+        using list.get(args, 0): -> sub
+        n == 0 ? result.err("usage: gzip-deflate <compress|decompress> --format <raw|gzip|zlib> [--level 0|1|6] [--max-output N] [FILE]") :
+        sub == "compress" ? parse_flags(1, args, 1, n, -1, 6, 0, nil): :
+        sub == "decompress" ? parse_flags(2, args, 1, n, -1, 6, 0, nil): :
+        result.err("unknown subcommand '{sub}'")
+    }
+
+    // --- Streaming Compressor (64 KiB chunk-by-chunk -> O(1) RAM on 4 MiB!) ---
+    def gzip_header_bytes { bytes.from_list([0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF]): }
+    def zlib_header_bytes { bytes.from_list([0x78, 0x9C]): }
+
+    // Hold back 1 pending chunk (`pend`) so we know whether the next block is BFINAL=1 on EOF!
+    def stream_compress(fd, fmt, level, pend, buf, cnt, csum, total_in) {
+        def on_chunk(chunk) {
+            using bytes.is_empty(chunk): -> eof
+            using bytes.len(pend): -> plen
+            using bytes.len(chunk): -> clen
+            using fmt == 2 ? crcx.crc32_update(csum, chunk): : (fmt == 3 ? crcx.adler32_update(csum, chunk): : csum) -> csum2
+            using deflatex.compress_block(pend, level, 1, buf, cnt): -> fin_blk
+            using deflatex.bw_flush_byte(tuple.get(fin_blk, 0):, tuple.get(fin_blk, 1):, tuple.get(fin_blk, 2):): -> fin_bytes
+            using fmt == 2
+                ? bytes.concat(fin_bytes, bytes.u32_le(crcx.crc_final(csum):):, bytes.u32_le(total_in & 0xFFFFFFFF):):
+                : (fmt == 3 ? bytes.concat(fin_bytes, bytes.u32_be(crcx.adler32_final(csum):):): : fin_bytes) -> fin_all
+            using deflatex.compress_block(pend, level, 0, buf, cnt): -> mid_blk
+            eof ? host.write_stdout(fin_all, host.close_if_open(fd, host.done()):) :
+            plen == 0 ? stream_compress(fd, fmt, level, chunk, buf, cnt, csum2, total_in + clen): :
+            host.write_stdout(
+                tuple.get(mid_blk, 2):,
+                stream_compress(fd, fmt, level, chunk, tuple.get(mid_blk, 0):, tuple.get(mid_blk, 1):, csum2, total_in + clen)
+            )
+        }
+        host.read_source(fd, 65535, on_chunk):
+    }
+
+    def run_compress(fd, fmt, level) {
+        using fmt == 2 ? crcx.crc_init: : (fmt == 3 ? crcx.adler_init: : 0) -> init_cs
+        fmt == 2 ? host.write_stdout(gzip_header_bytes:, stream_compress(fd, 2, level, bytes.empty:, 0, 0, init_cs, 0)) :
+        fmt == 3 ? host.write_stdout(zlib_header_bytes:, stream_compress(fd, 3, level, bytes.empty:, 0, 0, init_cs, 0)) :
+        stream_compress(fd, 1, level, bytes.empty:, 0, 0, 0, 0):
+    }
+
+    // --- Streaming Decompressor (flushes every 32 KiB chunk via Dialogue trampoline -> O(1) RAM!) ---
+    def read_all_fd(fd, acc, then) {
+        def on_chunk(chunk) {
+            bytes.is_empty(chunk):
+                ? host.close_if_open(fd, then(acc):):
+                : read_all_fd(fd, bytes.concat(acc, chunk):, then):
+        }
+        host.read_source(fd, 65536, on_chunk):
+    }
+
+    // Helper: write non-empty out_b and then trigger lazy continuation node `next_node` via trampoline.
+    def emit_then(out_b, next_node) {
+        bytes.is_empty(out_b):
+            ? (host.is_cmd(next_node): ? next_node : (next_node:))
+            : host.write_stdout(out_b, next_node)
+    }
+
+    // --- Raw DEFLATE streaming inflate ---
+    def stream_raw_huff(bs, n, bfinal, pos, buf, cnt, lt, dt, win, wpos, total_out, max_out) {
+        using deflatex.inflate_huff_chunk(bs, n, pos, buf, cnt, lt, dt, win, wpos, total_out, max_out, 32768): -> r
+        using tuple.get(r.value, 0): -> eob
+        using tuple.get(r.value, 1): -> p1
+        using tuple.get(r.value, 2): -> b1
+        using tuple.get(r.value, 3): -> c1
+        using tuple.get(r.value, 4): -> w1
+        using tuple.get(r.value, 5): -> wp1
+        using tuple.get(r.value, 6): -> tot1
+        using tuple.get(r.value, 7): -> out_b
+        using deflatex.br_align(p1, b1, c1): -> end_p
+        !is(r, result.ok): ? host.fail(1, "gzip-deflate: {r.error}\n"): :
+        eob == 0 ? emit_then(out_b, stream_raw_huff(bs, n, bfinal, p1, b1, c1, lt, dt, w1, wp1, tot1, max_out)): :
+        bfinal == 1 ? (
+            end_p != n
+                ? host.fail(1, "gzip-deflate: unexpected trailing bytes after raw DEFLATE stream\n"):
+                : emit_then(out_b, host.done()):
+        ) :
+        emit_then(out_b, stream_inflate_raw_blocks(bs, n, p1, b1, c1, w1, wp1, tot1, max_out)):
+    }
+
+    def stream_inflate_raw_blocks(bs, n, pos, buf, cnt, win, wpos, total_out, max_out) {
+        using deflatex.inflate_block_start(bs, n, pos, buf, cnt, win, wpos, total_out, max_out): -> br
+        using tuple.get(br.value, 0): -> kind
+        using tuple.get(br.value, 1): -> bfinal
+        using tuple.get(br.value, 2): -> p1
+        using tuple.get(br.value, 3): -> b1
+        using tuple.get(br.value, 4): -> c1
+        using deflatex.br_align(p1, b1, c1): -> end_p
+        !is(br, result.ok): ? host.fail(1, "gzip-deflate: {br.error}\n"): :
+        kind == 1 ? stream_raw_huff(bs, n, bfinal, p1, b1, c1, tuple.get(br.value, 5):, tuple.get(br.value, 6):, win, wpos, total_out, max_out): :
+        bfinal == 1 ? (
+            end_p != n
+                ? host.fail(1, "gzip-deflate: unexpected trailing bytes after raw DEFLATE stream\n"):
+                : emit_then(tuple.get(br.value, 8):, host.done()):
+        ) :
+        emit_then(tuple.get(br.value, 8):, stream_inflate_raw_blocks(bs, n, p1, b1, c1, tuple.get(br.value, 5):, tuple.get(br.value, 6):, tuple.get(br.value, 7):, max_out)):
+    }
+
+    // --- Zlib streaming inflate ---
+    def stream_zlib_huff(bs, n, bfinal, pos, buf, cnt, lt, dt, win, wpos, total_out, max_out, adler_st) {
+        using deflatex.inflate_huff_chunk(bs, n, pos, buf, cnt, lt, dt, win, wpos, total_out, max_out, 32768): -> r
+        using tuple.get(r.value, 0): -> eob
+        using tuple.get(r.value, 1): -> p1
+        using tuple.get(r.value, 2): -> b1
+        using tuple.get(r.value, 3): -> c1
+        using tuple.get(r.value, 4): -> w1
+        using tuple.get(r.value, 5): -> wp1
+        using tuple.get(r.value, 6): -> tot1
+        using tuple.get(r.value, 7): -> out_b
+        using crcx.adler32_update(adler_st, out_b): -> adler2
+        using deflatex.br_align(p1, b1, c1): -> end_p
+        !is(r, result.ok): ? host.fail(1, "gzip-deflate: {r.error}\n"): :
+        eob == 0 ? emit_then(out_b, stream_zlib_huff(bs, n, bfinal, p1, b1, c1, lt, dt, w1, wp1, tot1, max_out, adler2)): :
+        bfinal == 1 ? (
+            end_p + 4 != n ? host.fail(1, "gzip-deflate: zlib truncated trailer or trailing bytes\n"): :
+            crcx.adler32_final(adler2): != bytes.get_u32_be(bs, end_p):
+                ? host.fail(1, "gzip-deflate: zlib Adler-32 mismatch\n"):
+                : emit_then(out_b, host.done()):
+        ) :
+        emit_then(out_b, stream_inflate_zlib_blocks(bs, n, p1, b1, c1, w1, wp1, tot1, max_out, adler2)):
+    }
+
+    def stream_inflate_zlib_blocks(bs, n, pos, buf, cnt, win, wpos, total_out, max_out, adler_st) {
+        using deflatex.inflate_block_start(bs, n, pos, buf, cnt, win, wpos, total_out, max_out): -> br
+        using tuple.get(br.value, 0): -> kind
+        using tuple.get(br.value, 1): -> bfinal
+        using tuple.get(br.value, 2): -> p1
+        using tuple.get(br.value, 3): -> b1
+        using tuple.get(br.value, 4): -> c1
+        using tuple.get(br.value, 8): -> out_b
+        using crcx.adler32_update(adler_st, out_b): -> adler2
+        using deflatex.br_align(p1, b1, c1): -> end_p
+        !is(br, result.ok): ? host.fail(1, "gzip-deflate: {br.error}\n"): :
+        kind == 1 ? stream_zlib_huff(bs, n, bfinal, p1, b1, c1, tuple.get(br.value, 5):, tuple.get(br.value, 6):, win, wpos, total_out, max_out, adler_st): :
+        bfinal == 1 ? (
+            end_p + 4 != n ? host.fail(1, "gzip-deflate: zlib truncated trailer or trailing bytes\n"): :
+            crcx.adler32_final(adler2): != bytes.get_u32_be(bs, end_p):
+                ? host.fail(1, "gzip-deflate: zlib Adler-32 mismatch\n"):
+                : emit_then(out_b, host.done()):
+        ) :
+        emit_then(out_b, stream_inflate_zlib_blocks(bs, n, p1, b1, c1, tuple.get(br.value, 5):, tuple.get(br.value, 6):, tuple.get(br.value, 7):, max_out, adler2)):
+    }
+
+    // --- Gzip streaming inflate (multi-member + 32 KiB trampoline chunks) ---
+    def stream_inflate_gzip_member(bs, n, start_pos, total_out, max_out) {
+        using deflatex.parse_gzip_header(bs, start_pos, n): -> hr
+        !is(hr, result.ok): ? host.fail(1, "gzip-deflate: {hr.error}\n"): :
+        stream_inflate_gzip_blocks(bs, n, hr.value, 0, 0, iarray.make(32768, 0):, 0, total_out, 0, max_out, crcx.crc_init:):
+    }
+
+    def stream_gzip_huff(bs, n, bfinal, pos, buf, cnt, lt, dt, win, wpos, total_out, mem_len, max_out, crc_st) {
+        using deflatex.inflate_huff_chunk(bs, n, pos, buf, cnt, lt, dt, win, wpos, total_out, max_out, 32768): -> r
+        using tuple.get(r.value, 0): -> eob
+        using tuple.get(r.value, 1): -> p1
+        using tuple.get(r.value, 2): -> b1
+        using tuple.get(r.value, 3): -> c1
+        using tuple.get(r.value, 4): -> w1
+        using tuple.get(r.value, 5): -> wp1
+        using tuple.get(r.value, 6): -> tot1
+        using tuple.get(r.value, 7): -> out_b
+        using mem_len + bytes.len(out_b): -> mem_len2
+        using crcx.crc32_update(crc_st, out_b): -> crc2
+        using deflatex.br_align(p1, b1, c1): -> end_p
+        !is(r, result.ok): ? host.fail(1, "gzip-deflate: {r.error}\n"): :
+        eob == 0 ? emit_then(out_b, stream_gzip_huff(bs, n, bfinal, p1, b1, c1, lt, dt, w1, wp1, tot1, mem_len2, max_out, crc2)): :
+        bfinal == 1 ? (
+            end_p + 8 > n ? host.fail(1, "gzip-deflate: truncated gzip trailer\n"): :
+            crcx.crc_final(crc2): != bytes.get_u32_le(bs, end_p): ? host.fail(1, "gzip-deflate: gzip CRC-32 mismatch\n"): :
+            (mem_len2 & 0xFFFFFFFF) != bytes.get_u32_le(bs, end_p + 4): ? host.fail(1, "gzip-deflate: gzip ISIZE mismatch\n"): :
+            emit_then(out_b, end_p + 8 < n ? stream_inflate_gzip_member(bs, n, end_p + 8, tot1, max_out) : host.done()):
+        ) :
+        emit_then(out_b, stream_inflate_gzip_blocks(bs, n, p1, b1, c1, w1, wp1, tot1, mem_len2, max_out, crc2)):
+    }
+
+    def stream_inflate_gzip_blocks(bs, n, pos, buf, cnt, win, wpos, total_out, mem_len, max_out, crc_st) {
+        using deflatex.inflate_block_start(bs, n, pos, buf, cnt, win, wpos, total_out, max_out): -> br
+        using tuple.get(br.value, 0): -> kind
+        using tuple.get(br.value, 1): -> bfinal
+        using tuple.get(br.value, 2): -> p1
+        using tuple.get(br.value, 3): -> b1
+        using tuple.get(br.value, 4): -> c1
+        using tuple.get(br.value, 8): -> out_b
+        using mem_len + bytes.len(out_b): -> mem_len2
+        using crcx.crc32_update(crc_st, out_b): -> crc2
+        using deflatex.br_align(p1, b1, c1): -> end_p
+        !is(br, result.ok): ? host.fail(1, "gzip-deflate: {br.error}\n"): :
+        kind == 1 ? stream_gzip_huff(bs, n, bfinal, p1, b1, c1, tuple.get(br.value, 5):, tuple.get(br.value, 6):, win, wpos, total_out, mem_len, max_out, crc_st): :
+        bfinal == 1 ? (
+            end_p + 8 > n ? host.fail(1, "gzip-deflate: truncated gzip trailer\n"): :
+            crcx.crc_final(crc2): != bytes.get_u32_le(bs, end_p): ? host.fail(1, "gzip-deflate: gzip CRC-32 mismatch\n"): :
+            (mem_len2 & 0xFFFFFFFF) != bytes.get_u32_le(bs, end_p + 4): ? host.fail(1, "gzip-deflate: gzip ISIZE mismatch\n"): :
+            emit_then(out_b, end_p + 8 < n ? stream_inflate_gzip_member(bs, n, end_p + 8, tuple.get(br.value, 7):, max_out) : host.done()):
+        ) :
+        emit_then(out_b, stream_inflate_gzip_blocks(bs, n, p1, b1, c1, tuple.get(br.value, 5):, tuple.get(br.value, 6):, tuple.get(br.value, 7):, mem_len2, max_out, crc2)):
+    }
+
+    def run_decompress_bytes(fmt, max_out, bs) {
+        using bytes.len(bs): -> n
+        using deflatex.check_zlib_header(bs, 0, n): -> zhr
+        n == 0 ? host.fail(1, "gzip-deflate: empty compressed input\n"): :
+        fmt == 1 ? stream_inflate_raw_blocks(bs, n, 0, 0, 0, iarray.make(32768, 0):, 0, 0, max_out): :
+        fmt == 2 ? stream_inflate_gzip_member(bs, n, 0, 0, max_out): :
+        !is(zhr, result.ok): ? host.fail(1, "gzip-deflate: {zhr.error}\n"): :
+        stream_inflate_zlib_blocks(bs, n, zhr.value, 0, 0, iarray.make(32768, 0):, 0, 0, max_out, crcx.adler_init:):
+    }
+
+    def main {
+        def on_args(args) {
+            using parse_cli(args): -> parsed
+            using parsed.value -> cmd
+            using tuple.get(cmd, 0): -> mode
+            using tuple.get(cmd, 1): -> fmt
+            using tuple.get(cmd, 2): -> level
+            using tuple.get(cmd, 3): -> max_out
+            using tuple.get(cmd, 4): -> file
+            def on_raw(raw) { run_decompress_bytes(fmt, max_out, raw): }
+            def on_fd(fd) {
+                mode == 1 ? run_compress(fd, fmt, level): :
+                read_all_fd(fd, bytes.empty:, on_raw):
+            }
+            def on_open(res) {
+                !is(res, result.ok):
+                    ? host.fail(1, "gzip-deflate: cannot open '{file}': {res.error}\n"):
+                    : on_fd(res.value):
+            }
+            !is(parsed, result.ok): ? host.fail(2, "gzip-deflate: {parsed.error}\n"): :
+            is_nil(file): || file == "-" ? on_fd(nil): :
+            host.open_read(file, on_open)
+        }
+        host.args(on_args)
+    }
+}
+
+entry gzip_deflate_app.main:

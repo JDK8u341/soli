@@ -97,9 +97,11 @@ type irBinary struct {
 }
 
 type irPipe struct {
-	pos   token.Pos
-	left  fastExpr
-	right fastExpr
+	pos       token.Pos
+	left      fastExpr
+	right     fastExpr
+	restArgs  []fastExpr
+	namedArgs []irNamedArg
 }
 
 type irTernary struct {
@@ -164,15 +166,13 @@ func unwrapOrMarkEscape(v Value) Value {
 			if th.State == stateDone {
 				return unwrapOrMarkEscape(th.Val)
 			}
-			x.Owner.Escaped = true
+			markEscaped(x.Owner)
 		}
 	case *NodeInstance:
-		if x != nil {
-			x.Escaped = true
-		}
+		markEscaped(x)
 	case *DefRefVal:
-		if x != nil && x.Parent != nil {
-			x.Parent.Escaped = true
+		if x != nil {
+			markEscaped(x.Parent)
 		}
 	}
 	return v
@@ -185,6 +185,7 @@ func (rt *Runtime) compileAllIR() {
 	for _, cd := range rt.TopDefs {
 		rt.compileDefIR(cd, []*compiledDef{cd})
 	}
+	rt.compileAllVM()
 }
 
 func (rt *Runtime) initDefRefs(cd *compiledDef) {
@@ -199,6 +200,26 @@ func (rt *Runtime) initDefRefs(cd *compiledDef) {
 	}
 }
 
+func shouldSkipOwnerSlotForUsing(u *ast.UsingItem) bool {
+	switch ex := u.Expr.(type) {
+	case *ast.Ident:
+		return isSelfBinding(u, ex.Name)
+	case *ast.CallExpr:
+		if id, ok := ex.Callee.(*ast.Ident); ok {
+			return isSelfBinding(u, id.Name)
+		}
+	case *ast.TriggerExpr:
+		switch inner := ex.Target.(type) {
+		case *ast.Ident:
+			return isSelfBinding(u, inner.Name)
+		case *ast.CallExpr:
+			if id, ok := inner.Callee.(*ast.Ident); ok {
+				return isSelfBinding(u, id.Name)
+			}
+		}
+	}
+	return false
+}
 func (rt *Runtime) compileDefIR(cd *compiledDef, chain []*compiledDef) {
 	if cd == nil {
 		return
@@ -222,15 +243,7 @@ func (rt *Runtime) compileDefIR(cd *compiledDef, chain []*compiledDef) {
 			cd.CondExprIRs = make(map[int]fastExpr, cd.CondCount)
 		}
 		for ri, u := range cd.Decl.Usings {
-			skip := false
-			switch ex := u.Expr.(type) {
-			case *ast.Ident:
-				skip = isSelfBinding(u, ex.Name)
-			case *ast.CallExpr:
-				if id, ok := ex.Callee.(*ast.Ident); ok {
-					skip = isSelfBinding(u, id.Name)
-				}
-			}
+			skip := shouldSkipOwnerSlotForUsing(u)
 			cd.RuleExprIRs[ri] = rt.compileExprIR(u.Expr, chain, skip, -1)
 		}
 		if cd.SlotCount > 0 {
@@ -298,6 +311,12 @@ func (rt *Runtime) evalIRNamedArgs(named []irNamedArg, node *NodeInstance, frame
 		v, err := rt.evalIR(na.value, node, frame)
 		if err != nil {
 			return nil, err
+		}
+		if _, isSlot := v.(LazySlot); isSlot {
+			v, err = rt.resolveValue(v)
+			if err != nil {
+				return nil, err
+			}
 		}
 		out[i] = namedArgVal{Name: na.name, Val: v, Pos: na.pos}
 	}
@@ -405,22 +424,43 @@ func (rt *Runtime) compileExprIR(expr ast.Expr, chain []*compiledDef, skipOwnerS
 			right: rt.compileExprIR(e.Right, chain, false, defaultParamLimit),
 		}
 	case *ast.PipeExpr:
-		if r, ok := e.Right.(*ast.CallExpr); ok {
-			allArgs := make([]ast.Expr, 1+len(r.Args))
-			allArgs[0] = e.Left
-			copy(allArgs[1:], r.Args)
-			desugared := &ast.TriggerExpr{
-				Pos: e.Pos,
-				Target: &ast.CallExpr{
-					Pos:       e.Pos,
-					Callee:    r.Callee,
-					Args:      allArgs,
-					NamedArgs: r.NamedArgs,
-				},
-			}
-			return rt.compileExprIR(desugared, chain, false, defaultParamLimit)
-		}
 		leftIR := rt.compileExprIR(e.Left, chain, false, defaultParamLimit)
+		if r, ok := e.Right.(*ast.CallExpr); ok {
+			calleeIR := rt.compileExprIR(r.Callee, chain, false, defaultParamLimit)
+			restIR := rt.compileExprListIR(r.Args, chain, defaultParamLimit)
+			namedIR := rt.compileNamedArgsIR(r.NamedArgs, chain, defaultParamLimit)
+			if len(namedIR) == 0 {
+				allArgs := make([]fastExpr, 1+len(restIR))
+				allArgs[0] = leftIR
+				copy(allArgs[1:], restIR)
+				switch c := calleeIR.(type) {
+				case *irBuiltinDef:
+					if c.b.FastCall != nil && (c.b.ParamCount < 0 || c.b.ParamCount == len(allArgs)) {
+						return &irDirectBuiltinCall{pos: e.Pos, b: c.b, args: allArgs}
+					}
+				case *irTopDef:
+					if len(c.cd.Decl.Params) == len(allArgs) {
+						return &irTrigger{pos: e.Pos, target: &irDirectDefCall{pos: e.Pos, up: -1, subCD: c.cd, args: allArgs}}
+					}
+				case *irTopNestedDef:
+					if len(c.subCD.Decl.Params) == len(allArgs) {
+						return &irTrigger{pos: e.Pos, target: &irDirectDefCall{pos: e.Pos, up: -2, targetCD: c.targetCD, subCD: c.subCD, args: allArgs}}
+					}
+				case *irNestedDef:
+					if len(c.cd.Decl.Params) == len(allArgs) {
+						return &irTrigger{pos: e.Pos, target: &irDirectDefCall{pos: e.Pos, up: c.up, subCD: c.cd, args: allArgs}}
+					}
+				}
+			}
+			// Dynamic callee or named args: evaluate `left` strictly BEFORE `callee` and `restArgs`.
+			return &irPipe{
+				pos:       e.Pos,
+				left:      leftIR,
+				right:     calleeIR,
+				restArgs:  restIR,
+				namedArgs: namedIR,
+			}
+		}
 		rightIR := rt.compileExprIR(e.Right, chain, false, defaultParamLimit)
 		switch r := rightIR.(type) {
 		case *irBuiltinDef:
@@ -483,7 +523,16 @@ func (rt *Runtime) compileExprIR(expr ast.Expr, chain []*compiledDef, skipOwnerS
 			namedArgs: namedIR,
 		}
 	case *ast.TriggerExpr:
-		targetIR := rt.compileExprIR(e.Target, chain, false, defaultParamLimit)
+		innerSkip := false
+		if skipOwnerSlot {
+			switch inner := e.Target.(type) {
+			case *ast.Ident:
+				innerSkip = true
+			case *ast.CallExpr:
+				_, innerSkip = inner.Callee.(*ast.Ident)
+			}
+		}
+		targetIR := rt.compileExprIR(e.Target, chain, innerSkip, defaultParamLimit)
 		if c, ok := targetIR.(*irCall); ok && len(c.namedArgs) == 0 {
 			if bd, ok := c.callee.(*irBuiltinDef); ok && bd.b.FastCall != nil && (bd.b.ParamCount < 0 || len(c.args) == bd.b.ParamCount) {
 				return &irDirectBuiltinCall{pos: e.Pos, b: bd.b, args: c.args}
@@ -553,6 +602,14 @@ func (rt *Runtime) evalIRArgs(exprs []fastExpr, node *NodeInstance, frame *outpu
 			rt.argStack = rt.argStack[:base]
 			return base, nil, err
 		}
+		if _, isSlot := v.(LazySlot); isSlot {
+			v, err = rt.resolveValue(v)
+			if err != nil {
+				clear(rt.argStack[base:need])
+				rt.argStack = rt.argStack[:base]
+				return base, nil, err
+			}
+		}
 		rt.argStack[base+i] = v
 	}
 	return base, rt.argStack[base:need], nil
@@ -575,6 +632,12 @@ func (rt *Runtime) evalIRListOwned(exprs []fastExpr, node *NodeInstance, frame *
 		v, err := rt.evalIR(ex, node, frame)
 		if err != nil {
 			return nil, err
+		}
+		if _, isSlot := v.(LazySlot); isSlot {
+			v, err = rt.resolveValue(v)
+			if err != nil {
+				return nil, err
+			}
 		}
 		out[i] = v
 	}
@@ -639,7 +702,8 @@ func (rt *Runtime) evalIRTail(expr fastExpr, node *NodeInstance, frame *outputFr
 				if err != nil {
 					return nil, err
 				}
-				if parent == node.Parent && node.transient && !node.Escaped && !dc.subCD.UsesSelf && dc.subCD.Output != nil {
+				isGlobalSingleton := len(defArgs) == 0 && (parent == nil || parent.IsGlobal)
+				if !isGlobalSingleton && parent == node.Parent && node.transient && !node.Escaped && !dc.subCD.UsesSelf && dc.subCD.Output != nil {
 					if okReuse, err := rt.prepareInPlaceReuseO1(node, defArgs); err != nil {
 						rt.popArgStack(base)
 						return nil, err
@@ -650,7 +714,7 @@ func (rt *Runtime) evalIRTail(expr fastExpr, node *NodeInstance, frame *outputFr
 						return nil, nil
 					}
 				}
-				if !dc.subCD.UsesSelf && dc.subCD.Output != nil && frame != nil {
+				if !isGlobalSingleton && !dc.subCD.UsesSelf && dc.subCD.Output != nil && frame != nil {
 					if err := rt.resolveArgsInPlace(defArgs); err != nil {
 						rt.popArgStack(base)
 						return nil, err
@@ -689,7 +753,8 @@ func (rt *Runtime) evalIRTail(expr fastExpr, node *NodeInstance, frame *outputFr
 				}
 				if ref, isRef := calleeVal.(*DefRefVal); isRef {
 					if ref.Compiled != nil && !ref.Compiled.HasDefaults && len(defArgs) == len(ref.Compiled.Params) {
-						if ref.Parent == node.Parent && node.transient && !node.Escaped && !ref.Compiled.UsesSelf && ref.Compiled.Output != nil {
+						isGlobalSingleton := len(defArgs) == 0 && (ref.Parent == nil || ref.Parent.IsGlobal)
+						if !isGlobalSingleton && ref.Parent == node.Parent && node.transient && !node.Escaped && !ref.Compiled.UsesSelf && ref.Compiled.Output != nil {
 							if okReuse, err := rt.prepareInPlaceReuseO1(node, defArgs); err != nil {
 								rt.popArgStack(base)
 								return nil, err
@@ -700,7 +765,7 @@ func (rt *Runtime) evalIRTail(expr fastExpr, node *NodeInstance, frame *outputFr
 								return nil, nil
 							}
 						}
-						if !ref.Compiled.UsesSelf && ref.Compiled.Output != nil && frame != nil {
+						if !isGlobalSingleton && !ref.Compiled.UsesSelf && ref.Compiled.Output != nil && frame != nil {
 							if err := rt.resolveArgsInPlace(defArgs); err != nil {
 								rt.popArgStack(base)
 								return nil, err
@@ -759,11 +824,41 @@ func (rt *Runtime) evalIRTail(expr fastExpr, node *NodeInstance, frame *outputFr
 			if err != nil {
 				return nil, err
 			}
+			if _, isSlot := leftVal.(LazySlot); isSlot {
+				leftVal, err = rt.resolveValue(leftVal)
+				if err != nil {
+					return nil, err
+				}
+			}
 			rightVal, err := rt.evalIR(e.right, node, frame)
 			if err != nil {
 				return nil, err
 			}
-			return rt.callCallbackIR(rightVal, []Value{leftVal}, e.pos, frame)
+			if _, isSlot := rightVal.(LazySlot); isSlot {
+				rightVal, err = rt.resolveValue(rightVal)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if len(e.restArgs) == 0 && len(e.namedArgs) == 0 {
+				return rt.callCallbackIR(rightVal, []Value{leftVal}, e.pos, frame)
+			}
+			restVals, err := rt.evalIRListOwned(e.restArgs, node, frame)
+			if err != nil {
+				return nil, err
+			}
+			named, err := rt.evalIRNamedArgs(e.namedArgs, node, frame)
+			if err != nil {
+				return nil, err
+			}
+			allArgs := make([]Value, 1+len(restVals))
+			allArgs[0] = leftVal
+			copy(allArgs[1:], restVals)
+			instVal, err := rt.evalCallValue(rightVal, allArgs, named, e.pos)
+			if err != nil {
+				return nil, err
+			}
+			return rt.triggerValueIR(instVal, e.pos, frame)
 
 		default:
 			return rt.evalIR(expr, node, frame)
@@ -829,26 +924,13 @@ func (rt *Runtime) prepareInPlaceReuseO1(node *NodeInstance, defArgs []Value) (b
 				return false, err
 			}
 			v = unwrapOrMarkEscape(v)
-			if ni, ok := v.(*NodeInstance); ok {
-				for p := ni; p != nil && !p.Escaped; p = p.Parent {
-					p.Escaped = true
-				}
-			} else if dr, ok := v.(*DefRefVal); ok {
-				for p := dr.Parent; p != nil && !p.Escaped; p = p.Parent {
-					p.Escaped = true
-				}
-			}
 			defArgs[i] = v
 		case *DefRefVal:
 			if x != nil {
-				for p := x.Parent; p != nil && !p.Escaped; p = p.Parent {
-					p.Escaped = true
-				}
+				markEscaped(x.Parent)
 			}
 		case *NodeInstance:
-			for p := x; p != nil && !p.Escaped; p = p.Parent {
-				p.Escaped = true
-			}
+			markEscaped(x)
 		}
 		if node.Escaped {
 			return false, nil
@@ -984,9 +1066,7 @@ func (rt *Runtime) evalIR(expr fastExpr, node *NodeInstance, frame *outputFrame)
 		for i := 0; i < e.up; i++ {
 			cur = cur.Parent
 		}
-		if cur != nil {
-			cur.Escaped = true
-		}
+		markEscaped(cur)
 		if isZeroArgDataDef(e.cd) {
 			return rt.instantiateUserDef(e.cd, cur, nil)
 		}
@@ -1006,9 +1086,7 @@ func (rt *Runtime) evalIR(expr fastExpr, node *NodeInstance, frame *outputFrame)
 		for i := 0; i < e.up; i++ {
 			node = node.Parent
 		}
-		if node != nil {
-			node.Escaped = true
-		}
+		markEscaped(node)
 		return node, nil
 
 	case *irDirectDefCall:
@@ -1059,7 +1137,7 @@ func (rt *Runtime) evalIR(expr fastExpr, node *NodeInstance, frame *outputFrame)
 		return e.ref, nil
 
 	case *irUnresolved:
-		return nil, fmt.Errorf("%s: undefined identifier %q", e.pos, e.name)
+		return nil, newRuntimeErr(ErrUndefined, e.pos, "undefined identifier %q", e.name)
 
 	case *irInterpStr:
 		var sb strings.Builder
@@ -1143,7 +1221,7 @@ func (rt *Runtime) evalIR(expr fastExpr, node *NodeInstance, frame *outputFrame)
 			case FloatVal:
 				return FloatVal{V: -n.V}, nil
 			default:
-				return nil, fmt.Errorf("%s: unary `-` expects number, got %s", e.pos, rv.TypeName())
+				return nil, newRuntimeErr(ErrType, e.pos, "unary `-` expects number, got %s", rv.TypeName())
 			}
 		case token.BANG:
 			return boxBool(!IsTruthy(rv)), nil
@@ -1151,9 +1229,9 @@ func (rt *Runtime) evalIR(expr fastExpr, node *NodeInstance, frame *outputFrame)
 			if n, ok := rv.(IntVal); ok {
 				return boxInt(^n.V), nil
 			}
-			return nil, fmt.Errorf("%s: unary `~` expects Int, got %s", e.pos, rv.TypeName())
+			return nil, newRuntimeErr(ErrType, e.pos, "unary `~` expects Int, got %s", rv.TypeName())
 		default:
-			return nil, fmt.Errorf("%s: unknown unary op %s", e.pos, e.op)
+			return nil, newRuntimeErr(ErrType, e.pos, "unknown unary op %s", e.op)
 		}
 
 	case *irBinary:
@@ -1164,11 +1242,41 @@ func (rt *Runtime) evalIR(expr fastExpr, node *NodeInstance, frame *outputFrame)
 		if err != nil {
 			return nil, err
 		}
+		if _, isSlot := leftVal.(LazySlot); isSlot {
+			leftVal, err = rt.resolveValue(leftVal)
+			if err != nil {
+				return nil, err
+			}
+		}
 		rightVal, err := rt.evalIR(e.right, node, frame)
 		if err != nil {
 			return nil, err
 		}
-		return rt.callCallbackIR(rightVal, []Value{leftVal}, e.pos, nil)
+		if _, isSlot := rightVal.(LazySlot); isSlot {
+			rightVal, err = rt.resolveValue(rightVal)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if len(e.restArgs) == 0 && len(e.namedArgs) == 0 {
+			return rt.callCallbackIR(rightVal, []Value{leftVal}, e.pos, nil)
+		}
+		restVals, err := rt.evalIRListOwned(e.restArgs, node, frame)
+		if err != nil {
+			return nil, err
+		}
+		named, err := rt.evalIRNamedArgs(e.namedArgs, node, frame)
+		if err != nil {
+			return nil, err
+		}
+		allArgs := make([]Value, 1+len(restVals))
+		allArgs[0] = leftVal
+		copy(allArgs[1:], restVals)
+		instVal, err := rt.evalCallValue(rightVal, allArgs, named, e.pos)
+		if err != nil {
+			return nil, err
+		}
+		return rt.triggerValueIR(instVal, e.pos, nil)
 
 	case *irTernary:
 		cond, err := rt.evalIR(e.cond, node, frame)
@@ -1190,6 +1298,12 @@ func (rt *Runtime) evalIR(expr fastExpr, node *NodeInstance, frame *outputFrame)
 		calleeVal, err := rt.evalIR(e.callee, node, frame)
 		if err != nil {
 			return nil, err
+		}
+		if _, isSlot := calleeVal.(LazySlot); isSlot {
+			calleeVal, err = rt.resolveValue(calleeVal)
+			if err != nil {
+				return nil, err
+			}
 		}
 		args, err := rt.evalIRListOwned(e.args, node, frame)
 		if err != nil {
@@ -1384,9 +1498,21 @@ func (rt *Runtime) evalBinaryIR(e *irBinary, node *NodeInstance, frame *outputFr
 	if err != nil {
 		return nil, err
 	}
+	if _, isSlot := lv.(LazySlot); isSlot {
+		lv, err = rt.resolveValue(lv)
+		if err != nil {
+			return nil, err
+		}
+	}
 	rv, err := rt.evalIR(e.right, node, frame)
 	if err != nil {
 		return nil, err
+	}
+	if _, isSlot := rv.(LazySlot); isSlot {
+		rv, err = rt.resolveValue(rv)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	switch e.op {
@@ -1457,7 +1583,7 @@ func (rt *Runtime) evalBinaryIR(e *irBinary, node *NodeInstance, frame *outputFr
 		}
 		cmp, err := compareNums(lv, rv)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", e.pos, err)
+			return nil, wrapRuntimePos(e.pos, err)
 		}
 		switch e.op {
 		case token.LT:
@@ -1525,12 +1651,12 @@ func (rt *Runtime) evalBinaryIR(e *irBinary, node *NodeInstance, frame *outputFr
 					return boxInt(li.V * ri.V), nil
 				case token.SLASH:
 					if ri.V == 0 {
-						return nil, fmt.Errorf("%s: division by zero", e.pos)
+						return nil, newRuntimeErr(ErrDivZero, e.pos, "division by zero")
 					}
 					return boxInt(li.V / ri.V), nil
 				case token.PERCENT:
 					if ri.V == 0 {
-						return nil, fmt.Errorf("%s: modulo by zero", e.pos)
+						return nil, newRuntimeErr(ErrModZero, e.pos, "modulo by zero")
 					}
 					return boxInt(li.V % ri.V), nil
 				}
@@ -1565,7 +1691,7 @@ func (rt *Runtime) evalBinaryIR(e *irBinary, node *NodeInstance, frame *outputFr
 		li, ok1 := lv.(IntVal)
 		ri, ok2 := rv.(IntVal)
 		if !ok1 || !ok2 {
-			return nil, fmt.Errorf("%s: bitwise operator %s requires Int operands, got %s and %s", e.pos, e.op, lv.TypeName(), rv.TypeName())
+			return nil, newRuntimeErr(ErrType, e.pos, "bitwise operator %s requires Int operands, got %s and %s", e.op, lv.TypeName(), rv.TypeName())
 		}
 		switch e.op {
 		case token.BIT_AND:
@@ -1576,22 +1702,22 @@ func (rt *Runtime) evalBinaryIR(e *irBinary, node *NodeInstance, frame *outputFr
 			return boxInt(li.V ^ ri.V), nil
 		case token.SHL:
 			if ri.V < 0 {
-				return nil, fmt.Errorf("%s: negative shift count %d", e.pos, ri.V)
+				return nil, newRuntimeErr(ErrNegShift, e.pos, "negative shift count %d", ri.V)
 			}
 			return boxInt(li.V << uint(ri.V)), nil
 		case token.SHR:
 			if ri.V < 0 {
-				return nil, fmt.Errorf("%s: negative shift count %d", e.pos, ri.V)
+				return nil, newRuntimeErr(ErrNegShift, e.pos, "negative shift count %d", ri.V)
 			}
 			return boxInt(li.V >> uint(ri.V)), nil
 		case token.USHR:
 			if ri.V < 0 {
-				return nil, fmt.Errorf("%s: negative shift count %d", e.pos, ri.V)
+				return nil, newRuntimeErr(ErrNegShift, e.pos, "negative shift count %d", ri.V)
 			}
 			return boxInt(int64(uint64(li.V) >> uint(ri.V))), nil
 		}
 	}
-	return nil, fmt.Errorf("%s: unsupported binary operator %s", e.pos, e.op)
+	return nil, newRuntimeErr(ErrType, e.pos, "unsupported binary operator %s", e.op)
 }
 
 func evalArithBoxed(lv, rv Value, op token.Type, pos token.Pos) (Value, error) {
@@ -1606,12 +1732,12 @@ func evalArithBoxed(lv, rv Value, op token.Type, pos token.Pos) (Value, error) {
 				return boxInt(li.V * ri.V), nil
 			case token.SLASH:
 				if ri.V == 0 {
-					return nil, fmt.Errorf("%s: division by zero", pos)
+					return nil, newRuntimeErr(ErrDivZero, pos, "division by zero")
 				}
 				return boxInt(li.V / ri.V), nil
 			case token.PERCENT:
 				if ri.V == 0 {
-					return nil, fmt.Errorf("%s: modulo by zero", pos)
+					return nil, newRuntimeErr(ErrModZero, pos, "modulo by zero")
 				}
 				return boxInt(li.V % ri.V), nil
 			}

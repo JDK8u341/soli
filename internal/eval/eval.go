@@ -64,6 +64,14 @@ type singletonKey struct {
 	parent  *NodeInstance
 }
 
+// DefExecCounts records how many times a compiled def entered each execution engine.
+// Populated only when Runtime.TraceDefs is non-nil (for testing/differential verification).
+type DefExecCounts struct {
+	VM  int64
+	IR  int64
+	AST int64
+}
+
 // Runtime executes a validated pure Soli AST Program.
 type Runtime struct {
 	Program         *ast.Program
@@ -81,6 +89,7 @@ type Runtime struct {
 	EnvLookup       func(string) (string, bool)
 	EnvAll          func() []string
 	Stats           Stats
+	TraceDefs       map[string]*DefExecCounts // keyed by lexical path, e.g. M.Inner.F
 	nextID          uint64
 	evalStack       []evalFrame
 	nodePool        []*NodeInstance
@@ -90,6 +99,10 @@ type Runtime struct {
 	openFDs         map[int64]*openFile
 	nextFD          int64
 	strIntern       [1024]string
+	vmRegs          []vmVal
+	vmRegTop        int
+	vmFrames        []vmFrame
+	vmSlotStack     []vmSlotRet
 	initErr         error
 }
 
@@ -110,7 +123,7 @@ func New(prog *ast.Program) *Runtime {
 		rt.initErr = err
 	} else {
 		for _, d := range stdDefs {
-			rt.TopDefs[d.Name] = compileDef(d)
+			rt.TopDefs[d.Name] = compileDef(d, d.Name)
 		}
 		rt.hostCD = rt.TopDefs["host"]
 		rt.resultCD = rt.TopDefs["result"]
@@ -124,7 +137,7 @@ func New(prog *ast.Program) *Runtime {
 	for _, decl := range prog.Decls {
 		switch d := decl.(type) {
 		case *ast.DefDecl:
-			rt.TopDefs[d.Name] = compileDef(d)
+			rt.TopDefs[d.Name] = compileDef(d, d.Name)
 		case *ast.EntryDecl:
 			rt.Entries = append(rt.Entries, d)
 		}
@@ -241,7 +254,7 @@ func (rt *Runtime) resolveNamedNode(name string, args []Value) (*NodeInstance, e
 func (rt *Runtime) instantiateUserDef(cd *compiledDef, parent *NodeInstance, args []Value) (*NodeInstance, error) {
 	d := cd.Decl
 	if len(args) != len(d.Params) {
-		return nil, fmt.Errorf("def %q expects %d parameter(s), got %d", d.Name, len(d.Params), len(args))
+		return nil, newRuntimeErr(ErrArity, token.Pos{}, "def %q expects %d parameter(s), got %d", d.Name, len(d.Params), len(args))
 	}
 
 	if len(args) > 0 {
@@ -285,6 +298,14 @@ func unwrapDoneOnly(v Value) Value {
 	return v
 }
 
+func markEscaped(node *NodeInstance) {
+	if node == nil || node.Escaped {
+		return
+	}
+	node.Escaped = true
+	markNodeEscapedDeps(node)
+}
+
 func markNodeEscapedDeps(node *NodeInstance) {
 	for cur := node; cur != nil; {
 		for i, a := range cur.ArgList {
@@ -322,7 +343,7 @@ func (rt *Runtime) acquireNode(cd *compiledDef, parent *NodeInstance, args []Val
 	node.transient = transient
 	node.Parent = parent
 	if parent != nil && !transient {
-		parent.Escaped = true
+		markEscaped(parent)
 	}
 	if len(args) > 0 {
 		if cap(node.ArgList) >= len(args) {
@@ -407,7 +428,7 @@ func (rt *Runtime) acquireBuiltinNode(b *BuiltinDef, parent *NodeInstance, args 
 	node.transient = transient
 	node.Parent = parent
 	if parent != nil && !transient {
-		parent.Escaped = true
+		markEscaped(parent)
 	}
 	if len(args) > 0 {
 		if cap(node.ArgList) >= len(args) {
@@ -457,7 +478,7 @@ func (rt *Runtime) zeroBuiltinNode(b *BuiltinDef) *NodeInstance {
 
 func (rt *Runtime) instantiateBuiltinDef(b *BuiltinDef, parent *NodeInstance, args []Value) (*NodeInstance, error) {
 	if b.ParamCount >= 0 && len(args) != b.ParamCount {
-		return nil, fmt.Errorf("built-in def %q expects %d parameter(s), got %d", b.Name, b.ParamCount, len(args))
+		return nil, newRuntimeErr(ErrArity, token.Pos{}, "built-in def %q expects %d parameter(s), got %d", b.Name, b.ParamCount, len(args))
 	}
 	if parent == nil && len(args) == 0 {
 		if b.SingletonNode != nil {
@@ -496,7 +517,7 @@ func (rt *Runtime) instantiateBuiltinDef(b *BuiltinDef, parent *NodeInstance, ar
 		node.ArgList[i] = unwrapOrMarkEscape(a)
 	}
 	if parent != nil {
-		parent.Escaped = true
+		markEscaped(parent)
 	}
 	if node.IsGlobal {
 		rt.Memo[key] = node
@@ -686,8 +707,8 @@ func (rt *Runtime) forceSlot(slot LazySlot) (Value, error) {
 	if hitCount >= 2 {
 		th.State = stateUnforced
 		slotName := owner.Compiled.SlotNames[slot.SlotIdx]
-		return nil, fmt.Errorf("%s: using target %q in %s matched multiple branches (%s and %s)",
-			secondMatchPos, slotName, owner.Display(), firstMatchPos, secondMatchPos)
+		return nil, newRuntimeErr(ErrGuardConflict, secondMatchPos, "using target %q in %s matched multiple branches (%s and %s)",
+			slotName, owner.Display(), firstMatchPos, secondMatchPos)
 	}
 	if firstGuardErr != nil {
 		th.State = stateUnforced
@@ -696,7 +717,7 @@ func (rt *Runtime) forceSlot(slot LazySlot) (Value, error) {
 	if matchedCand == nil {
 		th.State = stateUnforced
 		slotName := owner.Compiled.SlotNames[slot.SlotIdx]
-		return nil, fmt.Errorf("%s: using target %q in %s was not created (guard condition not met)", owner.Compiled.Decl.Pos, slotName, owner.Display())
+		return nil, newRuntimeErr(ErrGuardUncreated, owner.Compiled.Decl.Pos, "using target %q in %s was not created (guard condition not met)", slotName, owner.Display())
 	}
 
 	rt.Stats.ThunksForced++
@@ -810,12 +831,61 @@ func (rt *Runtime) forceRuleExpr(owner *NodeInstance, ruleIdx int, u *ast.UsingI
 	return val, nil
 }
 
+func (rt *Runtime) evalDirectSelfCallAST(call *ast.CallExpr, owner *NodeInstance) (Value, error) {
+	id := call.Callee.(*ast.Ident)
+	calleeVal, err := rt.lookupIdentWithSkip(id.Name, owner, nil, true, id.Pos)
+	if err != nil {
+		return nil, err
+	}
+	if _, isSlot := calleeVal.(LazySlot); isSlot {
+		calleeVal, err = rt.resolveValue(calleeVal)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args, err := rt.evalExprList(call.Args, owner, nil)
+	if err != nil {
+		return nil, err
+	}
+	named, err := rt.evalNamedArgs(call.NamedArgs, owner, nil)
+	if err != nil {
+		return nil, err
+	}
+	return rt.evalCallValue(calleeVal, args, named, call.Pos)
+}
+
 func (rt *Runtime) evalUsingRuleIdx(ruleIdx int, u *ast.UsingItem, owner *NodeInstance) (Value, error) {
 	if owner.Compiled != nil && ruleIdx >= 0 && ruleIdx < len(owner.Compiled.RuleExprIRs) && owner.Compiled.RuleExprIRs[ruleIdx] != nil {
 		return rt.evalIR(owner.Compiled.RuleExprIRs[ruleIdx], owner, nil)
 	}
-	if id, ok := u.Expr.(*ast.Ident); ok && isSelfBinding(u, id.Name) {
-		return rt.lookupIdentWithSkip(id.Name, owner, nil, true, id.Pos)
+	switch ex := u.Expr.(type) {
+	case *ast.Ident:
+		if isSelfBinding(u, ex.Name) {
+			return rt.lookupIdentWithSkip(ex.Name, owner, nil, true, ex.Pos)
+		}
+	case *ast.CallExpr:
+		if id, ok := ex.Callee.(*ast.Ident); ok && isSelfBinding(u, id.Name) {
+			return rt.evalDirectSelfCallAST(ex, owner)
+		}
+	case *ast.TriggerExpr:
+		switch inner := ex.Target.(type) {
+		case *ast.Ident:
+			if isSelfBinding(u, inner.Name) {
+				v, err := rt.lookupIdentWithSkip(inner.Name, owner, nil, true, inner.Pos)
+				if err != nil {
+					return nil, err
+				}
+				return rt.triggerValue(v)
+			}
+		case *ast.CallExpr:
+			if id, ok := inner.Callee.(*ast.Ident); ok && isSelfBinding(u, id.Name) {
+				v, err := rt.evalDirectSelfCallAST(inner, owner)
+				if err != nil {
+					return nil, err
+				}
+				return rt.triggerValue(v)
+			}
+		}
 	}
 	return rt.evalExpr(u.Expr, owner, nil)
 }
@@ -933,7 +1003,7 @@ func (rt *Runtime) triggerValue(v Value) (Value, error) {
 		return rt.triggerNode(node)
 	}
 
-	return nil, fmt.Errorf("cannot apply `:` (__getvalue__) to %s", v.TypeName())
+	return nil, newRuntimeErr(ErrBadTrigger, token.Pos{}, "cannot apply `:` (__getvalue__) to %s", v.TypeName())
 }
 
 func (rt *Runtime) instantiateZeroArgRef(ref *DefRefVal, pos token.Pos) (*NodeInstance, error) {
@@ -1025,10 +1095,10 @@ func (rt *Runtime) instantiateRef(ref *DefRefVal, args []Value) (*NodeInstance, 
 func (rt *Runtime) triggerNode(node *NodeInstance) (Value, error) {
 	if node.Builtin != nil {
 		if node.Builtin.OnTrigger == nil {
-			return nil, fmt.Errorf("built-in def %q has no default `:` behavior", node.Name)
+			return nil, newRuntimeErr(ErrBadTrigger, token.Pos{}, "built-in def %q has no default `:` behavior", node.Name)
 		}
 	} else if node.Compiled.Output == nil {
-		return nil, fmt.Errorf("def %q has no default `:`", node.Name)
+		return nil, newRuntimeErr(ErrBadTrigger, token.Pos{}, "def %q has no default `:`", node.Name)
 	}
 
 	// 0-arg `:` (__getvalue__) memoizes directly on the node with 3-state cycle detection
@@ -1132,14 +1202,43 @@ func (rt *Runtime) releaseOutputFrame(s *outputFrame) {
 	rt.outputFramePool = append(rt.outputFramePool, s)
 }
 
+func (rt *Runtime) recordExec(cd *compiledDef, engine int) {
+	if rt.TraceDefs == nil {
+		return
+	}
+	name := cd.qualifiedName
+	c := rt.TraceDefs[name]
+	if c == nil {
+		c = &DefExecCounts{}
+		rt.TraceDefs[name] = c
+	}
+	switch engine {
+	case 0:
+		c.VM++
+	case 1:
+		c.IR++
+	case 2:
+		c.AST++
+	}
+}
+
 func (rt *Runtime) computeOutput(node *NodeInstance) (Value, error) {
+	if node.Compiled != nil && node.Compiled.vm != nil && (node.transient || node.Compiled.SlotCount == 0) {
+		return rt.runVM(node.Compiled.vm, node.Parent, node.ArgList)
+	}
 	scope := rt.acquireOutputFrame()
 	for {
 		var val Value
 		var err error
 		if ir := node.Compiled.OutputIR; ir != nil {
+			if rt.TraceDefs != nil {
+				rt.recordExec(node.Compiled, 1)
+			}
 			val, err = rt.evalIRTail(ir, node, scope)
 		} else {
+			if rt.TraceDefs != nil {
+				rt.recordExec(node.Compiled, 2)
+			}
 			val, err = rt.evalExprTail(node.Compiled.Output, node, scope, true)
 		}
 		if err != nil {
@@ -1232,11 +1331,23 @@ func (rt *Runtime) evalPipeExpr(e *ast.PipeExpr, node *NodeInstance, frame *outp
 	if err != nil {
 		return nil, err
 	}
+	if _, isSlot := leftVal.(LazySlot); isSlot {
+		leftVal, err = rt.resolveValue(leftVal)
+		if err != nil {
+			return nil, err
+		}
+	}
 	switch r := e.Right.(type) {
 	case *ast.CallExpr:
 		calleeVal, err := rt.evalExpr(r.Callee, node, frame)
 		if err != nil {
 			return nil, err
+		}
+		if _, isSlot := calleeVal.(LazySlot); isSlot {
+			calleeVal, err = rt.resolveValue(calleeVal)
+			if err != nil {
+				return nil, err
+			}
 		}
 		restArgs, err := rt.evalExprList(r.Args, node, frame)
 		if err != nil {
@@ -1262,6 +1373,12 @@ func (rt *Runtime) evalPipeExpr(e *ast.PipeExpr, node *NodeInstance, frame *outp
 		rightVal, err := rt.evalExpr(e.Right, node, frame)
 		if err != nil {
 			return nil, err
+		}
+		if _, isSlot := rightVal.(LazySlot); isSlot {
+			rightVal, err = rt.resolveValue(rightVal)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if tail {
 			instVal, err := rt.evalCallValue(rightVal, []Value{leftVal}, nil, e.Pos)
@@ -1310,6 +1427,12 @@ func (rt *Runtime) evalExprList(exprs []ast.Expr, node *NodeInstance, frame *out
 		v, err := rt.evalExpr(ex, node, frame)
 		if err != nil {
 			return nil, err
+		}
+		if _, isSlot := v.(LazySlot); isSlot {
+			v, err = rt.resolveValue(v)
+			if err != nil {
+				return nil, err
+			}
 		}
 		out[i] = v
 	}
@@ -1407,7 +1530,7 @@ func (rt *Runtime) evalExpr(expr ast.Expr, node *NodeInstance, frame *outputFram
 			case FloatVal:
 				return FloatVal{V: -n.V}, nil
 			default:
-				return nil, fmt.Errorf("%s: unary `-` expects number, got %s", e.Pos, rv.TypeName())
+				return nil, newRuntimeErr(ErrType, e.Pos, "unary `-` expects number, got %s", rv.TypeName())
 			}
 		case token.BANG:
 			return BoolVal{V: !IsTruthy(rv)}, nil
@@ -1415,9 +1538,9 @@ func (rt *Runtime) evalExpr(expr ast.Expr, node *NodeInstance, frame *outputFram
 			if n, ok := rv.(IntVal); ok {
 				return IntVal{V: ^n.V}, nil
 			}
-			return nil, fmt.Errorf("%s: unary `~` expects Int, got %s", e.Pos, rv.TypeName())
+			return nil, newRuntimeErr(ErrType, e.Pos, "unary `~` expects Int, got %s", rv.TypeName())
 		default:
-			return nil, fmt.Errorf("%s: unknown unary op %s", e.Pos, e.Op)
+			return nil, newRuntimeErr(ErrType, e.Pos, "unknown unary op %s", e.Op)
 		}
 
 	case *ast.BinaryExpr:
@@ -1433,6 +1556,12 @@ func (rt *Runtime) evalExpr(expr ast.Expr, node *NodeInstance, frame *outputFram
 		calleeVal, err := rt.evalExpr(e.Callee, node, frame)
 		if err != nil {
 			return nil, err
+		}
+		if _, isSlot := calleeVal.(LazySlot); isSlot {
+			calleeVal, err = rt.resolveValue(calleeVal)
+			if err != nil {
+				return nil, err
+			}
 		}
 		args, err := rt.evalExprList(e.Args, node, frame)
 		if err != nil {
@@ -1475,6 +1604,12 @@ func (rt *Runtime) evalNamedArgs(named []ast.NamedArg, node *NodeInstance, frame
 		v, err := rt.evalExpr(na.Value, node, frame)
 		if err != nil {
 			return nil, err
+		}
+		if _, isSlot := v.(LazySlot); isSlot {
+			v, err = rt.resolveValue(v)
+			if err != nil {
+				return nil, err
+			}
 		}
 		out[i] = namedArgVal{Name: na.Name, Val: v, Pos: na.Pos}
 	}
@@ -1538,6 +1673,12 @@ func (rt *Runtime) resolveDefArgs(cd *compiledDef, parent *NodeInstance, posArgs
 		if err != nil {
 			return nil, err
 		}
+		if _, isSlot := dv.(LazySlot); isSlot {
+			dv, err = rt.resolveValue(dv)
+			if err != nil {
+				return nil, err
+			}
+		}
 		args[i] = dv
 		bound[i] = true
 	}
@@ -1580,7 +1721,7 @@ func (rt *Runtime) evalCallValue(calleeVal Value, posArgs []Value, namedArgs []n
 			return rt.instantiateDefWithNamed(c.Compiled, c.Parent, posArgs, namedArgs, pos)
 		}
 		if len(namedArgs) > 0 {
-			return nil, fmt.Errorf("%s: built-in def %q does not accept named arguments", pos, c.Name)
+			return nil, newRuntimeErr(ErrInvalidArg, pos, "built-in def %q does not accept named arguments", c.Name)
 		}
 		return rt.instantiateRef(c, posArgs)
 	case *NodeInstance:
@@ -1590,9 +1731,9 @@ func (rt *Runtime) evalCallValue(calleeVal Value, posArgs []Value, namedArgs []n
 		if len(posArgs) == 0 && len(namedArgs) == 0 && isZeroArgDataDef(c.Compiled) {
 			return c, nil
 		}
-		return nil, fmt.Errorf("%s: cannot call Node %q with positional args (use `:` to trigger or `(field = val)` to copy-update)", pos, c.Name)
+		return nil, newRuntimeErr(ErrType, pos, "cannot call Node %q with positional args (use `:` to trigger or `(field = val)` to copy-update)", c.Name)
 	default:
-		return nil, fmt.Errorf("%s: cannot instantiate %s", pos, calleeVal.TypeName())
+		return nil, newRuntimeErr(ErrType, pos, "cannot instantiate %s", calleeVal.TypeName())
 	}
 }
 
@@ -1621,13 +1762,13 @@ func (rt *Runtime) evalFieldAccess(obj Value, field string, pos token.Pos) (Valu
 	}
 	inst, ok := obj.(*NodeInstance)
 	if !ok {
-		return nil, fmt.Errorf("%s: member access `.%s` expects Node or module def, got %s", pos, field, obj.TypeName())
+		return nil, newRuntimeErr(ErrType, pos, "member access `.%s` expects Node or module def, got %s", field, obj.TypeName())
 	}
 	if inst.Builtin != nil {
 		if sub, ok := inst.Builtin.Nested[field]; ok {
 			return &DefRefVal{Name: sub.Name, Builtin: sub}, nil
 		}
-		return nil, fmt.Errorf("%s: built-in module %q has no member %q", pos, inst.Name, field)
+		return nil, newRuntimeErr(ErrUndefined, pos, "built-in module %q has no member %q", inst.Name, field)
 	}
 	if pi, ok := inst.Compiled.paramIndex(field); ok {
 		return inst.ArgList[pi], nil
@@ -1644,7 +1785,7 @@ func (rt *Runtime) evalFieldAccess(obj Value, field string, pos token.Pos) (Valu
 	if sub, ok := inst.Compiled.BuiltinNested[field]; ok {
 		return &DefRefVal{Name: sub.Name, Builtin: sub}, nil
 	}
-	return nil, fmt.Errorf("%s: def %q has no field, slot, or nested def %q", pos, inst.Name, field)
+	return nil, newRuntimeErr(ErrUndefined, pos, "def %q has no field, slot, or nested def %q", inst.Name, field)
 }
 
 func (rt *Runtime) lookupIdent(name string, node *NodeInstance, frame *outputFrame, pos token.Pos) (Value, error) {
@@ -1691,7 +1832,7 @@ func (rt *Runtime) lookupIdentWithSkip(name string, node *NodeInstance, frame *o
 		return &DefRefVal{Name: b.Name, Builtin: b}, nil
 	}
 
-	return nil, fmt.Errorf("%s: undefined identifier %q", pos, name)
+	return nil, newRuntimeErr(ErrUndefined, pos, "undefined identifier %q", name)
 }
 
 func (rt *Runtime) evalBinary(e *ast.BinaryExpr, node *NodeInstance, frame *outputFrame) (Value, error) {
@@ -1744,9 +1885,21 @@ func (rt *Runtime) evalBinary(e *ast.BinaryExpr, node *NodeInstance, frame *outp
 	if err != nil {
 		return nil, err
 	}
+	if _, isSlot := lv.(LazySlot); isSlot {
+		lv, err = rt.resolveValue(lv)
+		if err != nil {
+			return nil, err
+		}
+	}
 	rv, err := rt.evalExpr(e.Right, node, frame)
 	if err != nil {
 		return nil, err
+	}
+	if _, isSlot := rv.(LazySlot); isSlot {
+		rv, err = rt.resolveValue(rv)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	switch e.Op {
@@ -1805,7 +1958,7 @@ func (rt *Runtime) evalBinary(e *ast.BinaryExpr, node *NodeInstance, frame *outp
 		}
 		cmp, err := compareNums(lv, rv)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", e.Pos, err)
+			return nil, wrapRuntimePos(e.Pos, err)
 		}
 		switch e.Op {
 		case token.LT:
@@ -1859,7 +2012,7 @@ func (rt *Runtime) evalBinary(e *ast.BinaryExpr, node *NodeInstance, frame *outp
 		li, ok1 := lv.(IntVal)
 		ri, ok2 := rv.(IntVal)
 		if !ok1 || !ok2 {
-			return nil, fmt.Errorf("%s: bitwise operator %s requires Int operands, got %s and %s", e.Pos, e.Op, lv.TypeName(), rv.TypeName())
+			return nil, newRuntimeErr(ErrType, e.Pos, "bitwise operator %s requires Int operands, got %s and %s", e.Op, lv.TypeName(), rv.TypeName())
 		}
 		switch e.Op {
 		case token.BIT_AND:
@@ -1870,22 +2023,22 @@ func (rt *Runtime) evalBinary(e *ast.BinaryExpr, node *NodeInstance, frame *outp
 			return IntVal{V: li.V ^ ri.V}, nil
 		case token.SHL:
 			if ri.V < 0 {
-				return nil, fmt.Errorf("%s: negative shift count %d", e.Pos, ri.V)
+				return nil, newRuntimeErr(ErrNegShift, e.Pos, "negative shift count %d", ri.V)
 			}
 			return IntVal{V: li.V << uint(ri.V)}, nil
 		case token.SHR:
 			if ri.V < 0 {
-				return nil, fmt.Errorf("%s: negative shift count %d", e.Pos, ri.V)
+				return nil, newRuntimeErr(ErrNegShift, e.Pos, "negative shift count %d", ri.V)
 			}
 			return IntVal{V: li.V >> uint(ri.V)}, nil
 		case token.USHR:
 			if ri.V < 0 {
-				return nil, fmt.Errorf("%s: negative shift count %d", e.Pos, ri.V)
+				return nil, newRuntimeErr(ErrNegShift, e.Pos, "negative shift count %d", ri.V)
 			}
 			return IntVal{V: int64(uint64(li.V) >> uint(ri.V))}, nil
 		}
 	}
-	return nil, fmt.Errorf("%s: unsupported binary operator %s", e.Pos, e.Op)
+	return nil, newRuntimeErr(ErrType, e.Pos, "unsupported binary operator %s", e.Op)
 }
 
 func evalArith(lv, rv Value, op token.Type, pos token.Pos) (Value, error) {
@@ -1900,12 +2053,12 @@ func evalArith(lv, rv Value, op token.Type, pos token.Pos) (Value, error) {
 				return IntVal{V: li.V * ri.V}, nil
 			case token.SLASH:
 				if ri.V == 0 {
-					return nil, fmt.Errorf("%s: division by zero", pos)
+					return nil, newRuntimeErr(ErrDivZero, pos, "division by zero")
 				}
 				return IntVal{V: li.V / ri.V}, nil
 			case token.PERCENT:
 				if ri.V == 0 {
-					return nil, fmt.Errorf("%s: modulo by zero", pos)
+					return nil, newRuntimeErr(ErrModZero, pos, "modulo by zero")
 				}
 				return IntVal{V: li.V % ri.V}, nil
 			}
@@ -1915,7 +2068,7 @@ func evalArith(lv, rv Value, op token.Type, pos token.Pos) (Value, error) {
 	lf, ok1 := toFloat(lv)
 	rf, ok2 := toFloat(rv)
 	if !ok1 || !ok2 {
-		return nil, fmt.Errorf("%s: operator %s unsupported for %s and %s", pos, op, lv.TypeName(), rv.TypeName())
+		return nil, newRuntimeErr(ErrType, pos, "operator %s unsupported for %s and %s", op, lv.TypeName(), rv.TypeName())
 	}
 	switch op {
 	case token.PLUS:
@@ -1926,11 +2079,11 @@ func evalArith(lv, rv Value, op token.Type, pos token.Pos) (Value, error) {
 		return FloatVal{V: lf * rf}, nil
 	case token.SLASH:
 		if rf == 0 {
-			return nil, fmt.Errorf("%s: division by zero", pos)
+			return nil, newRuntimeErr(ErrDivZero, pos, "division by zero")
 		}
 		return FloatVal{V: lf / rf}, nil
 	default:
-		return nil, fmt.Errorf("%s: operator %s requires Int operands", pos, op)
+		return nil, newRuntimeErr(ErrType, pos, "operator %s requires Int operands", op)
 	}
 }
 

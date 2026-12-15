@@ -1,0 +1,373 @@
+// aeadx — Pure RFC 8439 ChaCha20, 5×26-bit Radix Poly1305, ChaCha20-Poly1305 AEAD,
+// and BOX1 (HKDF-SHA256 + AEAD) envelope (#30). 100% 4-keyword Pure Soli + VM.
+
+import "./binx.soli"
+import "./cryptox.soli"
+
+def aeadx {
+    // --- RFC 8439 ChaCha20 (16 unboxed 32-bit state words, zero heap allocation in rounds!) ---
+    // One double-round (4 column QRs + 4 diagonal QRs) completely unboxed in VM registers.
+    def chacha_double_rounds(rem, x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15) {
+        // Col 0: (0,4,8,12)
+        using (x0 + x4) & 0xFFFFFFFF -> a0
+        using bits.rotl32(x12 ^ a0, 16): -> d0
+        using (x8 + d0) & 0xFFFFFFFF -> c0
+        using bits.rotl32(x4 ^ c0, 12): -> b0
+        using (a0 + b0) & 0xFFFFFFFF -> y0
+        using bits.rotl32(d0 ^ y0, 8): -> y12
+        using (c0 + y12) & 0xFFFFFFFF -> y8
+        using bits.rotl32(b0 ^ y8, 7): -> y4
+
+        // Col 1: (1,5,9,13)
+        using (x1 + x5) & 0xFFFFFFFF -> a1
+        using bits.rotl32(x13 ^ a1, 16): -> d1
+        using (x9 + d1) & 0xFFFFFFFF -> c1
+        using bits.rotl32(x5 ^ c1, 12): -> b1
+        using (a1 + b1) & 0xFFFFFFFF -> y1
+        using bits.rotl32(d1 ^ y1, 8): -> y13
+        using (c1 + y13) & 0xFFFFFFFF -> y9
+        using bits.rotl32(b1 ^ y9, 7): -> y5
+
+        // Col 2: (2,6,10,14)
+        using (x2 + x6) & 0xFFFFFFFF -> a2
+        using bits.rotl32(x14 ^ a2, 16): -> d2
+        using (x10 + d2) & 0xFFFFFFFF -> c2
+        using bits.rotl32(x6 ^ c2, 12): -> b2
+        using (a2 + b2) & 0xFFFFFFFF -> y2
+        using bits.rotl32(d2 ^ y2, 8): -> y14
+        using (c2 + y14) & 0xFFFFFFFF -> y10
+        using bits.rotl32(b2 ^ y10, 7): -> y6
+
+        // Col 3: (3,7,11,15)
+        using (x3 + x7) & 0xFFFFFFFF -> a3
+        using bits.rotl32(x15 ^ a3, 16): -> d3
+        using (x11 + d3) & 0xFFFFFFFF -> c3
+        using bits.rotl32(x7 ^ c3, 12): -> b3
+        using (a3 + b3) & 0xFFFFFFFF -> y3
+        using bits.rotl32(d3 ^ y3, 8): -> y15
+        using (c3 + y15) & 0xFFFFFFFF -> y11
+        using bits.rotl32(b3 ^ y11, 7): -> y7
+
+        // Diag 0: (0,5,10,15)
+        using (y0 + y5) & 0xFFFFFFFF -> e0
+        using bits.rotl32(y15 ^ e0, 16): -> h0
+        using (y10 + h0) & 0xFFFFFFFF -> g0
+        using bits.rotl32(y5 ^ g0, 12): -> f0
+        using (e0 + f0) & 0xFFFFFFFF -> z0
+        using bits.rotl32(h0 ^ z0, 8): -> z15
+        using (g0 + z15) & 0xFFFFFFFF -> z10
+        using bits.rotl32(f0 ^ z10, 7): -> z5
+
+        // Diag 1: (1,6,11,12)
+        using (y1 + y6) & 0xFFFFFFFF -> e1
+        using bits.rotl32(y12 ^ e1, 16): -> h1
+        using (y11 + h1) & 0xFFFFFFFF -> g1
+        using bits.rotl32(y6 ^ g1, 12): -> f1
+        using (e1 + f1) & 0xFFFFFFFF -> z1
+        using bits.rotl32(h1 ^ z1, 8): -> z12
+        using (g1 + z12) & 0xFFFFFFFF -> z11
+        using bits.rotl32(f1 ^ z11, 7): -> z6
+
+        // Diag 2: (2,7,8,13)
+        using (y2 + y7) & 0xFFFFFFFF -> e2
+        using bits.rotl32(y13 ^ e2, 16): -> h2
+        using (y8 + h2) & 0xFFFFFFFF -> g2
+        using bits.rotl32(y7 ^ g2, 12): -> f2
+        using (e2 + f2) & 0xFFFFFFFF -> z2
+        using bits.rotl32(h2 ^ z2, 8): -> z13
+        using (g2 + z13) & 0xFFFFFFFF -> z8
+        using bits.rotl32(f2 ^ z8, 7): -> z7
+
+        // Diag 3: (3,4,9,14)
+        using (y3 + y4) & 0xFFFFFFFF -> e3
+        using bits.rotl32(y14 ^ e3, 16): -> h3
+        using (y9 + h3) & 0xFFFFFFFF -> g3
+        using bits.rotl32(y4 ^ g3, 12): -> f3
+        using (e3 + f3) & 0xFFFFFFFF -> z3
+        using bits.rotl32(h3 ^ z3, 8): -> z14
+        using (g3 + z14) & 0xFFFFFFFF -> z9
+        using bits.rotl32(f3 ^ z9, 7): -> z4
+
+        rem <= 0 ? (x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15) :
+        chacha_double_rounds(rem - 1, z0, z1, z2, z3, z4, z5, z6, z7, z8, z9, z10, z11, z12, z13, z14, z15):
+    }
+
+    def chacha20_block_words(k0, k1, k2, k3, k4, k5, k6, k7, n0, n1, n2, ctr) {
+        using chacha_double_rounds(
+            10,
+            0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
+            k0, k1, k2, k3, k4, k5, k6, k7,
+            ctr & 0xFFFFFFFF, n0, n1, n2
+        ): -> r
+        (
+            (tuple.get(r, 0): + 0x61707865) & 0xFFFFFFFF,
+            (tuple.get(r, 1): + 0x3320646e) & 0xFFFFFFFF,
+            (tuple.get(r, 2): + 0x79622d32) & 0xFFFFFFFF,
+            (tuple.get(r, 3): + 0x6b206574) & 0xFFFFFFFF,
+            (tuple.get(r, 4): + k0) & 0xFFFFFFFF,
+            (tuple.get(r, 5): + k1) & 0xFFFFFFFF,
+            (tuple.get(r, 6): + k2) & 0xFFFFFFFF,
+            (tuple.get(r, 7): + k3) & 0xFFFFFFFF,
+            (tuple.get(r, 8): + k4) & 0xFFFFFFFF,
+            (tuple.get(r, 9): + k5) & 0xFFFFFFFF,
+            (tuple.get(r, 10): + k6) & 0xFFFFFFFF,
+            (tuple.get(r, 11): + k7) & 0xFFFFFFFF,
+            (tuple.get(r, 12): + (ctr & 0xFFFFFFFF)) & 0xFFFFFFFF,
+            (tuple.get(r, 13): + n0) & 0xFFFFFFFF,
+            (tuple.get(r, 14): + n1) & 0xFFFFFFFF,
+            (tuple.get(r, 15): + n2) & 0xFFFFFFFF
+        )
+    }
+
+    def write_u32_le_xor(src, off, w, out) {
+        using bytes.get_u32_le(src, off): ^ w -> x
+        using iarray.set(out, off, x & 0xFF): -> o1
+        using iarray.set(o1, off + 1, (x >>> 8) & 0xFF): -> o2
+        using iarray.set(o2, off + 2, (x >>> 16) & 0xFF): -> o3
+        iarray.set(o3, off + 3, (x >>> 24) & 0xFF):
+    }
+
+    def xor_full_block(src, off, ks, out) {
+        using write_u32_le_xor(src, off, tuple.get(ks, 0):, out): -> o0
+        using write_u32_le_xor(src, off + 4, tuple.get(ks, 1):, o0): -> o1
+        using write_u32_le_xor(src, off + 8, tuple.get(ks, 2):, o1): -> o2
+        using write_u32_le_xor(src, off + 12, tuple.get(ks, 3):, o2): -> o3
+        using write_u32_le_xor(src, off + 16, tuple.get(ks, 4):, o3): -> o4
+        using write_u32_le_xor(src, off + 20, tuple.get(ks, 5):, o4): -> o5
+        using write_u32_le_xor(src, off + 24, tuple.get(ks, 6):, o5): -> o6
+        using write_u32_le_xor(src, off + 28, tuple.get(ks, 7):, o6): -> o7
+        using write_u32_le_xor(src, off + 32, tuple.get(ks, 8):, o7): -> o8
+        using write_u32_le_xor(src, off + 36, tuple.get(ks, 9):, o8): -> o9
+        using write_u32_le_xor(src, off + 40, tuple.get(ks, 10):, o9): -> o10
+        using write_u32_le_xor(src, off + 44, tuple.get(ks, 11):, o10): -> o11
+        using write_u32_le_xor(src, off + 48, tuple.get(ks, 12):, o11): -> o12
+        using write_u32_le_xor(src, off + 52, tuple.get(ks, 13):, o12): -> o13
+        using write_u32_le_xor(src, off + 56, tuple.get(ks, 14):, o13): -> o14
+        write_u32_le_xor(src, off + 60, tuple.get(ks, 15):, o14):
+    }
+
+    def xor_partial_block(src, off, i, rem, ks, out) {
+        using tuple.get(ks, i >>> 2): -> w
+        using (w >>> ((i & 3) << 3)) & 0xFF -> kb
+        i >= rem ? out :
+        xor_partial_block(src, off, i + 1, rem, ks, iarray.set(out, off + i, bytes.get(src, off + i): ^ kb):):
+    }
+
+    def chacha_xor_loop(src, off, n, k0, k1, k2, k3, k4, k5, k6, k7, n0, n1, n2, ctr, out) {
+        using chacha20_block_words(k0, k1, k2, k3, k4, k5, k6, k7, n0, n1, n2, ctr): -> ks
+        off >= n ? (iarray.to_bytes(out, 0, n):, ctr) :
+        off + 64 <= n
+            ? chacha_xor_loop(src, off + 64, n, k0, k1, k2, k3, k4, k5, k6, k7, n0, n1, n2, (ctr + 1) & 0xFFFFFFFF, xor_full_block(src, off, ks, out):):
+            : (iarray.to_bytes(xor_partial_block(src, off, 0, n - off, ks, out):, 0, n):, (ctr + 1) & 0xFFFFFFFF)
+    }
+
+    def chacha20_xor_chunk(key, nonce, ctr, chunk) {
+        using bytes.len(chunk): -> n
+        n == 0 ? (bytes.empty:, ctr) :
+        chacha_xor_loop(
+            chunk, 0, n,
+            bytes.get_u32_le(key, 0):, bytes.get_u32_le(key, 4):,
+            bytes.get_u32_le(key, 8):, bytes.get_u32_le(key, 12):,
+            bytes.get_u32_le(key, 16):, bytes.get_u32_le(key, 20):,
+            bytes.get_u32_le(key, 24):, bytes.get_u32_le(key, 28):,
+            bytes.get_u32_le(nonce, 0):, bytes.get_u32_le(nonce, 4):, bytes.get_u32_le(nonce, 8):,
+            ctr, iarray.make(n, 0):
+        ):
+    }
+
+    def chacha20_otk(key, nonce) {
+        using chacha20_block_words(
+            bytes.get_u32_le(key, 0):, bytes.get_u32_le(key, 4):,
+            bytes.get_u32_le(key, 8):, bytes.get_u32_le(key, 12):,
+            bytes.get_u32_le(key, 16):, bytes.get_u32_le(key, 20):,
+            bytes.get_u32_le(key, 24):, bytes.get_u32_le(key, 28):,
+            bytes.get_u32_le(nonce, 0):, bytes.get_u32_le(nonce, 4):, bytes.get_u32_le(nonce, 8):,
+            0
+        ): -> ks
+        bytes.concat(
+            bytes.u32_le(tuple.get(ks, 0):):, bytes.u32_le(tuple.get(ks, 1):):,
+            bytes.u32_le(tuple.get(ks, 2):):, bytes.u32_le(tuple.get(ks, 3):):,
+            bytes.u32_le(tuple.get(ks, 4):):, bytes.u32_le(tuple.get(ks, 5):):,
+            bytes.u32_le(tuple.get(ks, 6):):, bytes.u32_le(tuple.get(ks, 7):):
+        ):
+    }
+
+    // --- RFC 8439 Poly1305 (5×26-bit radix, unboxed 64-bit arithmetic, streaming) ---
+    // State: (h0, h1, h2, h3, h4, r0, r1, r2, r3, r4, s1, s2, s3, s4, pad0, pad1, pad2, pad3, carry_bytes)
+    def poly1305_init(key32) {
+        using bytes.get_u32_le(key32, 0): -> t0
+        using bytes.get_u32_le(key32, 4): -> t1
+        using bytes.get_u32_le(key32, 8): -> t2
+        using bytes.get_u32_le(key32, 12): -> t3
+        using t0 & 0x3FFFFFF -> r0
+        using ((t0 >>> 26) | (t1 << 6)) & 0x3FFFF03 -> r1
+        using ((t1 >>> 20) | (t2 << 12)) & 0x3FFC0FF -> r2
+        using ((t2 >>> 14) | (t3 << 18)) & 0x3F03FFF -> r3
+        using (t3 >>> 8) & 0x00FFFFF -> r4
+        (
+            0, 0, 0, 0, 0,
+            r0, r1, r2, r3, r4,
+            r1 * 5, r2 * 5, r3 * 5, r4 * 5,
+            bytes.get_u32_le(key32, 16):, bytes.get_u32_le(key32, 20):,
+            bytes.get_u32_le(key32, 24):, bytes.get_u32_le(key32, 28):,
+            bytes.empty:
+        )
+    }
+
+    def poly_blocks(bs, off, limit, hibit, h0, h1, h2, h3, h4, r0, r1, r2, r3, r4, s1, s2, s3, s4) {
+        using bytes.get_u32_le(bs, off): -> t0
+        using bytes.get_u32_le(bs, off + 4): -> t1
+        using bytes.get_u32_le(bs, off + 8): -> t2
+        using bytes.get_u32_le(bs, off + 12): -> t3
+        using h0 + (t0 & 0x3FFFFFF) -> a0
+        using h1 + (((t0 >>> 26) | (t1 << 6)) & 0x3FFFFFF) -> a1
+        using h2 + (((t1 >>> 20) | (t2 << 12)) & 0x3FFFFFF) -> a2
+        using h3 + (((t2 >>> 14) | (t3 << 18)) & 0x3FFFFFF) -> a3
+        using h4 + ((t3 >>> 8) | hibit) -> a4
+
+        using a0 * r0 + a1 * s4 + a2 * s3 + a3 * s2 + a4 * s1 -> d0
+        using a0 * r1 + a1 * r0 + a2 * s4 + a3 * s3 + a4 * s2 -> d1
+        using a0 * r2 + a1 * r1 + a2 * r0 + a3 * s4 + a4 * s3 -> d2
+        using a0 * r3 + a1 * r2 + a2 * r1 + a3 * r0 + a4 * s4 -> d3
+        using a0 * r4 + a1 * r3 + a2 * r2 + a3 * r1 + a4 * r0 -> d4
+
+        using d0 >>> 26 -> c0
+        using d0 & 0x3FFFFFF -> n0
+        using d1 + c0 -> e1
+        using e1 >>> 26 -> c1
+        using e1 & 0x3FFFFFF -> n1
+        using d2 + c1 -> e2
+        using e2 >>> 26 -> c2
+        using e2 & 0x3FFFFFF -> n2
+        using d3 + c2 -> e3
+        using e3 >>> 26 -> c3
+        using e3 & 0x3FFFFFF -> n3
+        using d4 + c3 -> e4
+        using e4 >>> 26 -> c4
+        using e4 & 0x3FFFFFF -> n4
+        using n0 + c4 * 5 -> f0
+        using f0 >>> 26 -> c5
+        using f0 & 0x3FFFFFF -> m0
+        using n1 + c5 -> m1
+
+        off >= limit ? (h0, h1, h2, h3, h4) :
+        poly_blocks(bs, off + 16, limit, hibit, m0, m1, n2, n3, n4, r0, r1, r2, r3, r4, s1, s2, s3, s4):
+    }
+
+    def poly1305_update(st, chunk) {
+        using bytes.len(chunk): -> cn
+        using tuple.get(st, 18): -> carry
+        using bytes.is_empty(carry): ? chunk : bytes.concat(carry, chunk): -> buf
+        using bytes.len(buf): -> bn
+        using bn - (bn & 15) -> full
+        using poly_blocks(
+            buf, 0, full, 1 << 24,
+            tuple.get(st, 0):, tuple.get(st, 1):, tuple.get(st, 2):, tuple.get(st, 3):, tuple.get(st, 4):,
+            tuple.get(st, 5):, tuple.get(st, 6):, tuple.get(st, 7):, tuple.get(st, 8):, tuple.get(st, 9):,
+            tuple.get(st, 10):, tuple.get(st, 11):, tuple.get(st, 12):, tuple.get(st, 13):
+        ): -> nh
+        using full == bn ? bytes.empty: : bytes.slice(buf, full, bn): -> next_carry
+        cn == 0 ? st :
+        full == 0 ? (
+            tuple.get(st, 0):, tuple.get(st, 1):, tuple.get(st, 2):, tuple.get(st, 3):, tuple.get(st, 4):,
+            tuple.get(st, 5):, tuple.get(st, 6):, tuple.get(st, 7):, tuple.get(st, 8):, tuple.get(st, 9):,
+            tuple.get(st, 10):, tuple.get(st, 11):, tuple.get(st, 12):, tuple.get(st, 13):,
+            tuple.get(st, 14):, tuple.get(st, 15):, tuple.get(st, 16):, tuple.get(st, 17):,
+            buf
+        ) :
+        (
+            tuple.get(nh, 0):, tuple.get(nh, 1):, tuple.get(nh, 2):, tuple.get(nh, 3):, tuple.get(nh, 4):,
+            tuple.get(st, 5):, tuple.get(st, 6):, tuple.get(st, 7):, tuple.get(st, 8):, tuple.get(st, 9):,
+            tuple.get(st, 10):, tuple.get(st, 11):, tuple.get(st, 12):, tuple.get(st, 13):,
+            tuple.get(st, 14):, tuple.get(st, 15):, tuple.get(st, 16):, tuple.get(st, 17):,
+            next_carry
+        )
+    }
+
+    def poly1305_pad16(st) {
+        using tuple.get(st, 18): -> carry
+        using bytes.len(carry): -> rem
+        rem == 0 ? st : poly1305_update(st, bytes.repeat(0, 16 - rem):):
+    }
+
+    def poly1305_final(st) {
+        using tuple.get(st, 18): -> carry
+        using bytes.len(carry): -> rem
+        using rem > 0 ? bytes.concat(carry, bytes.from_list([1]):, bytes.repeat(0, 15 - rem):): : bytes.empty: -> last_blk
+        using rem > 0
+            ? poly_blocks(
+                last_blk, 0, 16, 0,
+                tuple.get(st, 0):, tuple.get(st, 1):, tuple.get(st, 2):, tuple.get(st, 3):, tuple.get(st, 4):,
+                tuple.get(st, 5):, tuple.get(st, 6):, tuple.get(st, 7):, tuple.get(st, 8):, tuple.get(st, 9):,
+                tuple.get(st, 10):, tuple.get(st, 11):, tuple.get(st, 12):, tuple.get(st, 13):
+            ):
+            : (tuple.get(st, 0):, tuple.get(st, 1):, tuple.get(st, 2):, tuple.get(st, 3):, tuple.get(st, 4):) -> fh
+
+        // Full carry chain & conditional subtract p = 2^130 - 5
+        using tuple.get(fh, 0): -> a0
+        using tuple.get(fh, 1): -> a1
+        using tuple.get(fh, 2): -> a2
+        using tuple.get(fh, 3): -> a3
+        using tuple.get(fh, 4): -> a4
+
+        using a1 >>> 26 -> c1
+        using a1 & 0x3FFFFFF -> b1
+        using a2 + c1 -> t2
+        using t2 >>> 26 -> c2
+        using t2 & 0x3FFFFFF -> b2
+        using a3 + c2 -> t3
+        using t3 >>> 26 -> c3
+        using t3 & 0x3FFFFFF -> b3
+        using a4 + c3 -> t4
+        using t4 >>> 26 -> c4
+        using t4 & 0x3FFFFFF -> b4
+        using a0 + c4 * 5 -> t0
+        using t0 >>> 26 -> c0
+        using t0 & 0x3FFFFFF -> b0
+        using b1 + c0 -> b1_f
+
+        // Compute g = h + 5 - 2^130
+        using b0 + 5 -> g0t
+        using g0t & 0x3FFFFFF -> g0
+        using b1_f + (g0t >>> 26) -> g1t
+        using g1t & 0x3FFFFFF -> g1
+        using b2 + (g1t >>> 26) -> g2t
+        using g2t & 0x3FFFFFF -> g2
+        using b3 + (g2t >>> 26) -> g3t
+        using g3t & 0x3FFFFFF -> g3
+        using b4 + (g3t >>> 26) - (1 << 26) -> g4
+        // Select g if g4 >= 0 (i.e. h >= 2^130 - 5), else b
+        using g4 >= 0 -> use_g
+        using use_g ? g0 : b0 -> f0
+        using use_g ? g1 : b1_f -> f1
+        using use_g ? g2 : b2 -> f2
+        using use_g ? g3 : b3 -> f3
+        using use_g ? g4 : b4 -> f4
+
+        // Pack 5×26-bit limbs into 4×32-bit words + add s (pad0..pad3) mod 2^128
+        using ((f0 | (f1 << 26)) & 0xFFFFFFFF) + tuple.get(st, 14): -> w0
+        using (((f1 >>> 6) | (f2 << 20)) & 0xFFFFFFFF) + tuple.get(st, 15): + (w0 >>> 32) -> w1
+        using (((f2 >>> 12) | (f3 << 14)) & 0xFFFFFFFF) + tuple.get(st, 16): + (w1 >>> 32) -> w2
+        using (((f3 >>> 18) | (f4 << 8)) & 0xFFFFFFFF) + tuple.get(st, 17): + (w2 >>> 32) -> w3
+        bytes.concat(bytes.u32_le(w0):, bytes.u32_le(w1):, bytes.u32_le(w2):, bytes.u32_le(w3):):
+    }
+
+    // --- AEAD RFC 8439 §2.8 ---
+    def aead_mac_init(key, nonce, aad) {
+        using chacha20_otk(key, nonce): -> otk
+        using poly1305_update(poly1305_init(otk):, aad): -> p1
+        poly1305_pad16(p1):
+    }
+
+    def aead_mac_finish(pst, aad_len, ct_len) {
+        using poly1305_pad16(pst): -> p1
+        using bytes.concat(bytes.u64_le(aad_len):, bytes.u64_le(ct_len):): -> lens
+        poly1305_final(poly1305_update(p1, lens):):
+    }
+
+    // Derive 32B BOX1 subkey via HKDF-SHA256(ikm=UTF8(secret), salt=salt16, info="wypn-aead-box-v1", len=32)
+    def box_subkey(secret_s, salt16) {
+        using cryptox.hkdf_sha256(salt16, bytes.from_str(secret_s):, bytes.from_str("wypn-aead-box-v1"):, 32): -> r
+        tuple.second(r.value):
+    }
+}

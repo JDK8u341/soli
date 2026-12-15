@@ -1,0 +1,159 @@
+// WYPN #29: bigint-mod — Arbitrary-Precision Arithmetic, Karatsuba, Knuth D, PowMod & Rationals
+// 4-keyword Pure Soli + Dialogue I/O.
+
+import "../lib/bigintx.soli"
+
+def bigint_mod_app {
+    def parse_eval_flags(args, i, n, use_hex, file) {
+        using list.get(args, i): -> a
+        i >= n ? result.ok((use_hex, file)) :
+        a == "--hex" ? parse_eval_flags(args, i + 1, n, true, file): :
+        str.starts_with(a, "-"): && a != "-" ? result.err("eval: unknown flag '{a}'") :
+        !is_nil(file): ? result.err("eval: too many arguments") :
+        parse_eval_flags(args, i + 1, n, use_hex, a):
+    }
+
+    def parse_cli(args) {
+        using list.len(args): -> n
+        n == 0 ? result.err("usage: bigint-mod eval [--hex] [FILE]") :
+        list.get(args, 0): != "eval" ? result.err("unknown subcommand '{list.get(args, 0):}'") :
+        parse_eval_flags(args, 1, n, false, nil):
+    }
+
+    def split_ws_tokens(bs, pos, n, acc) {
+        using skip_ws(bs, pos, n): -> s
+        using scan_non_ws(bs, s, n): -> e
+        s >= n ? acc :
+        split_ws_tokens(bs, e, n, list.push(acc, bytes.to_str(bytes.slice(bs, s, e):):):):
+    }
+
+    def skip_ws(bs, i, n) {
+        using bytes.get(bs, i): -> b
+        i >= n ? n :
+        b == 0x20 || b == 0x09 || b == 0x0D ? skip_ws(bs, i + 1, n): : i
+    }
+
+    def scan_non_ws(bs, i, n) {
+        using bytes.get(bs, i): -> b
+        i >= n ? n :
+        b == 0x20 || b == 0x09 || b == 0x0D ? i : scan_non_ws(bs, i + 1, n):
+    }
+
+    def eval_bin_int(op, s1, s2, use_hex) {
+        using bigintx.parse_int_str(s1): -> a
+        using bigintx.parse_int_str(s2): -> b
+        !is(a, result.ok): ? a :
+        !is(b, result.ok): ? b :
+        op == "add" ? result.ok(bigintx.format_int(bigintx.add(a.value, b.value):, use_hex):) :
+        op == "sub" ? result.ok(bigintx.format_int(bigintx.sub(a.value, b.value):, use_hex):) :
+        op == "mul" ? result.ok(bigintx.format_int(bigintx.mul(a.value, b.value):, use_hex):) :
+        op == "gcd" ? result.ok(bigintx.format_int(bigintx.gcd(a.value, b.value):, use_hex):) :
+        op == "divmod" ? fmt_pair_res(bigintx.divmod(a.value, b.value):, use_hex): :
+        op == "tdivmod" ? fmt_pair_res(bigintx.tdivmod(a.value, b.value):, use_hex): :
+        op == "egcd" ? fmt_egcd(bigintx.egcd(a.value, b.value):, use_hex): :
+        fmt_single_res(bigintx.modinv(a.value, b.value):, use_hex):
+    }
+
+    def fmt_single_res(r, use_hex) {
+        !is(r, result.ok): ? r : result.ok(bigintx.format_int(r.value, use_hex):)
+    }
+
+    def fmt_pair_res(r, use_hex) {
+        !is(r, result.ok): ? r :
+        result.ok("{bigintx.format_int(tuple.first(r.value):, use_hex):} {bigintx.format_int(tuple.second(r.value):, use_hex):}")
+    }
+
+    def fmt_egcd(t, use_hex) {
+        result.ok("{bigintx.format_int(tuple.get(t, 0):, use_hex):} {bigintx.format_int(tuple.get(t, 1):, use_hex):} {bigintx.format_int(tuple.get(t, 2):, use_hex):}")
+    }
+
+    def eval_powmod(s1, s2, s3, use_hex) {
+        using bigintx.parse_int_str(s1): -> a
+        using bigintx.parse_int_str(s2): -> e
+        using bigintx.parse_int_str(s3): -> m
+        !is(a, result.ok): ? a :
+        !is(e, result.ok): ? e :
+        !is(m, result.ok): ? m :
+        fmt_single_res(bigintx.powmod(a.value, e.value, m.value):, use_hex):
+    }
+
+    def eval_rat(rop, s1, s2, use_hex) {
+        using bigintx.parse_rat(s1): -> r1
+        using bigintx.parse_rat(s2): -> r2
+        using rop == "add" ? bigintx.rat_add(r1.value, r2.value): :
+              rop == "sub" ? bigintx.rat_sub(r1.value, r2.value): :
+              rop == "mul" ? bigintx.rat_mul(r1.value, r2.value): :
+              rop == "div" ? bigintx.rat_div(r1.value, r2.value): :
+              result.err("unknown rat operation '{rop}'") -> rr
+        !is(r1, result.ok): ? r1 :
+        !is(r2, result.ok): ? r2 :
+        !is(rr, result.ok): ? rr :
+        result.ok(bigintx.format_rat(rr.value, use_hex):)
+    }
+
+    def eval_line(line, use_hex) {
+        using bytes.from_str(line): -> bs
+        using split_ws_tokens(bs, 0, bytes.len(bs):, []): -> toks
+        using list.len(toks): -> nt
+        using list.get(toks, 0): -> op
+        nt == 0 || str.starts_with(op, "#"): ? result.ok(nil) :
+        (op == "add" || op == "sub" || op == "mul" || op == "divmod" || op == "tdivmod" || op == "gcd" || op == "egcd" || op == "modinv") ? (
+            nt != 3 ? result.err("op '{op}' expects 2 arguments, got {nt - 1}") :
+            eval_bin_int(op, list.get(toks, 1):, list.get(toks, 2):, use_hex):
+        ) :
+        op == "powmod" ? (
+            nt != 4 ? result.err("op 'powmod' expects 3 arguments, got {nt - 1}") :
+            eval_powmod(list.get(toks, 1):, list.get(toks, 2):, list.get(toks, 3):, use_hex):
+        ) :
+        op == "rat" ? (
+            nt != 4 ? result.err("op 'rat' expects 3 arguments, got {nt - 1}") :
+            eval_rat(list.get(toks, 1):, list.get(toks, 2):, list.get(toks, 3):, use_hex):
+        ) :
+        result.err("unknown operation '{op}'")
+    }
+
+    def eval_lines(lines, i, n, use_hex, acc) {
+        using eval_line(list.get(lines, i):, use_hex): -> lr
+        i >= n ? result.ok(acc) :
+        !is(lr, result.ok): ? lr :
+        is_nil(lr.value): ? eval_lines(lines, i + 1, n, use_hex, acc): :
+        eval_lines(lines, i + 1, n, use_hex, bytes.concat(acc, lr.value, "\n"):):
+    }
+
+    def read_all_fd(fd, acc, then) {
+        def on_chunk(chunk) {
+            bytes.is_empty(chunk):
+                ? host.close_if_open(fd, then(acc):):
+                : read_all_fd(fd, bytes.concat(acc, chunk):, then):
+        }
+        host.read_source(fd, 65536, on_chunk):
+    }
+
+    def run_script(raw, use_hex) {
+        using str.split(bytes.to_str(raw):, "\n"): -> lines
+        using eval_lines(lines, 0, list.len(lines):, use_hex, bytes.empty:): -> res
+        !is(res, result.ok): ? host.fail(1, "bigint-mod: {res.error}\n"): :
+        bytes.is_empty(res.value): ? host.done() :
+        host.write_stdout(res.value, host.done())
+    }
+
+    def main {
+        def on_args(args) {
+            using parse_cli(args): -> parsed
+            using tuple.first(parsed.value): -> use_hex
+            using tuple.second(parsed.value): -> file
+            def on_raw(raw) { run_script(raw, use_hex): }
+            def on_open(res) {
+                !is(res, result.ok):
+                    ? host.fail(1, "bigint-mod: cannot open '{file}': {res.error}\n"):
+                    : read_all_fd(res.value, bytes.empty:, on_raw):
+            }
+            !is(parsed, result.ok): ? host.fail(2, "bigint-mod: {parsed.error}\n"): :
+            is_nil(file): || file == "-" ? read_all_fd(nil, bytes.empty:, on_raw): :
+            host.open_read(file, on_open)
+        }
+        host.args(on_args)
+    }
+}
+
+entry bigint_mod_app.main:

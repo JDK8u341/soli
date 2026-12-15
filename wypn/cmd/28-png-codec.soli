@@ -1,0 +1,257 @@
+// WYPN #28: png-codec — W3C PNG Decoder, Scanline Filter Engine, Adam7 & Lossless Encoder
+// 4-keyword Pure Soli + Dialogue I/O, reusing pngx, crcx, deflatex, cryptox.
+
+import "../lib/coreio.soli"
+import "../lib/cryptox.soli"
+import "../lib/pngx.soli"
+
+def png_codec_app {
+    // Parse signed ASCII integer -> result.ok(int) or result.err(msg)
+    def parse_sint_digits(s, i, n, acc) {
+        using bytes.get(s, i): -> b
+        using b - 48 -> d
+        i >= n ? result.ok(acc) :
+        b < 48 || b > 57 ? result.err("invalid integer") :
+        acc > 922337203685477580 || (acc == 922337203685477580 && d > 7) ? result.err("integer overflow") :
+        parse_sint_digits(s, i + 1, n, acc * 10 + d):
+    }
+
+    def parse_sint(str_val) {
+        using bytes.from_str(str_val): -> b
+        using bytes.len(b): -> n
+        using bytes.get(b, 0): -> b0
+        using parse_sint_digits(b, 1, n, 0): -> neg_r
+        n == 0 ? result.err("empty integer") :
+        b0 == 45 ? (
+            n == 1 ? result.err("invalid integer '-'") :
+            !is(neg_r, result.ok): ? neg_r :
+            result.ok(-neg_r.value)
+        ) :
+        parse_sint_digits(b, 0, n, 0):
+    }
+
+    def parse_rect(s) {
+        using str.split(s, ","): -> parts
+        using parse_sint(list.get(parts, 0):): -> rx
+        using parse_sint(list.get(parts, 1):): -> ry
+        using parse_sint(list.get(parts, 2):): -> rw
+        using parse_sint(list.get(parts, 3):): -> rh
+        list.len(parts): != 4 ? result.err("invalid --rect '{s}' (expected x,y,w,h)") :
+        !is(rx, result.ok): || !is(ry, result.ok): || !is(rw, result.ok): || !is(rh, result.ok):
+            ? result.err("invalid integer in --rect '{s}'")
+            : result.ok((rx.value, ry.value, rw.value, rh.value))
+    }
+
+    def filter_code(s) {
+        s == "none" ? 0 :
+        s == "sub" ? 1 :
+        s == "up" ? 2 :
+        s == "avg" ? 3 :
+        s == "paeth" ? 4 :
+        s == "auto" ? 5 :
+        -1
+    }
+
+    def op_code(s) {
+        s == "flip-h" ? 1 :
+        s == "flip-v" ? 2 :
+        s == "grayscale" ? 3 :
+        s == "crop" ? 4 :
+        -1
+    }
+
+    // Split `--flag=val` if present; returns (flag, opt_val_or_nil)
+    def split_eq(a) {
+        using str.index_of(a, "="): -> idx
+        idx < 0 ? (a, nil) : (str.slice(a, 0, idx):, str.slice(a, idx + 1, str.len(a):):)
+    }
+
+    // Parse simple positional-only subcommands (inspect, to-rgba)
+    def parse_simple_flags(mode, args, i, n, file) {
+        using list.get(args, i): -> a
+        i >= n ? result.ok((mode, file, 0, 0, 5, 0, nil)) :
+        str.starts_with(a, "-"): && a != "-" ? result.err("unknown flag '{a}'") :
+        !is_nil(file): ? result.err("too many positional arguments") :
+        parse_simple_flags(mode, args, i + 1, n, a):
+    }
+
+    // Parse `from-rgba --width W --height H [--filter ...] [FILE]`
+    def parse_from_rgba(args, i, n, w_opt, h_opt, filt, file) {
+        using list.get(args, i): -> a
+        using split_eq(a): -> sp
+        using tuple.first(sp): -> flg
+        using tuple.second(sp): -> eqv
+        using is_nil(eqv): ? (i + 1 < n ? list.get(args, i + 1): : nil) : eqv -> val
+        using is_nil(eqv): ? i + 2 : i + 1 -> next_i
+        using parse_sint(val): -> iv
+        using filter_code(val): -> fc
+        i >= n ? (
+            is_nil(w_opt): ? result.err("from-rgba requires --width") :
+            is_nil(h_opt): ? result.err("from-rgba requires --height") :
+            result.ok((3, file, w_opt, h_opt, filt, 0, nil))
+        ) :
+        flg == "--width" ? (
+            is_nil(val): ? result.err("--width requires an integer") :
+            !is(iv, result.ok): ? result.err("invalid --width '{val}'") :
+            parse_from_rgba(args, next_i, n, iv.value, h_opt, filt, file):
+        ) :
+        flg == "--height" ? (
+            is_nil(val): ? result.err("--height requires an integer") :
+            !is(iv, result.ok): ? result.err("invalid --height '{val}'") :
+            parse_from_rgba(args, next_i, n, w_opt, iv.value, filt, file):
+        ) :
+        flg == "--filter" ? (
+            is_nil(val): ? result.err("--filter requires a mode") :
+            fc < 0 ? result.err("unknown --filter '{val}'") :
+            parse_from_rgba(args, next_i, n, w_opt, h_opt, fc, file):
+        ) :
+        str.starts_with(a, "-"): && a != "-" ? result.err("unknown flag '{a}'") :
+        !is_nil(file): ? result.err("too many positional arguments") :
+        parse_from_rgba(args, i + 1, n, w_opt, h_opt, filt, a):
+    }
+
+    // Parse `transform --op <op> [--rect x,y,w,h] [FILE]`
+    def parse_transform(args, i, n, op, rect, file) {
+        using list.get(args, i): -> a
+        using split_eq(a): -> sp
+        using tuple.first(sp): -> flg
+        using tuple.second(sp): -> eqv
+        using is_nil(eqv): ? (i + 1 < n ? list.get(args, i + 1): : nil) : eqv -> val
+        using is_nil(eqv): ? i + 2 : i + 1 -> next_i
+        using op_code(val): -> oc
+        using parse_rect(val): -> rr
+        i >= n ? (
+            op < 0 ? result.err("transform requires --op <flip-h|flip-v|grayscale|crop>") :
+            op == 4 && is_nil(rect): ? result.err("transform --op crop requires --rect x,y,w,h") :
+            result.ok((4, file, 0, 0, 5, op, rect))
+        ) :
+        flg == "--op" ? (
+            is_nil(val): ? result.err("--op requires a value") :
+            oc < 0 ? result.err("unknown --op '{val}'") :
+            parse_transform(args, next_i, n, oc, rect, file):
+        ) :
+        flg == "--rect" ? (
+            is_nil(val): ? result.err("--rect requires x,y,w,h") :
+            !is(rr, result.ok): ? rr :
+            parse_transform(args, next_i, n, op, rr.value, file):
+        ) :
+        str.starts_with(a, "-"): && a != "-" ? result.err("unknown flag '{a}'") :
+        !is_nil(file): ? result.err("too many positional arguments") :
+        parse_transform(args, i + 1, n, op, rect, a):
+    }
+
+    def parse_cli(args) {
+        using list.len(args): -> n
+        using list.get(args, 0): -> sub
+        n == 0 ? result.err("usage: png-codec <inspect|to-rgba|from-rgba|transform> [FLAGS] [FILE]") :
+        sub == "inspect" ? parse_simple_flags(1, args, 1, n, nil): :
+        sub == "to-rgba" ? parse_simple_flags(2, args, 1, n, nil): :
+        sub == "from-rgba" ? parse_from_rgba(args, 1, n, nil, nil, 5, nil): :
+        sub == "transform" ? parse_transform(args, 1, n, -1, nil, nil): :
+        result.err("unknown subcommand '{sub}'")
+    }
+
+    def format_chunks_json(chunks, i, n, acc) {
+        using list.get(chunks, i): -> c
+        i >= n ? "{acc}]" :
+        format_chunks_json(chunks, i + 1, n, i == 0 ? "{acc}\"{c}\"" : "{acc},\"{c}\""):
+    }
+
+    def read_all_fd(fd, acc, then) {
+        def on_chunk(chunk) {
+            bytes.is_empty(chunk):
+                ? host.close_if_open(fd, then(acc):):
+                : read_all_fd(fd, bytes.concat(acc, chunk):, then):
+        }
+        host.read_source(fd, 65536, on_chunk):
+    }
+
+    def run_inspect(raw) {
+        using pngx.decode(raw): -> dr
+        using dr.value -> img
+        using tuple.get(img, 0): -> w
+        using tuple.get(img, 1): -> h
+        using tuple.get(img, 2): -> bd
+        using tuple.get(img, 3): -> ct
+        using tuple.get(img, 4): -> interlace
+        using tuple.get(img, 5): -> chunks
+        using tuple.get(img, 6): -> rgba
+        using format_chunks_json(chunks, 0, list.len(chunks):, "["): -> chunks_json
+        using cryptox.sha256_hex(rgba): -> sha
+        !is(dr, result.ok): ? host.fail(1, "png-codec: {dr.error}\n"): :
+        host.write_stdout(
+            "\{" + "\"width\":{w},\"height\":{h},\"bit_depth\":{bd},\"color_type\":{ct},\"interlace\":{interlace},\"chunks\":{chunks_json},\"rgba_sha256\":\"{sha}\"" + "\}\n",
+            host.done()
+        )
+    }
+
+    def run_to_rgba(raw) {
+        using pngx.decode(raw): -> dr
+        !is(dr, result.ok): ? host.fail(1, "png-codec: {dr.error}\n"): :
+        host.write_stdout(tuple.get(dr.value, 6):, host.done())
+    }
+
+    def run_from_rgba(raw, w, h, filt) {
+        using pngx.encode_rgba(w, h, raw, filt): -> er
+        !is(er, result.ok): ? host.fail(1, "png-codec: {er.error}\n"): :
+        host.write_stdout(er.value, host.done())
+    }
+
+    def run_transform(raw, op, rect) {
+        using pngx.decode(raw): -> dr
+        using dr.value -> img
+        using tuple.get(img, 0): -> w
+        using tuple.get(img, 1): -> h
+        using tuple.get(img, 6): -> rgba
+        using op == 1 ? result.ok((w, h, pngx.transform_flip_h(w, h, rgba):)) :
+              op == 2 ? result.ok((w, h, pngx.transform_flip_v(w, h, rgba):)) :
+              op == 3 ? result.ok((w, h, pngx.transform_grayscale(w, h, rgba):)) :
+              run_crop_helper(w, h, rgba, rect): -> tr
+        using pngx.encode_rgba(tuple.get(tr.value, 0):, tuple.get(tr.value, 1):, tuple.get(tr.value, 2):, 5): -> er
+        !is(dr, result.ok): ? host.fail(1, "png-codec: {dr.error}\n"): :
+        !is(tr, result.ok): ? host.fail(1, "png-codec: {tr.error}\n"): :
+        !is(er, result.ok): ? host.fail(1, "png-codec: {er.error}\n"): :
+        host.write_stdout(er.value, host.done())
+    }
+
+    def run_crop_helper(w, h, rgba, rect) {
+        using tuple.get(rect, 0): -> rx
+        using tuple.get(rect, 1): -> ry
+        using tuple.get(rect, 2): -> rw
+        using tuple.get(rect, 3): -> rh
+        using pngx.transform_crop(w, h, rgba, rx, ry, rw, rh): -> cr
+        !is(cr, result.ok): ? cr :
+        result.ok((rw, rh, cr.value))
+    }
+
+    def main {
+        def on_args(args) {
+            using parse_cli(args): -> parsed
+            using parsed.value -> cmd
+            using tuple.get(cmd, 0): -> mode
+            using tuple.get(cmd, 1): -> file
+            using tuple.get(cmd, 2): -> w
+            using tuple.get(cmd, 3): -> h
+            using tuple.get(cmd, 4): -> filt
+            using tuple.get(cmd, 5): -> op
+            using tuple.get(cmd, 6): -> rect
+            def on_raw(raw) {
+                mode == 1 ? run_inspect(raw): :
+                mode == 2 ? run_to_rgba(raw): :
+                mode == 3 ? run_from_rgba(raw, w, h, filt): :
+                run_transform(raw, op, rect):
+            }
+            def on_open(res) {
+                !is(res, result.ok):
+                    ? host.fail(1, "png-codec: cannot open '{file}': {res.error}\n"):
+                    : read_all_fd(res.value, bytes.empty:, on_raw):
+            }
+            !is(parsed, result.ok): ? host.fail(2, "png-codec: {parsed.error}\n"): :
+            is_nil(file): || file == "-" ? read_all_fd(nil, bytes.empty:, on_raw): :
+            host.open_read(file, on_open)
+        }
+        host.args(on_args)
+    }
+}
+
+entry png_codec_app.main:

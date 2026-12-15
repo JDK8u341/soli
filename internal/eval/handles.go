@@ -2,9 +2,12 @@ package eval
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"unicode/utf8"
+
+	"github.com/JDK8u341/soli/internal/token"
 )
 
 // ExitError signals a clean process termination initiated by `host:exit(code)`.
@@ -23,12 +26,18 @@ type BytesVal struct {
 	left   *BytesVal
 	right  *BytesVal
 	length int
+	tail   *int // non-nil iff data owns the append frontier of a shared append-only backing chunk
 }
 
 var (
 	emptyBytesVal  = &BytesVal{}
 	singleByteVals [256]*BytesVal
 )
+
+// checkBytesWordBounds checks that [off, off+width) fits inside [0, bsLen) without signed overflow.
+func checkBytesWordBounds(bsLen int, off int64, width int64) bool {
+	return off >= 0 && width >= 0 && int64(bsLen) >= width && off <= int64(bsLen)-width
+}
 
 func init() {
 	for i := 0; i < 256; i++ {
@@ -64,22 +73,55 @@ func ConcatBytes(a, b *BytesVal) *BytesVal {
 	if b == nil || b.length == 0 {
 		return a
 	}
-	// Coalesce tiny adjacent flat leaves to avoid excessive rope nodes on short tokens.
-	if a.left == nil && b.left == nil && a.length+b.length <= 512 {
-		out := make([]byte, a.length+b.length)
-		copy(out, a.data)
-		copy(out[a.length:], b.data)
-		return &BytesVal{data: out, length: len(out)}
+	// O(1) persistent shared-tail append on flat leaf (zero mutation of any prior snapshot).
+	if a.left == nil && b.left == nil {
+		if a.tail != nil && *a.tail == len(a.data) && len(a.data)+len(b.data) <= cap(a.data) {
+			n := len(a.data)
+			ext := a.data[:n+len(b.data)]
+			copy(ext[n:], b.data)
+			*a.tail = len(ext)
+			return &BytesVal{data: ext, length: len(ext), tail: a.tail}
+		}
+		if a.length+b.length <= 4096 {
+			capSz := 256
+			if a.length+b.length > 256 {
+				capSz = 4096
+			}
+			out := make([]byte, a.length+b.length, capSz)
+			copy(out, a.data)
+			copy(out[a.length:], b.data)
+			mark := len(out)
+			return &BytesVal{data: out, length: mark, tail: &mark}
+		}
 	}
-	// Coalesce right-spine flat leaf with short flat appends to keep rope node count low.
-	if a.left != nil && a.right != nil && a.right.left == nil && b.left == nil && a.right.length+b.length <= 512 {
-		out := make([]byte, a.right.length+b.length)
-		copy(out, a.right.data)
-		copy(out[a.right.length:], b.data)
-		return &BytesVal{
-			left:   a.left,
-			right:  &BytesVal{data: out, length: len(out)},
-			length: a.length + b.length,
+	// O(1) persistent shared-tail append on right-spine flat leaf.
+	if a.left != nil && a.right != nil && a.right.left == nil && b.left == nil {
+		r := a.right
+		if r.tail != nil && *r.tail == len(r.data) && len(r.data)+len(b.data) <= cap(r.data) {
+			rn := len(r.data)
+			ext := r.data[:rn+len(b.data)]
+			copy(ext[rn:], b.data)
+			*r.tail = len(ext)
+			return &BytesVal{
+				left:   a.left,
+				right:  &BytesVal{data: ext, length: len(ext), tail: r.tail},
+				length: a.length + b.length,
+			}
+		}
+		if r.length+b.length <= 4096 {
+			capSz := 256
+			if r.length+b.length > 256 {
+				capSz = 4096
+			}
+			out := make([]byte, r.length+b.length, capSz)
+			copy(out, r.data)
+			copy(out[r.length:], b.data)
+			mark := len(out)
+			return &BytesVal{
+				left:   a.left,
+				right:  &BytesVal{data: out, length: mark, tail: &mark},
+				length: a.length + b.length,
+			}
 		}
 	}
 	return &BytesVal{
@@ -124,6 +166,7 @@ func (b *BytesVal) Bytes() []byte {
 	b.data = out
 	b.left = nil
 	b.right = nil
+	b.tail = nil
 	return b.data
 }
 
@@ -181,7 +224,7 @@ func builtinBytesModule() *BuiltinDef {
 	asBytesArg := func(fnName string, v Value) (*BytesVal, error) {
 		bv, ok := v.(*BytesVal)
 		if !ok {
-			return nil, fmt.Errorf("bytes.%s: expected Bytes, got %s", fnName, v.TypeName())
+			return nil, newRuntimeErr(ErrType, token.Pos{}, "bytes.%s: expected Bytes, got %s", fnName, v.TypeName())
 		}
 		return bv, nil
 	}
@@ -281,7 +324,7 @@ func builtinBytesModule() *BuiltinDef {
 				}
 				idx, ok := args[1].(IntVal)
 				if !ok {
-					return nil, fmt.Errorf("bytes.get(b, i): index must be Int, got %s", args[1].TypeName())
+					return nil, newRuntimeErr(ErrType, token.Pos{}, "bytes.get(b, i): index must be Int, got %s", args[1].TypeName())
 				}
 				bs := b.Bytes()
 				i := idx.V
@@ -289,7 +332,7 @@ func builtinBytesModule() *BuiltinDef {
 					i += int64(len(bs))
 				}
 				if i < 0 || i >= int64(len(bs)) {
-					return nil, fmt.Errorf("bytes.get(%d) out of range [0, %d)", idx.V, len(bs))
+					return nil, newRuntimeErr(ErrOutOfRange, token.Pos{}, "bytes.get(%d) out of range [0, %d)", idx.V, len(bs))
 				}
 				return boxInt(int64(bs[i])), nil
 			}),
@@ -484,7 +527,7 @@ func builtinBytesModule() *BuiltinDef {
 				}
 				bs := b.Bytes()
 				pos := posVal.V
-				if pos < 0 || pos+int64(len(sub)) > int64(len(bs)) {
+				if !checkBytesWordBounds(len(bs), pos, int64(len(sub))) {
 					return boxBool(false), nil
 				}
 				return boxBool(bytes.Equal(bs[pos:pos+int64(len(sub))], sub)), nil
@@ -495,8 +538,11 @@ func builtinBytesModule() *BuiltinDef {
 					return nil, err
 				}
 				bv, ok := args[1].(IntVal)
-				if !ok || bv.V < 0 || bv.V > 255 {
-					return nil, fmt.Errorf("bytes.push_byte: byte must be Int in 0..255")
+				if !ok {
+					return nil, newRuntimeErr(ErrType, token.Pos{}, "bytes.push_byte: byte must be Int, got %s", args[1].TypeName())
+				}
+				if bv.V < 0 || bv.V > 255 {
+					return nil, newRuntimeErr(ErrOutOfRange, token.Pos{}, "bytes.push_byte: byte must be in 0..255, got %d", bv.V)
 				}
 				return ConcatBytes(b, singleByteVals[byte(bv.V)]), nil
 			}),
@@ -644,6 +690,278 @@ func builtinBytesModule() *BuiltinDef {
 					}
 				}
 				return boxInt(-1), nil
+			}),
+			"get_u16_be": fastBuiltin("get_u16_be", 2, func(rt *Runtime, args []Value) (Value, error) {
+				b, err := asBytesArg("get_u16_be", args[0])
+				if err != nil {
+					return nil, err
+				}
+				off, ok := args[1].(IntVal)
+				if !ok {
+					return nil, newRuntimeErr(ErrType, token.Pos{}, "bytes.get_u16_be: offset must be Int, got %s", args[1].TypeName())
+				}
+				bs := b.Bytes()
+				if !checkBytesWordBounds(len(bs), off.V, 2) {
+					return nil, newRuntimeErr(ErrOutOfRange, token.Pos{}, "bytes.get_u16_be(%d) out of range [0, %d]", off.V, len(bs)-2)
+				}
+				return boxInt(int64(binary.BigEndian.Uint16(bs[off.V:]))), nil
+			}),
+			"get_u16_le": fastBuiltin("get_u16_le", 2, func(rt *Runtime, args []Value) (Value, error) {
+				b, err := asBytesArg("get_u16_le", args[0])
+				if err != nil {
+					return nil, err
+				}
+				off, ok := args[1].(IntVal)
+				if !ok {
+					return nil, newRuntimeErr(ErrType, token.Pos{}, "bytes.get_u16_le: offset must be Int, got %s", args[1].TypeName())
+				}
+				bs := b.Bytes()
+				if !checkBytesWordBounds(len(bs), off.V, 2) {
+					return nil, newRuntimeErr(ErrOutOfRange, token.Pos{}, "bytes.get_u16_le(%d) out of range [0, %d]", off.V, len(bs)-2)
+				}
+				return boxInt(int64(binary.LittleEndian.Uint16(bs[off.V:]))), nil
+			}),
+			"get_u32_be": fastBuiltin("get_u32_be", 2, func(rt *Runtime, args []Value) (Value, error) {
+				b, err := asBytesArg("get_u32_be", args[0])
+				if err != nil {
+					return nil, err
+				}
+				off, ok := args[1].(IntVal)
+				if !ok {
+					return nil, newRuntimeErr(ErrType, token.Pos{}, "bytes.get_u32_be: offset must be Int, got %s", args[1].TypeName())
+				}
+				bs := b.Bytes()
+				if !checkBytesWordBounds(len(bs), off.V, 4) {
+					return nil, newRuntimeErr(ErrOutOfRange, token.Pos{}, "bytes.get_u32_be(%d) out of range [0, %d]", off.V, len(bs)-4)
+				}
+				return boxInt(int64(binary.BigEndian.Uint32(bs[off.V:]))), nil
+			}),
+			"get_u32_le": fastBuiltin("get_u32_le", 2, func(rt *Runtime, args []Value) (Value, error) {
+				b, err := asBytesArg("get_u32_le", args[0])
+				if err != nil {
+					return nil, err
+				}
+				off, ok := args[1].(IntVal)
+				if !ok {
+					return nil, newRuntimeErr(ErrType, token.Pos{}, "bytes.get_u32_le: offset must be Int, got %s", args[1].TypeName())
+				}
+				bs := b.Bytes()
+				if !checkBytesWordBounds(len(bs), off.V, 4) {
+					return nil, newRuntimeErr(ErrOutOfRange, token.Pos{}, "bytes.get_u32_le(%d) out of range [0, %d]", off.V, len(bs)-4)
+				}
+				return boxInt(int64(binary.LittleEndian.Uint32(bs[off.V:]))), nil
+			}),
+			"get_u64_be": fastBuiltin("get_u64_be", 2, func(rt *Runtime, args []Value) (Value, error) {
+				b, err := asBytesArg("get_u64_be", args[0])
+				if err != nil {
+					return nil, err
+				}
+				off, ok := args[1].(IntVal)
+				if !ok {
+					return nil, newRuntimeErr(ErrType, token.Pos{}, "bytes.get_u64_be: offset must be Int, got %s", args[1].TypeName())
+				}
+				bs := b.Bytes()
+				if !checkBytesWordBounds(len(bs), off.V, 8) {
+					return nil, newRuntimeErr(ErrOutOfRange, token.Pos{}, "bytes.get_u64_be(%d) out of range [0, %d]", off.V, len(bs)-8)
+				}
+				return boxInt(int64(binary.BigEndian.Uint64(bs[off.V:]))), nil
+			}),
+			"get_u64_le": fastBuiltin("get_u64_le", 2, func(rt *Runtime, args []Value) (Value, error) {
+				b, err := asBytesArg("get_u64_le", args[0])
+				if err != nil {
+					return nil, err
+				}
+				off, ok := args[1].(IntVal)
+				if !ok {
+					return nil, newRuntimeErr(ErrType, token.Pos{}, "bytes.get_u64_le: offset must be Int, got %s", args[1].TypeName())
+				}
+				bs := b.Bytes()
+				if !checkBytesWordBounds(len(bs), off.V, 8) {
+					return nil, newRuntimeErr(ErrOutOfRange, token.Pos{}, "bytes.get_u64_le(%d) out of range [0, %d]", off.V, len(bs)-8)
+				}
+				return boxInt(int64(binary.LittleEndian.Uint64(bs[off.V:]))), nil
+			}),
+			"u16_be": fastBuiltin("u16_be", 1, func(rt *Runtime, args []Value) (Value, error) {
+				iv, ok := args[0].(IntVal)
+				if !ok {
+					return nil, fmt.Errorf("bytes.u16_be: expected Int")
+				}
+				out := make([]byte, 2)
+				binary.BigEndian.PutUint16(out, uint16(iv.V))
+				return NewBytesVal(out), nil
+			}),
+			"u16_le": fastBuiltin("u16_le", 1, func(rt *Runtime, args []Value) (Value, error) {
+				iv, ok := args[0].(IntVal)
+				if !ok {
+					return nil, fmt.Errorf("bytes.u16_le: expected Int")
+				}
+				out := make([]byte, 2)
+				binary.LittleEndian.PutUint16(out, uint16(iv.V))
+				return NewBytesVal(out), nil
+			}),
+			"u32_be": fastBuiltin("u32_be", 1, func(rt *Runtime, args []Value) (Value, error) {
+				iv, ok := args[0].(IntVal)
+				if !ok {
+					return nil, fmt.Errorf("bytes.u32_be: expected Int")
+				}
+				out := make([]byte, 4)
+				binary.BigEndian.PutUint32(out, uint32(iv.V))
+				return NewBytesVal(out), nil
+			}),
+			"u32_le": fastBuiltin("u32_le", 1, func(rt *Runtime, args []Value) (Value, error) {
+				iv, ok := args[0].(IntVal)
+				if !ok {
+					return nil, fmt.Errorf("bytes.u32_le: expected Int")
+				}
+				out := make([]byte, 4)
+				binary.LittleEndian.PutUint32(out, uint32(iv.V))
+				return NewBytesVal(out), nil
+			}),
+			"u64_be": fastBuiltin("u64_be", 1, func(rt *Runtime, args []Value) (Value, error) {
+				iv, ok := args[0].(IntVal)
+				if !ok {
+					return nil, fmt.Errorf("bytes.u64_be: expected Int")
+				}
+				out := make([]byte, 8)
+				binary.BigEndian.PutUint64(out, uint64(iv.V))
+				return NewBytesVal(out), nil
+			}),
+			"u64_le": fastBuiltin("u64_le", 1, func(rt *Runtime, args []Value) (Value, error) {
+				iv, ok := args[0].(IntVal)
+				if !ok {
+					return nil, fmt.Errorf("bytes.u64_le: expected Int")
+				}
+				out := make([]byte, 8)
+				binary.LittleEndian.PutUint64(out, uint64(iv.V))
+				return NewBytesVal(out), nil
+			}),
+			"push_u16_be": fastBuiltin("push_u16_be", 2, func(rt *Runtime, args []Value) (Value, error) {
+				b, err := asBytesArg("push_u16_be", args[0])
+				if err != nil {
+					return nil, err
+				}
+				iv, ok := args[1].(IntVal)
+				if !ok {
+					return nil, fmt.Errorf("bytes.push_u16_be: value must be Int")
+				}
+				var tmp [2]byte
+				binary.BigEndian.PutUint16(tmp[:], uint16(iv.V))
+				return ConcatBytes(b, &BytesVal{data: tmp[:], length: 2}), nil
+			}),
+			"push_u16_le": fastBuiltin("push_u16_le", 2, func(rt *Runtime, args []Value) (Value, error) {
+				b, err := asBytesArg("push_u16_le", args[0])
+				if err != nil {
+					return nil, err
+				}
+				iv, ok := args[1].(IntVal)
+				if !ok {
+					return nil, fmt.Errorf("bytes.push_u16_le: value must be Int")
+				}
+				var tmp [2]byte
+				binary.LittleEndian.PutUint16(tmp[:], uint16(iv.V))
+				return ConcatBytes(b, &BytesVal{data: tmp[:], length: 2}), nil
+			}),
+			"push_u32_be": fastBuiltin("push_u32_be", 2, func(rt *Runtime, args []Value) (Value, error) {
+				b, err := asBytesArg("push_u32_be", args[0])
+				if err != nil {
+					return nil, err
+				}
+				iv, ok := args[1].(IntVal)
+				if !ok {
+					return nil, fmt.Errorf("bytes.push_u32_be: value must be Int")
+				}
+				var tmp [4]byte
+				binary.BigEndian.PutUint32(tmp[:], uint32(iv.V))
+				return ConcatBytes(b, &BytesVal{data: tmp[:], length: 4}), nil
+			}),
+			"push_u32_le": fastBuiltin("push_u32_le", 2, func(rt *Runtime, args []Value) (Value, error) {
+				b, err := asBytesArg("push_u32_le", args[0])
+				if err != nil {
+					return nil, err
+				}
+				iv, ok := args[1].(IntVal)
+				if !ok {
+					return nil, fmt.Errorf("bytes.push_u32_le: value must be Int")
+				}
+				var tmp [4]byte
+				binary.LittleEndian.PutUint32(tmp[:], uint32(iv.V))
+				return ConcatBytes(b, &BytesVal{data: tmp[:], length: 4}), nil
+			}),
+			"push_u64_be": fastBuiltin("push_u64_be", 2, func(rt *Runtime, args []Value) (Value, error) {
+				b, err := asBytesArg("push_u64_be", args[0])
+				if err != nil {
+					return nil, err
+				}
+				iv, ok := args[1].(IntVal)
+				if !ok {
+					return nil, fmt.Errorf("bytes.push_u64_be: value must be Int")
+				}
+				var tmp [8]byte
+				binary.BigEndian.PutUint64(tmp[:], uint64(iv.V))
+				return ConcatBytes(b, &BytesVal{data: tmp[:], length: 8}), nil
+			}),
+			"push_u64_le": fastBuiltin("push_u64_le", 2, func(rt *Runtime, args []Value) (Value, error) {
+				b, err := asBytesArg("push_u64_le", args[0])
+				if err != nil {
+					return nil, err
+				}
+				iv, ok := args[1].(IntVal)
+				if !ok {
+					return nil, fmt.Errorf("bytes.push_u64_le: value must be Int")
+				}
+				var tmp [8]byte
+				binary.LittleEndian.PutUint64(tmp[:], uint64(iv.V))
+				return ConcatBytes(b, &BytesVal{data: tmp[:], length: 8}), nil
+			}),
+			"xor": fastBuiltin("xor", 2, func(rt *Runtime, args []Value) (Value, error) {
+				a, err := asRawBytes(args[0], "bytes.xor")
+				if err != nil {
+					return nil, err
+				}
+				b, err := asRawBytes(args[1], "bytes.xor")
+				if err != nil {
+					return nil, err
+				}
+				if len(a) != len(b) {
+					return nil, fmt.Errorf("bytes.xor: length mismatch (%d vs %d)", len(a), len(b))
+				}
+				if len(a) == 0 {
+					return emptyBytesVal, nil
+				}
+				out := make([]byte, len(a))
+				for i := range a {
+					out[i] = a[i] ^ b[i]
+				}
+				return NewBytesVal(out), nil
+			}),
+			"cmp": fastBuiltin("cmp", 2, func(rt *Runtime, args []Value) (Value, error) {
+				a, err := asRawBytes(args[0], "bytes.cmp")
+				if err != nil {
+					return nil, err
+				}
+				b, err := asRawBytes(args[1], "bytes.cmp")
+				if err != nil {
+					return nil, err
+				}
+				return boxInt(int64(bytes.Compare(a, b))), nil
+			}),
+			"const_time_eq": fastBuiltin("const_time_eq", 2, func(rt *Runtime, args []Value) (Value, error) {
+				a, err := asRawBytes(args[0], "bytes.const_time_eq")
+				if err != nil {
+					return nil, err
+				}
+				b, err := asRawBytes(args[1], "bytes.const_time_eq")
+				if err != nil {
+					return nil, err
+				}
+				if len(a) != len(b) {
+					return boxBool(false), nil
+				}
+				var diff byte
+				for i := range a {
+					diff |= a[i] ^ b[i]
+				}
+				return boxBool(diff == 0), nil
 			}),
 		},
 	}

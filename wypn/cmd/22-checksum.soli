@@ -1,0 +1,200 @@
+// WYPN #22: checksum — Streaming IEEE CRC-32, Castagnoli CRC-32C & Adler-32
+// 4-keyword Pure Soli + Dialogue I/O, O(1) RAM streaming.
+
+import "../lib/crcx.soli"
+
+def checksum_app {
+    def alg_code(s) {
+        s == "crc32" ? 1 :
+        s == "crc32c" ? 2 :
+        s == "adler32" ? 3 :
+        -1
+    }
+
+    def parse_sum_flags(args, i, n, alg, files) {
+        using list.get(args, i): -> a
+        i >= n ? (
+            alg < 0 ? result.err("sum: missing required --alg") :
+            result.ok((1, alg, files))
+        ) :
+        a == "--alg" ? (
+            i + 1 >= n ? result.err("sum: --alg requires value") :
+            alg_code(list.get(args, i + 1):): < 0 ? result.err("sum: unknown --alg '{list.get(args, i + 1):}'") :
+            parse_sum_flags(args, i + 2, n, alg_code(list.get(args, i + 1):):, files):
+        ) :
+        str.starts_with(a, "-"): && a != "-" ? result.err("sum: unknown flag '{a}'") :
+        parse_sum_flags(args, i + 1, n, alg, list.push(files, a):):
+    }
+
+    def parse_check_flags(args, i, n, alg, mfile) {
+        using list.get(args, i): -> a
+        i >= n ? (
+            alg < 0 ? result.err("check: missing required --alg") :
+            is_nil(mfile): ? result.err("check: missing required manifest file") :
+            result.ok((2, alg, mfile))
+        ) :
+        a == "--alg" ? (
+            i + 1 >= n ? result.err("check: --alg requires value") :
+            alg_code(list.get(args, i + 1):): < 0 ? result.err("check: unknown --alg '{list.get(args, i + 1):}'") :
+            parse_check_flags(args, i + 2, n, alg_code(list.get(args, i + 1):):, mfile):
+        ) :
+        str.starts_with(a, "-"): && a != "-" ? result.err("check: unknown flag '{a}'") :
+        !is_nil(mfile): ? result.err("check: too many positional arguments") :
+        parse_check_flags(args, i + 1, n, alg, a):
+    }
+
+    def parse_cli(args) {
+        using list.len(args): -> n
+        using list.get(args, 0): -> sub
+        n == 0 ? result.err("usage: checksum <sum|check> --alg <crc32|crc32c|adler32> ...") :
+        sub == "sum" ? parse_sum_flags(args, 1, n, -1, []): :
+        sub == "check" ? parse_check_flags(args, 1, n, -1, nil): :
+        result.err("unknown subcommand '{sub}'")
+    }
+
+    def init_state(alg) {
+        alg == 3 ? crcx.adler_init: : crcx.crc_init:
+    }
+
+    def update_state(alg, st, chunk) {
+        alg == 1 ? crcx.crc32_update(st, chunk): :
+        alg == 2 ? crcx.crc32c_update(st, chunk): :
+        crcx.adler32_update(st, chunk):
+    }
+
+    def final_hex(alg, st) {
+        alg == 3 ? crcx.format_u32_hex(crcx.adler32_final(st):): :
+        crcx.format_u32_hex(crcx.crc_final(st):):
+    }
+
+    // Stream a single fd (or nil for stdin) to EOF, closing immediately, then call `then(hex_str)`.
+    def stream_hash_fd(fd, alg, st, then) {
+        def on_chunk(chunk) {
+            bytes.is_empty(chunk):
+                ? host.close_if_open(fd, then(final_hex(alg, st):):):
+                : stream_hash_fd(fd, alg, update_state(alg, st, chunk):, then):
+        }
+        host.read_source(fd, 65536, on_chunk):
+    }
+
+    def run_sum_files(files, i, n, alg, had_err) {
+        using list.get(files, i): -> path
+        def after_hash(hex_s) {
+            host.write_stdout("{hex_s}  {path}\n", run_sum_files(files, i + 1, n, alg, had_err):)
+        }
+        def on_open(res) {
+            !is(res, result.ok):
+                ? host.write_stderr("checksum: {path}: {res.error}\n", run_sum_files(files, i + 1, n, alg, true):)
+                : stream_hash_fd(res.value, alg, init_state(alg):, after_hash):
+        }
+        i >= n ? (had_err ? host.exit(1) : host.done()) :
+        path == "-" ? stream_hash_fd(nil, alg, init_state(alg):, after_hash): :
+        host.open_read(path, on_open)
+    }
+
+    // --- Manifest parsing & verification ---
+    def is_hex8_loop(bs, i) {
+        using bytes.get(bs, i): -> b
+        i >= 8 ? true :
+        (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66)
+            ? is_hex8_loop(bs, i + 1):
+            : false
+    }
+
+    def skip_sp_tab(bs, i, n) {
+        i >= n ? n :
+        bytes.get(bs, i): == 0x20 || bytes.get(bs, i): == 0x09 ? skip_sp_tab(bs, i + 1, n): : i
+    }
+
+    def parse_manifest_line(line) {
+        using bytes.from_str(line): -> bs
+        using bytes.len(bs): -> n
+        using skip_sp_tab(bs, 0, n): -> first_ns
+        using skip_sp_tab(bs, 8, n): -> path_start
+        first_ns >= n ? result.ok(nil) :
+        bytes.get(bs, first_ns): == 0x23 ? result.ok(nil) :
+        n < 10 ? result.err("malformed manifest line: '{line}'") :
+        !is_hex8_loop(bs, 0): ? result.err("invalid 8-hex digest in manifest line: '{line}'") :
+        path_start == 8 || path_start >= n ? result.err("missing path in manifest line: '{line}'") :
+        result.ok((str.lower(bytes.to_str(bytes.slice(bs, 0, 8):):):, bytes.to_str(bytes.slice(bs, path_start, n):):))
+    }
+
+    def parse_manifest_lines(lines, i, n, acc) {
+        using list.get(lines, i): -> raw_line
+        using str.ends_with(raw_line, "\r"): ? str.slice(raw_line, 0, str.len(raw_line): - 1): : raw_line -> line
+        using parse_manifest_line(line): -> pr
+        i >= n ? (
+            list.len(acc): == 0 ? result.err("manifest contains no checksum entries") : result.ok(acc)
+        ) :
+        !is(pr, result.ok): ? pr :
+        is_nil(pr.value): ? parse_manifest_lines(lines, i + 1, n, acc): :
+        parse_manifest_lines(lines, i + 1, n, list.push(acc, pr.value):):
+    }
+
+    def read_all_fd(fd, acc, then) {
+        def on_chunk(chunk) {
+            bytes.is_empty(chunk):
+                ? host.close_if_open(fd, then(acc):):
+                : read_all_fd(fd, bytes.concat(acc, chunk):, then):
+        }
+        host.read_source(fd, 65536, on_chunk):
+    }
+
+    def run_check_entries(entries, i, n, alg, fails) {
+        using list.get(entries, i): -> item
+        using tuple.first(item): -> want
+        using tuple.second(item): -> path
+        def after_hash(got) {
+            got == want
+                ? host.write_stdout("{path}: OK\n", run_check_entries(entries, i + 1, n, alg, fails):)
+                : host.write_stdout("{path}: FAILED\n", run_check_entries(entries, i + 1, n, alg, fails + 1):)
+        }
+        def on_open(res) {
+            !is(res, result.ok):
+                ? host.write_stdout("{path}: MISSING\n", run_check_entries(entries, i + 1, n, alg, fails + 1):)
+                : stream_hash_fd(res.value, alg, init_state(alg):, after_hash):
+        }
+        i >= n ? (
+            fails == 0 ? host.done() :
+            host.fail(1, "checksum: {fails} file(s) failed verification\n"):
+        ) :
+        host.open_read(path, on_open)
+    }
+
+    def run_check_bytes(alg, bs) {
+        using str.split(bytes.to_str(bs):, "\n"): -> lines
+        using parse_manifest_lines(lines, 0, list.len(lines):, []): -> parsed
+        !is(parsed, result.ok):
+            ? host.fail(1, "checksum: {parsed.error}\n"):
+            : run_check_entries(parsed.value, 0, list.len(parsed.value):, alg, 0):
+    }
+
+    def run_check(alg, mfile) {
+        def on_manifest(bs) { run_check_bytes(alg, bs): }
+        def on_open(res) {
+            !is(res, result.ok):
+                ? host.fail(1, "checksum: cannot open manifest '{mfile}': {res.error}\n"):
+                : read_all_fd(res.value, bytes.empty:, on_manifest):
+        }
+        mfile == "-" ? read_all_fd(nil, bytes.empty:, on_manifest): :
+        host.open_read(mfile, on_open)
+    }
+
+    def main {
+        def on_args(args) {
+            using parse_cli(args): -> parsed
+            using parsed.value -> cmd
+            !is(parsed, result.ok):
+                ? host.fail(2, "checksum: {parsed.error}\n"):
+                : tuple.get(cmd, 0): == 1 ? (
+                    list.len(tuple.get(cmd, 2):): == 0
+                        ? run_sum_files(["-"], 0, 1, tuple.get(cmd, 1):, false):
+                        : run_sum_files(tuple.get(cmd, 2):, 0, list.len(tuple.get(cmd, 2):):, tuple.get(cmd, 1):, false):
+                ) :
+                run_check(tuple.get(cmd, 1):, tuple.get(cmd, 2):):
+        }
+        host.args(on_args)
+    }
+}
+
+entry checksum_app.main:

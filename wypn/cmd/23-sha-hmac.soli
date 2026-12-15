@@ -1,0 +1,290 @@
+// WYPN #23: sha-hmac — FIPS 180-4 SHA-256, RFC 4231 HMAC-SHA256 & RFC 5869 HKDF-SHA256
+// 4-keyword Pure Soli + Dialogue I/O, O(1) RAM streaming.
+
+import "../lib/coreio.soli"
+import "../lib/binx.soli"
+import "../lib/cryptox.soli"
+
+def sha_hmac_app {
+    // --- CLI parsing ---
+    def parse_sha256(args, i, n, files) {
+        using list.get(args, i): -> a
+        i >= n ? result.ok((1, files)) :
+        str.starts_with(a, "-"): && a != "-" ? result.err("sha256: unknown flag '{a}'") :
+        parse_sha256(args, i + 1, n, list.push(files, a):):
+    }
+
+    def parse_check(args, i, n, mfile) {
+        using list.get(args, i): -> a
+        i >= n ? (
+            is_nil(mfile): ? result.err("check: missing manifest file") : result.ok((2, mfile))
+        ) :
+        str.starts_with(a, "-"): && a != "-" ? result.err("check: unknown flag '{a}'") :
+        !is_nil(mfile): ? result.err("check: too many arguments") :
+        parse_check(args, i + 1, n, a):
+    }
+
+    def parse_hmac(args, i, n, key_hex, file) {
+        using list.get(args, i): -> a
+        i >= n ? (
+            is_nil(key_hex): ? result.err("hmac: missing required --key-hex") :
+            !is(binx.hex_decode(key_hex, false):, result.ok): ? result.err("hmac: invalid --key-hex") :
+            result.ok((3, binx.hex_decode(key_hex, false):.value, file))
+        ) :
+        a == "--key-hex" ? (
+            i + 1 >= n ? result.err("hmac: --key-hex requires value") :
+            parse_hmac(args, i + 2, n, list.get(args, i + 1):, file):
+        ) :
+        str.starts_with(a, "-"): && a != "-" ? result.err("hmac: unknown flag '{a}'") :
+        !is_nil(file): ? result.err("hmac: too many arguments") :
+        parse_hmac(args, i + 1, n, key_hex, a):
+    }
+
+    def parse_verify_hmac(args, i, n, key_hex, tag_hex, file) {
+        using list.get(args, i): -> a
+        i >= n ? (
+            is_nil(key_hex): ? result.err("verify-hmac: missing required --key-hex") :
+            is_nil(tag_hex): ? result.err("verify-hmac: missing required --tag-hex") :
+            !is(binx.hex_decode(key_hex, false):, result.ok): ? result.err("verify-hmac: invalid --key-hex") :
+            !is(binx.hex_decode(tag_hex, false):, result.ok): ? result.err("verify-hmac: invalid --tag-hex") :
+            result.ok((4, binx.hex_decode(key_hex, false):.value, binx.hex_decode(tag_hex, false):.value, file))
+        ) :
+        a == "--key-hex" ? (
+            i + 1 >= n ? result.err("verify-hmac: --key-hex requires value") :
+            parse_verify_hmac(args, i + 2, n, list.get(args, i + 1):, tag_hex, file):
+        ) :
+        a == "--tag-hex" ? (
+            i + 1 >= n ? result.err("verify-hmac: --tag-hex requires value") :
+            parse_verify_hmac(args, i + 2, n, key_hex, list.get(args, i + 1):, file):
+        ) :
+        str.starts_with(a, "-"): && a != "-" ? result.err("verify-hmac: unknown flag '{a}'") :
+        !is_nil(file): ? result.err("verify-hmac: too many arguments") :
+        parse_verify_hmac(args, i + 1, n, key_hex, tag_hex, a):
+    }
+
+    def parse_hkdf(args, i, n, ikm_hex, salt_hex, info_hex, len_s) {
+        using list.get(args, i): -> a
+        using is_nil(salt_hex): ? "" : salt_hex -> s_hex
+        using is_nil(info_hex): ? "" : info_hex -> i_hex
+        using coreio.parse_uint_ascii(len_s): -> lval
+        using lval == -2 ? 8161 : lval -> eff_len
+        i >= n ? (
+            is_nil(ikm_hex): ? result.err("hkdf: missing required --ikm-hex") :
+            is_nil(len_s): ? result.err("hkdf: missing required --len") :
+            lval == -1 ? result.err("hkdf: --len must be non-negative integer") :
+            !is(binx.hex_decode(ikm_hex, false):, result.ok): ? result.err("hkdf: invalid --ikm-hex") :
+            !is(binx.hex_decode(s_hex, false):, result.ok): ? result.err("hkdf: invalid --salt-hex") :
+            !is(binx.hex_decode(i_hex, false):, result.ok): ? result.err("hkdf: invalid --info-hex") :
+            result.ok((5, binx.hex_decode(ikm_hex, false):.value, binx.hex_decode(s_hex, false):.value, binx.hex_decode(i_hex, false):.value, eff_len))
+        ) :
+        a == "--ikm-hex" ? (
+            i + 1 >= n ? result.err("hkdf: --ikm-hex requires value") :
+            parse_hkdf(args, i + 2, n, list.get(args, i + 1):, salt_hex, info_hex, len_s):
+        ) :
+        a == "--salt-hex" ? (
+            i + 1 >= n ? result.err("hkdf: --salt-hex requires value") :
+            parse_hkdf(args, i + 2, n, ikm_hex, list.get(args, i + 1):, info_hex, len_s):
+        ) :
+        a == "--info-hex" ? (
+            i + 1 >= n ? result.err("hkdf: --info-hex requires value") :
+            parse_hkdf(args, i + 2, n, ikm_hex, salt_hex, list.get(args, i + 1):, len_s):
+        ) :
+        a == "--len" ? (
+            i + 1 >= n ? result.err("hkdf: --len requires value") :
+            parse_hkdf(args, i + 2, n, ikm_hex, salt_hex, info_hex, list.get(args, i + 1):):
+        ) :
+        result.err("hkdf: unexpected argument '{a}'")
+    }
+
+    def parse_cli(args) {
+        using list.len(args): -> n
+        using list.get(args, 0): -> sub
+        n == 0 ? result.err("usage: sha-hmac <sha256|check|hmac|verify-hmac|hkdf> ...") :
+        sub == "sha256" ? parse_sha256(args, 1, n, []): :
+        sub == "check" ? parse_check(args, 1, n, nil): :
+        sub == "hmac" ? parse_hmac(args, 1, n, nil, nil): :
+        sub == "verify-hmac" ? parse_verify_hmac(args, 1, n, nil, nil, nil): :
+        sub == "hkdf" ? parse_hkdf(args, 1, n, nil, nil, nil, nil): :
+        result.err("unknown subcommand '{sub}'")
+    }
+
+    // --- Streaming SHA-256 & HMAC ---
+    def stream_sha_fd(fd, st, then) {
+        def on_chunk(chunk) {
+            bytes.is_empty(chunk):
+                ? host.close_if_open(fd, then(binx.hex_encode_str(cryptox.sha256_final_bytes(st):):):):
+                : stream_sha_fd(fd, cryptox.sha256_update(st, chunk):, then):
+        }
+        host.read_source(fd, 65536, on_chunk):
+    }
+
+    def stream_hmac_fd(fd, hst, then) {
+        def on_chunk(chunk) {
+            bytes.is_empty(chunk):
+                ? host.close_if_open(fd, then(cryptox.hmac_final_bytes(hst):):):
+                : stream_hmac_fd(fd, cryptox.hmac_update(hst, chunk):, then):
+        }
+        host.read_source(fd, 65536, on_chunk):
+    }
+
+    def run_sha_files(files, i, n, had_err) {
+        using list.get(files, i): -> path
+        def after_hash(hex_s) {
+            host.write_stdout("{hex_s}  {path}\n", run_sha_files(files, i + 1, n, had_err):)
+        }
+        def on_open(res) {
+            !is(res, result.ok):
+                ? host.write_stderr("sha-hmac: {path}: {res.error}\n", run_sha_files(files, i + 1, n, true):)
+                : stream_sha_fd(res.value, cryptox.sha256_init:, after_hash):
+        }
+        i >= n ? (had_err ? host.exit(1) : host.done()) :
+        path == "-" ? stream_sha_fd(nil, cryptox.sha256_init:, after_hash): :
+        host.open_read(path, on_open)
+    }
+
+    // --- Check manifest ---
+    def is_hex64(bs, i) {
+        using bytes.get(bs, i): -> b
+        i >= 64 ? true :
+        (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66)
+            ? is_hex64(bs, i + 1):
+            : false
+    }
+
+    def skip_sp_tab(bs, i, n) {
+        i >= n ? n :
+        bytes.get(bs, i): == 0x20 || bytes.get(bs, i): == 0x09 ? skip_sp_tab(bs, i + 1, n): : i
+    }
+
+    def parse_manifest_line(line) {
+        using bytes.from_str(line): -> bs
+        using bytes.len(bs): -> n
+        using skip_sp_tab(bs, 0, n): -> first_ns
+        using skip_sp_tab(bs, 64, n): -> path_start
+        first_ns >= n ? result.ok(nil) :
+        bytes.get(bs, first_ns): == 0x23 ? result.ok(nil) :
+        n < 66 ? result.err("malformed manifest line: '{line}'") :
+        !is_hex64(bs, 0): ? result.err("invalid 64-hex digest in manifest line") :
+        path_start == 64 || path_start >= n ? result.err("missing path in manifest line") :
+        result.ok((str.lower(bytes.to_str(bytes.slice(bs, 0, 64):):):, bytes.to_str(bytes.slice(bs, path_start, n):):))
+    }
+
+    def parse_manifest_lines(lines, i, n, acc) {
+        using list.get(lines, i): -> raw_line
+        using str.ends_with(raw_line, "\r"): ? str.slice(raw_line, 0, str.len(raw_line): - 1): : raw_line -> line
+        using parse_manifest_line(line): -> pr
+        i >= n ? (
+            list.len(acc): == 0 ? result.err("manifest contains no entries") : result.ok(acc)
+        ) :
+        !is(pr, result.ok): ? pr :
+        is_nil(pr.value): ? parse_manifest_lines(lines, i + 1, n, acc): :
+        parse_manifest_lines(lines, i + 1, n, list.push(acc, pr.value):):
+    }
+
+    def read_all_fd(fd, acc, then) {
+        def on_chunk(chunk) {
+            bytes.is_empty(chunk):
+                ? host.close_if_open(fd, then(acc):):
+                : read_all_fd(fd, bytes.concat(acc, chunk):, then):
+        }
+        host.read_source(fd, 65536, on_chunk):
+    }
+
+    def run_check_entries(entries, i, n, fails) {
+        using list.get(entries, i): -> item
+        using tuple.first(item): -> want
+        using tuple.second(item): -> path
+        def after_hash(got) {
+            got == want
+                ? host.write_stdout("{path}: OK\n", run_check_entries(entries, i + 1, n, fails):)
+                : host.write_stdout("{path}: FAILED\n", run_check_entries(entries, i + 1, n, fails + 1):)
+        }
+        def on_open(res) {
+            !is(res, result.ok):
+                ? host.write_stdout("{path}: MISSING\n", run_check_entries(entries, i + 1, n, fails + 1):)
+                : stream_sha_fd(res.value, cryptox.sha256_init:, after_hash):
+        }
+        i >= n ? (
+            fails == 0 ? host.done() :
+            host.fail(1, "sha-hmac: {fails} file(s) failed verification\n"):
+        ) :
+        host.open_read(path, on_open)
+    }
+
+    def run_check(mfile) {
+        def on_manifest(bs) {
+            using str.split(bytes.to_str(bs):, "\n"): -> lines
+            using parse_manifest_lines(lines, 0, list.len(lines):, []): -> parsed
+            !is(parsed, result.ok):
+                ? host.fail(1, "sha-hmac: {parsed.error}\n"):
+                : run_check_entries(parsed.value, 0, list.len(parsed.value):, 0):
+        }
+        def on_open(res) {
+            !is(res, result.ok):
+                ? host.fail(1, "sha-hmac: cannot open manifest '{mfile}': {res.error}\n"):
+                : read_all_fd(res.value, bytes.empty:, on_manifest):
+        }
+        mfile == "-" ? read_all_fd(nil, bytes.empty:, on_manifest): :
+        host.open_read(mfile, on_open)
+    }
+
+    def run_hmac(key, file) {
+        def after_mac(mac_bytes) {
+            host.write_stdout("{binx.hex_encode_str(mac_bytes):}\n", host.done())
+        }
+        def on_open(res) {
+            !is(res, result.ok):
+                ? host.fail(1, "sha-hmac: cannot open '{file}': {res.error}\n"):
+                : stream_hmac_fd(res.value, cryptox.hmac_init(key):, after_mac):
+        }
+        is_nil(file): || file == "-" ? stream_hmac_fd(nil, cryptox.hmac_init(key):, after_mac): :
+        host.open_read(file, on_open)
+    }
+
+    def run_verify_hmac(key, want_tag, file) {
+        def after_mac(got_tag) {
+            bytes.len(want_tag): == 32 && bytes.const_time_eq(got_tag, want_tag):
+                ? host.write_stdout("OK\n", host.done())
+                : host.fail(1, "sha-hmac: HMAC verification failed\n"):
+        }
+        def on_open(res) {
+            !is(res, result.ok):
+                ? host.fail(1, "sha-hmac: cannot open '{file}': {res.error}\n"):
+                : stream_hmac_fd(res.value, cryptox.hmac_init(key):, after_mac):
+        }
+        is_nil(file): || file == "-" ? stream_hmac_fd(nil, cryptox.hmac_init(key):, after_mac): :
+        host.open_read(file, on_open)
+    }
+
+    def run_hkdf(ikm, salt, info, out_len) {
+        using cryptox.hkdf_sha256(salt, ikm, info, out_len): -> res
+        !is(res, result.ok):
+            ? host.fail(1, "sha-hmac: {res.error}\n"):
+            : host.write_stdout(
+                "prk={binx.hex_encode_str(tuple.first(res.value):):}\nokm={binx.hex_encode_str(tuple.second(res.value):):}\n",
+                host.done()
+            )
+    }
+
+    def main {
+        def on_args(args) {
+            using parse_cli(args): -> parsed
+            using parsed.value -> cmd
+            using tuple.get(cmd, 0): -> mode
+            !is(parsed, result.ok):
+                ? host.fail(2, "sha-hmac: {parsed.error}\n"):
+                : mode == 1 ? (
+                    list.len(tuple.get(cmd, 1):): == 0
+                        ? run_sha_files(["-"], 0, 1, false):
+                        : run_sha_files(tuple.get(cmd, 1):, 0, list.len(tuple.get(cmd, 1):):, false):
+                ) :
+                mode == 2 ? run_check(tuple.get(cmd, 1):): :
+                mode == 3 ? run_hmac(tuple.get(cmd, 1):, tuple.get(cmd, 2):): :
+                mode == 4 ? run_verify_hmac(tuple.get(cmd, 1):, tuple.get(cmd, 2):, tuple.get(cmd, 3):): :
+                run_hkdf(tuple.get(cmd, 1):, tuple.get(cmd, 2):, tuple.get(cmd, 3):, tuple.get(cmd, 4):):
+        }
+        host.args(on_args)
+    }
+}
+
+entry sha_hmac_app.main:

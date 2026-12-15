@@ -727,6 +727,62 @@ func (rt *Runtime) runDialogue(val Value) (Value, error) {
 				return nil, err
 			}
 
+		case "file_size":
+			pv, has, err := rt.cmdField(inst, "path")
+			if err != nil {
+				return nil, err
+			}
+			if !has {
+				return nil, fmt.Errorf("host command \"file_size\" requires string field `path`")
+			}
+			p, ok := pv.(StrVal)
+			if !ok {
+				return nil, fmt.Errorf("host command \"file_size\" `path` must be Str, got %s", pv.TypeName())
+			}
+			info, statErr := os.Stat(p.V)
+			var res Value
+			if statErr != nil {
+				res, err = rt.makeResultNode("err", StrVal{V: statErr.Error()})
+			} else if info.IsDir() {
+				res, err = rt.makeResultNode("err", StrVal{V: fmt.Sprintf("%q is a directory", p.V)})
+			} else {
+				res, err = rt.makeResultNode("ok", boxInt(info.Size()))
+			}
+			if err != nil {
+				return nil, err
+			}
+			val, err = rt.resumeWith(cmd, inst, res)
+			if err != nil {
+				return nil, err
+			}
+
+		case "mkdir_all":
+			pv, has, err := rt.cmdField(inst, "path")
+			if err != nil {
+				return nil, err
+			}
+			if !has {
+				return nil, fmt.Errorf("host command \"mkdir_all\" requires string field `path`")
+			}
+			p, ok := pv.(StrVal)
+			if !ok {
+				return nil, fmt.Errorf("host command \"mkdir_all\" `path` must be Str, got %s", pv.TypeName())
+			}
+			mkErr := os.MkdirAll(p.V, 0o755)
+			var res Value
+			if mkErr != nil {
+				res, err = rt.makeResultNode("err", StrVal{V: mkErr.Error()})
+			} else {
+				res, err = rt.makeResultNode("ok", nilVal)
+			}
+			if err != nil {
+				return nil, err
+			}
+			val, err = rt.resumeWith(cmd, inst, res)
+			if err != nil {
+				return nil, err
+			}
+
 		default:
 			return nil, fmt.Errorf("unknown host command %q", cmd)
 		}

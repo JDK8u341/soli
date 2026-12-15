@@ -1,0 +1,742 @@
+// deflatex — Pure RFC 1951 DEFLATE, RFC 1952 Gzip, and RFC 1950 Zlib Streaming Codec (#27).
+// 100% 4-keyword Pure Soli running in the unboxed bytecode VM.
+
+import "./crcx.soli"
+import "./bitpackx.soli"
+
+def deflatex_const {
+    def len_base {
+        iarray.from_list([
+            3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+            35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+        ]):
+    }
+    def len_extra {
+        iarray.from_list([
+            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+            3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+        ]):
+    }
+    def dist_base {
+        iarray.from_list([
+            1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+            257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+        ]):
+    }
+    def dist_extra {
+        iarray.from_list([
+            0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+            7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+        ]):
+    }
+    def cl_order {
+        iarray.from_list([16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]):
+    }
+
+    // Build fixed RFC 1951 §3.2.6 lengths
+    def fill_range_val(arr, i, end, val) {
+        i >= end ? arr : fill_range_val(iarray.set(arr, i, val):, i + 1, end, val):
+    }
+
+    def fixed_lit_lens {
+        using fill_range_val(iarray.make(288, 0):, 0, 144, 8): -> a1
+        using fill_range_val(a1, 144, 256, 9): -> a2
+        using fill_range_val(a2, 256, 280, 7): -> a3
+        fill_range_val(a3, 280, 288, 8):
+    }
+
+    def fixed_dist_lens { iarray.make(32, 5): }
+
+    def fill_lsb_step(lut, idx, step, limit, ent) {
+        idx >= limit ? lut :
+        fill_lsb_step(iarray.set(lut, idx, ent):, idx + step, step, limit, ent):
+    }
+
+    def build_lsb_lut_loop(lens, codes, sym, n, limit, lut) {
+        using iarray.get(lens, sym): -> l
+        using bits.bitrev(iarray.get(codes, sym):, l): -> rev
+        sym >= n ? lut :
+        l == 0 ? build_lsb_lut_loop(lens, codes, sym + 1, n, limit, lut): :
+        build_lsb_lut_loop(lens, codes, sym + 1, n, limit, fill_lsb_step(lut, rev, 1 << l, limit, (sym << 5) | l):):
+    }
+
+    def fixed_lit_codes { bitpackx.canonical_assign(fixed_lit_lens:, 9):.value }
+    def fixed_dist_codes { bitpackx.canonical_assign(fixed_dist_lens:, 5):.value }
+
+    def fixed_lit_rev {
+        build_rev_arr(fixed_lit_lens:, fixed_lit_codes:, 0, 288, iarray.make(288, 0):):
+    }
+    def fixed_dist_rev {
+        build_rev_arr(fixed_dist_lens:, fixed_dist_codes:, 0, 32, iarray.make(32, 0):):
+    }
+
+    def build_rev_arr(lens, codes, i, n, out) {
+        using iarray.get(lens, i): -> l
+        i >= n ? out :
+        l == 0 ? build_rev_arr(lens, codes, i + 1, n, out): :
+        build_rev_arr(lens, codes, i + 1, n, iarray.set(out, i, bits.bitrev(iarray.get(codes, i):, l):):):
+    }
+
+    // (lut, max_bits, mask)
+    def fixed_lit_lut { (build_lsb_lut_loop(fixed_lit_lens:, fixed_lit_codes:, 0, 288, 512, iarray.make(512, -1):):, 9, 511) }
+    def fixed_dist_lut { (build_lsb_lut_loop(fixed_dist_lens:, fixed_dist_codes:, 0, 32, 32, iarray.make(32, -1):):, 5, 31) }
+
+    // Precomputed lookup from match_len (3..258) -> lit/len symbol index (0..28, +257)
+    def build_len_to_sym(idx, arr) {
+        using iarray.get(len_base:, idx): -> lo
+        using idx == 28 ? 259 : iarray.get(len_base:, idx + 1): -> hi
+        idx >= 29 ? arr :
+        build_len_to_sym(idx + 1, fill_range_val(arr, lo, hi, idx):):
+    }
+    def len_to_sym { build_len_to_sym(0, iarray.make(259, 0):): }
+
+    // Precomputed distance-to-code for dist 1..512 (larger dists use binary/shift lookup)
+    def build_dist_to_sym(idx, arr) {
+        using iarray.get(dist_base:, idx): -> lo
+        using iarray.get(dist_base:, idx + 1): -> hi
+        idx >= 18 ? arr :
+        build_dist_to_sym(idx + 1, fill_range_val(arr, lo, hi > 513 ? 513 : hi, idx):):
+    }
+    def dist_small_sym { build_dist_to_sym(0, iarray.make(513, 0):): }
+}
+
+def deflatex {
+    // =========================================================================
+    // PART 1: RFC 1951 DEFLATE DECOMPRESSOR (LSB bit reader + dynamic LUTs + 32KiB ring)
+    // =========================================================================
+
+    def max_len_loop(lens, i, n, best) {
+        using iarray.get(lens, i): -> l
+        i >= n ? best :
+        max_len_loop(lens, i + 1, n, l > best ? l : best):
+    }
+
+    // Build LSB-first Huffman decode table `(lut, max_bits, mask)` from `lens[0..n-1]`.
+    // Allows empty table (all 0s -> max_bits=0) for distance tables in literal-only blocks.
+    def build_decode_table(lens, n, limit_bits) {
+        using max_len_loop(lens, 0, n, 0): -> ml
+        using bitpackx.canonical_assign(lens, limit_bits): -> cr
+        using 1 << ml -> sz
+        ml == 0 ? result.ok((iarray.empty:, 0, 0)) :
+        !is(cr, result.ok): ? cr :
+        result.ok((deflatex_const.build_lsb_lut_loop(lens, cr.value, 0, n, sz, iarray.make(sz, -1):):, ml, sz - 1))
+    }
+
+    def br_refill(bs, pos, n, buf, cnt) {
+        cnt >= 24 || pos >= n ? (pos, buf, cnt) :
+        br_refill(bs, pos + 1, n, buf | (bytes.get(bs, pos): << cnt), cnt + 8):
+    }
+
+    def br_read(bs, pos, n, buf, cnt, k) {
+        using br_refill(bs, pos, n, buf, cnt): -> rf
+        using tuple.get(rf, 0): -> p1
+        using tuple.get(rf, 1): -> b1
+        using tuple.get(rf, 2): -> c1
+        k == 0 ? result.ok((0, pos, buf, cnt)) :
+        c1 < k ? result.err("deflate: unexpected EOF while reading bits") :
+        result.ok((b1 & ((1 << k) - 1), p1, b1 >>> k, c1 - k))
+    }
+
+    // Align bit reader to next byte boundary, rewinding any whole unread bytes in bit_buf back to pos!
+    def br_align(pos, buf, cnt) {
+        using cnt & 7 -> drop
+        using cnt >>> 3 -> whole_bytes
+        pos - whole_bytes
+    }
+
+    def br_decode_sym(bs, pos, n, buf, cnt, tbl) {
+        using tuple.get(tbl, 0): -> lut
+        using tuple.get(tbl, 1): -> mb
+        using tuple.get(tbl, 2): -> mask
+        using br_refill(bs, pos, n, buf, cnt): -> rf
+        using tuple.get(rf, 0): -> p1
+        using tuple.get(rf, 1): -> b1
+        using tuple.get(rf, 2): -> c1
+        using iarray.get(lut, b1 & mask): -> ent
+        using ent & 31 -> clen
+        mb == 0 ? result.err("deflate: symbol decoded from empty Huffman table") :
+        c1 == 0 ? result.err("deflate: truncated Huffman stream") :
+        ent < 0 || clen > c1 ? result.err("deflate: invalid or truncated Huffman code") :
+        result.ok((ent >>> 5, p1, b1 >>> clen, c1 - clen))
+    }
+
+    // Decode `total` code lengths (HLIT + HDIST) using code-length Huffman table `cl_tbl`.
+    def repeat_lens(arr, i, cnt, val) {
+        cnt <= 0 ? arr :
+        repeat_lens(iarray.set(arr, i, val):, i + 1, cnt - 1, val):
+    }
+
+    def decode_code_lengths(bs, n, pos, buf, cnt, cl_tbl, i, total, out) {
+        using br_decode_sym(bs, pos, n, buf, cnt, cl_tbl): -> sr
+        using tuple.get(sr.value, 0): -> sym
+        using tuple.get(sr.value, 1): -> p1
+        using tuple.get(sr.value, 2): -> b1
+        using tuple.get(sr.value, 3): -> c1
+        using sym == 16 ? 2 : (sym == 17 ? 3 : 7) -> ebits
+        using sym == 16 ? 3 : (sym == 17 ? 3 : 11) -> base_rep
+        using br_read(bs, p1, n, b1, c1, ebits): -> er
+        using base_rep + tuple.get(er.value, 0): -> rep
+        i >= total ? result.ok((out, pos, buf, cnt)) :
+        !is(sr, result.ok): ? sr :
+        sym < 16 ? decode_code_lengths(bs, n, p1, b1, c1, cl_tbl, i + 1, total, iarray.set(out, i, sym):): :
+        sym == 16 && i == 0 ? result.err("deflate: RLE symbol 16 with no previous length") :
+        !is(er, result.ok): ? er :
+        i + rep > total ? result.err("deflate: RLE code lengths overrun HLIT+HDIST") :
+        decode_code_lengths(
+            bs, n,
+            tuple.get(er.value, 1):, tuple.get(er.value, 2):, tuple.get(er.value, 3):,
+            cl_tbl, i + rep, total,
+            repeat_lens(out, i, rep, sym == 16 ? iarray.get(out, i - 1): : 0):
+        ):
+    }
+
+    def read_hclen_loop(bs, n, pos, buf, cnt, i, hclen, ord, cl_lens) {
+        using br_read(bs, pos, n, buf, cnt, 3): -> rr
+        i >= hclen ? result.ok((cl_lens, pos, buf, cnt)) :
+        !is(rr, result.ok): ? rr :
+        read_hclen_loop(
+            bs, n,
+            tuple.get(rr.value, 1):, tuple.get(rr.value, 2):, tuple.get(rr.value, 3):,
+            i + 1, hclen, ord,
+            iarray.set(cl_lens, iarray.get(ord, i):, tuple.get(rr.value, 0):):
+        ):
+    }
+
+    def read_dynamic_tables(bs, n, pos, buf, cnt) {
+        using br_read(bs, pos, n, buf, cnt, 14): -> hr
+        using tuple.get(hr.value, 0): -> h14
+        using (h14 & 31) + 257 -> hlit
+        using ((h14 >>> 5) & 31) + 1 -> hdist
+        using (h14 >>> 10) + 4 -> hclen
+        using read_hclen_loop(
+            bs, n,
+            tuple.get(hr.value, 1):, tuple.get(hr.value, 2):, tuple.get(hr.value, 3):,
+            0, hclen, deflatex_const.cl_order:, iarray.make(19, 0):
+        ): -> clr
+        using build_decode_table(tuple.get(clr.value, 0):, 19, 7): -> clt
+        using decode_code_lengths(
+            bs, n,
+            tuple.get(clr.value, 1):, tuple.get(clr.value, 2):, tuple.get(clr.value, 3):,
+            clt.value, 0, hlit + hdist, iarray.make(hlit + hdist, 0):
+        ): -> all_r
+        using tuple.get(all_r.value, 0): -> all_lens
+        using iarray.slice(all_lens, 0, hlit): -> lit_lens
+        using iarray.slice(all_lens, hlit, hlit + hdist): -> dist_lens
+        using build_decode_table(lit_lens, hlit, 15): -> lt
+        using build_decode_table(dist_lens, hdist, 15): -> dt
+        !is(hr, result.ok): ? hr :
+        hlit > 286 || hdist > 30 ? result.err("deflate: HLIT ({hlit}) or HDIST ({hdist}) out of range") :
+        !is(clr, result.ok): ? clr :
+        !is(clt, result.ok): ? clt :
+        !is(all_r, result.ok): ? all_r :
+        iarray.get(lit_lens, 256): == 0 ? result.err("deflate: dynamic block missing EOB symbol 256") :
+        !is(lt, result.ok): ? lt :
+        !is(dt, result.ok): ? dt :
+        result.ok((lt.value, dt.value, tuple.get(all_r.value, 1):, tuple.get(all_r.value, 2):, tuple.get(all_r.value, 3):))
+    }
+
+    // Copy `rem` bytes from circular 32KiB window at distance `dist` (supports overlapping RLE copy!).
+    def copy_match_loop(win, wpos, dist, rem, out) {
+        using iarray.get(win, (wpos - dist) & 32767): -> b
+        rem <= 0 ? (win, wpos, out) :
+        copy_match_loop(iarray.set(win, wpos & 32767, b):, wpos + 1, dist, rem - 1, bytes.push_byte(out, b):):
+    }
+
+    // Copy stored raw bytes into window & output.
+    def copy_stored_loop(bs, p, end, win, wpos, out) {
+        using bytes.get(bs, p): -> b
+        p >= end ? (win, wpos, out) :
+        copy_stored_loop(bs, p + 1, end, iarray.set(win, wpos & 32767, b):, wpos + 1, bytes.push_byte(out, b):):
+    }
+
+    // Main hot Huffman symbol loop for one block (Fixed or Dynamic).
+    // If chunk_limit > 0 and bytes.len(out) >= chunk_limit, yields mid-block with eob=0.
+    // On EOB symbol 256, returns eob=1.
+    // Returns result.ok((eob, pos, buf, cnt, win, wpos, total_out, out_bytes)) or result.err(msg).
+    def inflate_huff_loop(bs, n, pos, buf, cnt, lit_lut, lit_mask, dist_lut, dist_mask, dist_mb, win, wpos, total_out, max_out, chunk_limit, out) {
+        using br_refill(bs, pos, n, buf, cnt): -> rf
+        using tuple.get(rf, 0): -> p1
+        using tuple.get(rf, 1): -> b1
+        using tuple.get(rf, 2): -> c1
+        using iarray.get(lit_lut, b1 & lit_mask): -> lent
+        using lent & 31 -> llen
+        using lent >>> 5 -> sym
+        using b1 >>> llen -> b2
+        using c1 - llen -> c2
+        chunk_limit > 0 && bytes.len(out): >= chunk_limit ? result.ok((0, pos, buf, cnt, win, wpos, total_out, out)) :
+        c1 == 0 ? result.err("deflate: unexpected EOF in Huffman block") :
+        lent < 0 || llen > c1 ? result.err("deflate: invalid lit/len Huffman code") :
+        sym < 256 ? (
+            max_out > 0 && total_out + 1 > max_out
+                ? result.err("deflate: output exceeds --max-output limit ({max_out} bytes)")
+                : inflate_huff_loop(
+                    bs, n, p1, b2, c2, lit_lut, lit_mask, dist_lut, dist_mask, dist_mb,
+                    iarray.set(win, wpos & 32767, sym):, wpos + 1, total_out + 1, max_out, chunk_limit, bytes.push_byte(out, sym):
+                ):
+        ) :
+        sym == 256 ? result.ok((1, p1, b2, c2, win, wpos, total_out, out)) :
+        sym > 285 ? result.err("deflate: invalid lit/len symbol {sym}") :
+        inflate_match_step(bs, n, p1, b2, c2, sym - 257, lit_lut, lit_mask, dist_lut, dist_mask, dist_mb, win, wpos, total_out, max_out, chunk_limit, out):
+    }
+
+    def inflate_match_step(bs, n, pos, buf, cnt, lidx, lit_lut, lit_mask, dist_lut, dist_mask, dist_mb, win, wpos, total_out, max_out, chunk_limit, out) {
+        using iarray.get(deflatex_const.len_extra:, lidx): -> lex
+        using br_refill(bs, pos, n, buf, cnt): -> rf1
+        using tuple.get(rf1, 0): -> p1
+        using tuple.get(rf1, 1): -> b1
+        using tuple.get(rf1, 2): -> c1
+        using iarray.get(deflatex_const.len_base:, lidx): + (lex == 0 ? 0 : (b1 & ((1 << lex) - 1))) -> mlen
+        using b1 >>> lex -> b2
+        using c1 - lex -> c2
+        using br_refill(bs, p1, n, b2, c2): -> rf2
+        using tuple.get(rf2, 0): -> p3
+        using tuple.get(rf2, 1): -> b3
+        using tuple.get(rf2, 2): -> c3
+        using iarray.get(dist_lut, b3 & dist_mask): -> dent
+        using dent & 31 -> dlen
+        using dent >>> 5 -> dsym
+        using b3 >>> dlen -> b4
+        using c3 - dlen -> c4
+        using iarray.get(deflatex_const.dist_extra:, dsym): -> dex
+        using br_refill(bs, p3, n, b4, c4): -> rf3
+        using tuple.get(rf3, 0): -> p5
+        using tuple.get(rf3, 1): -> b5
+        using tuple.get(rf3, 2): -> c5
+        using iarray.get(deflatex_const.dist_base:, dsym): + (dex == 0 ? 0 : (b5 & ((1 << dex) - 1))) -> dist
+        using copy_match_loop(win, wpos, dist, mlen, out): -> cm
+        c1 < lex ? result.err("deflate: truncated length extra bits") :
+        dist_mb == 0 ? result.err("deflate: match in block with empty distance table") :
+        c3 == 0 || dent < 0 || dlen > c3 ? result.err("deflate: invalid distance Huffman code") :
+        dsym > 29 ? result.err("deflate: reserved distance code {dsym}") :
+        c5 < dex ? result.err("deflate: truncated distance extra bits") :
+        dist == 0 || dist > 32768 || dist > total_out ? result.err("deflate: invalid back-reference distance {dist} (emitted {total_out})") :
+        max_out > 0 && total_out + mlen > max_out ? result.err("deflate: output exceeds --max-output limit ({max_out} bytes)") :
+        inflate_huff_loop(
+            bs, n, p5, b5 >>> dex, c5 - dex,
+            lit_lut, lit_mask, dist_lut, dist_mask, dist_mb,
+            tuple.get(cm, 0):, tuple.get(cm, 1):, total_out + mlen, max_out, chunk_limit, tuple.get(cm, 2):
+        ):
+    }
+
+    // Start a DEFLATE block for chunked streaming inflate.
+    // Returns:
+    //   - Stored block (done immediately): result.ok((0, bfinal, next_pos, 0, 0, win1, wpos1, tot1, out_b))
+    //   - Huffman block (pump via inflate_huff_chunk): result.ok((1, bfinal, p1, b1, c1, lt, dt))
+    def inflate_block_start(bs, n, pos, buf, cnt, win, wpos, total_out, max_out) {
+        using br_read(bs, pos, n, buf, cnt, 3): -> hdr
+        using tuple.get(hdr.value, 0): -> h3
+        using h3 & 1 -> bfinal
+        using h3 >>> 1 -> btype
+        using tuple.get(hdr.value, 1): -> p1
+        using tuple.get(hdr.value, 2): -> b1
+        using tuple.get(hdr.value, 3): -> c1
+        using read_dynamic_tables(bs, n, p1, b1, c1): -> tr
+        !is(hdr, result.ok): ? hdr :
+        btype == 0 ? inflate_stored_start(bs, n, bfinal, p1, b1, c1, win, wpos, total_out, max_out): :
+        btype == 1 ? result.ok((1, bfinal, p1, b1, c1, deflatex_const.fixed_lit_lut:, deflatex_const.fixed_dist_lut:)) :
+        btype == 2 ? (
+            !is(tr, result.ok): ? tr :
+            result.ok((1, bfinal, tuple.get(tr.value, 2):, tuple.get(tr.value, 3):, tuple.get(tr.value, 4):, tuple.get(tr.value, 0):, tuple.get(tr.value, 1):))
+        ) :
+        result.err("deflate: reserved block type BTYPE=11")
+    }
+
+    def inflate_stored_start(bs, n, bfinal, pos, buf, cnt, win, wpos, total_out, max_out) {
+        using br_align(pos, buf, cnt): -> p0
+        using bytes.get_u16_le(bs, p0): -> slen
+        using bytes.get_u16_le(bs, p0 + 2): -> nlen
+        using p0 + 4 -> dstart
+        using copy_stored_loop(bs, dstart, dstart + slen, win, wpos, bytes.empty:): -> cs
+        p0 + 4 > n ? result.err("deflate: truncated stored block header") :
+        slen != ((~nlen) & 0xFFFF) ? result.err("deflate: stored block LEN/NLEN complement mismatch") :
+        dstart + slen > n ? result.err("deflate: truncated stored block payload") :
+        max_out > 0 && total_out + slen > max_out ? result.err("deflate: output exceeds --max-output limit ({max_out} bytes)") :
+        result.ok((0, bfinal, dstart + slen, 0, 0, tuple.get(cs, 0):, tuple.get(cs, 1):, total_out + slen, tuple.get(cs, 2):))
+    }
+
+    // Pump up to `chunk_limit` bytes out of an active Huffman block.
+    // Tail-calls `inflate_huff_loop` so caller frame never pins `win`!
+    def inflate_huff_chunk(bs, n, pos, buf, cnt, lt, dt, win, wpos, total_out, max_out, chunk_limit) {
+        inflate_huff_loop(
+            bs, n, pos, buf, cnt,
+            tuple.get(lt, 0):, tuple.get(lt, 2):,
+            tuple.get(dt, 0):, tuple.get(dt, 2):, tuple.get(dt, 1):,
+            win, wpos, total_out, max_out, chunk_limit, bytes.empty:
+        ):
+    }
+
+    // Complete in-memory raw DEFLATE inflate (also used by #28 png-codec!).
+    // Pumps in 32 KiB chunks so persistent `win` never accumulates deep diff chains.
+    def inflate_raw_huff(bs, n, bfinal, pos, buf, cnt, lt, dt, win, wpos, total_out, max_out, acc) {
+        using inflate_huff_chunk(bs, n, pos, buf, cnt, lt, dt, win, wpos, total_out, max_out, 32768): -> r
+        using tuple.get(r.value, 0): -> eob
+        using tuple.get(r.value, 1): -> p1
+        using tuple.get(r.value, 2): -> b1
+        using tuple.get(r.value, 3): -> c1
+        using tuple.get(r.value, 4): -> w1
+        using tuple.get(r.value, 5): -> wp1
+        using tuple.get(r.value, 6): -> tot1
+        using bytes.concat(acc, tuple.get(r.value, 7):): -> acc1
+        !is(r, result.ok): ? r :
+        eob == 0 ? inflate_raw_huff(bs, n, bfinal, p1, b1, c1, lt, dt, w1, wp1, tot1, max_out, acc1): :
+        bfinal == 1 ? result.ok((acc1, br_align(p1, b1, c1):)) :
+        inflate_raw_loop(bs, n, p1, b1, c1, w1, wp1, tot1, max_out, acc1):
+    }
+
+    def inflate_raw_loop(bs, n, pos, buf, cnt, win, wpos, total_out, max_out, acc) {
+        using inflate_block_start(bs, n, pos, buf, cnt, win, wpos, total_out, max_out): -> br
+        using tuple.get(br.value, 0): -> kind
+        using tuple.get(br.value, 1): -> bfinal
+        using tuple.get(br.value, 2): -> p1
+        using tuple.get(br.value, 3): -> b1
+        using tuple.get(br.value, 4): -> c1
+        !is(br, result.ok): ? br :
+        kind == 1 ? inflate_raw_huff(
+            bs, n, bfinal, p1, b1, c1,
+            tuple.get(br.value, 5):, tuple.get(br.value, 6):,
+            win, wpos, total_out, max_out, acc
+        ): :
+        bfinal == 1 ? result.ok((bytes.concat(acc, tuple.get(br.value, 8):):, br_align(p1, b1, c1):)) :
+        inflate_raw_loop(
+            bs, n, p1, b1, c1,
+            tuple.get(br.value, 5):, tuple.get(br.value, 6):, tuple.get(br.value, 7):,
+            max_out, bytes.concat(acc, tuple.get(br.value, 8):):
+        ):
+    }
+
+    def inflate_raw(bs, start_pos, max_out) {
+        inflate_raw_loop(bs, bytes.len(bs):, start_pos, 0, 0, iarray.make(32768, 0):, 0, 0, max_out, bytes.empty:):
+    }
+
+    // --- RFC 1950 Zlib Header & Full Zlib Decompress (also used by #28 png-codec!) ---
+    def check_zlib_header(bs, pos, n) {
+        using bytes.get(bs, pos): -> cmf
+        using bytes.get(bs, pos + 1): -> flg
+        pos + 6 > n ? result.err("zlib: input too short") :
+        (cmf & 15) != 8 ? result.err("zlib: unsupported compression method") :
+        (cmf >>> 4) > 7 ? result.err("zlib: invalid window size CINFO > 7") :
+        ((cmf << 8) + flg) % 31 != 0 ? result.err("zlib: header FCHECK failed") :
+        (flg & 32) != 0 ? result.err("zlib: preset dictionary FDICT not supported") :
+        result.ok(pos + 2)
+    }
+
+    def decompress_zlib(bs, max_out) {
+        using bytes.len(bs): -> n
+        using check_zlib_header(bs, 0, n): -> hr
+        using inflate_raw(bs, hr.value, max_out): -> ir
+        using tuple.first(ir.value): -> out_b
+        using tuple.second(ir.value): -> end_p
+        using bytes.get_u32_be(bs, end_p): -> want_adler
+        using crcx.adler32(out_b): -> got_adler
+        !is(hr, result.ok): ? hr :
+        !is(ir, result.ok): ? ir :
+        end_p + 4 != n ? result.err("zlib: truncated trailer or unexpected trailing bytes") :
+        got_adler != want_adler ? result.err("zlib: Adler-32 checksum mismatch") :
+        result.ok(out_b)
+    }
+
+    // --- RFC 1952 Gzip Header Parser ---
+    def skip_cstr_nul(bs, pos, n) {
+        pos >= n ? -1 :
+        bytes.get(bs, pos): == 0 ? pos + 1 :
+        skip_cstr_nul(bs, pos + 1, n):
+    }
+
+    // Parse RFC 1952 Gzip header starting at `start_pos`. Returns result.ok(payload_start_pos) or result.err(msg).
+    def parse_gzip_header(bs, start_pos, n) {
+        using bytes.get(bs, start_pos + 3): -> flg
+        using start_pos + 10 -> p0
+        using (flg & 4) != 0 -> has_extra
+        using has_extra ? (p0 + 2 > n ? -1 : p0 + 2 + bytes.get_u16_le(bs, p0):) : p0 -> p1
+        using (flg & 8) != 0 ? (p1 < 0 || p1 > n ? -1 : skip_cstr_nul(bs, p1, n):) : p1 -> p2
+        using (flg & 16) != 0 ? (p2 < 0 || p2 > n ? -1 : skip_cstr_nul(bs, p2, n):) : p2 -> p3
+        using (flg & 2) != 0 -> has_hcrc
+        using has_hcrc ? bytes.get_u16_le(bs, p3): : 0 -> want_hcrc
+        using has_hcrc ? crcx.crc32(bytes.slice(bs, start_pos, p3):): & 0xFFFF : 0 -> got_hcrc
+        start_pos + 10 > n ? result.err("gzip: truncated 10-byte header") :
+        bytes.get(bs, start_pos): != 0x1F || bytes.get(bs, start_pos + 1): != 0x8B ? result.err("gzip: invalid magic bytes") :
+        bytes.get(bs, start_pos + 2): != 8 ? result.err("gzip: unsupported compression method (expected 8)") :
+        (flg & 0xE0) != 0 ? result.err("gzip: reserved header flag bits set") :
+        p1 < 0 || p1 > n ? result.err("gzip: truncated FEXTRA field") :
+        p2 < 0 || p2 > n ? result.err("gzip: unterminated FNAME field") :
+        p3 < 0 || p3 > n ? result.err("gzip: unterminated FCOMMENT field") :
+        has_hcrc && p3 + 2 > n ? result.err("gzip: truncated FHCRC field") :
+        has_hcrc && want_hcrc != got_hcrc ? result.err("gzip: header CRC-16 mismatch") :
+        result.ok(has_hcrc ? p3 + 2 : p3)
+    }
+
+    // =========================================================================
+    // PART 2: RFC 1951 DEFLATE COMPRESSOR (Level 0 Stored, Level 1 Fixed, Level 6 Dynamic)
+    // =========================================================================
+
+    def bw_drain(buf, cnt, out) {
+        cnt < 8 ? (buf, cnt, out) :
+        bw_drain(buf >>> 8, cnt - 8, bytes.push_byte(out, buf & 255):):
+    }
+
+    def bw_put(buf, cnt, val, k, out) {
+        bw_drain(buf | (val << cnt), cnt + k, out):
+    }
+
+    def bw_flush_byte(buf, cnt, out) {
+        cnt > 0 ? bytes.push_byte(out, buf & 255): : out
+    }
+
+    // Distance -> RFC 1951 dist code (0..29)
+    def dist_to_code(d) {
+        d <= 512 ? iarray.get(deflatex_const.dist_small_sym:, d): :
+        dist_code_large(d, 18):
+    }
+
+    def dist_code_large(d, idx) {
+        idx >= 29 ? 29 :
+        d < iarray.get(deflatex_const.dist_base:, idx + 1): ? idx :
+        dist_code_large(d, idx + 1):
+    }
+
+    // --- 3-byte Hash-Chain LZ77 on one block `src[0..n)` ---
+    // Token packing in IArray:
+    //   literal b (0..255):  b
+    //   match (len, dist):   256 + (len << 9) + (dist << 18)
+    def lz_hash3(src, p) {
+        using (bytes.get(src, p): << 16) | (bytes.get(src, p + 1): << 8) | bytes.get(src, p + 2): -> v
+        ((v * 2654435761) >>> 17) & 32767
+    }
+
+    def match_len_loop(src, a, b, limit, cur) {
+        cur >= limit || bytes.get(src, a + cur): != bytes.get(src, b + cur): ? cur :
+        match_len_loop(src, a, b, limit, cur + 1):
+    }
+
+    def search_chain(src, p, max_len, cand, prev, steps, best_len, best_dist) {
+        using p - cand -> dist
+        // Quick 2-byte rejection at `best_len` before full scan!
+        using bytes.get(src, cand + best_len): == bytes.get(src, p + best_len): && bytes.get(src, cand): == bytes.get(src, p): -> maybe
+        using maybe ? match_len_loop(src, cand, p, max_len, 0): : 0 -> mlen
+        using mlen > best_len ? mlen : best_len -> nb_len
+        using mlen > best_len ? dist : best_dist -> nb_dist
+        cand < 0 || steps <= 0 || dist > 32768 || best_len >= max_len || best_len >= 128 ? (best_len, best_dist) :
+        search_chain(src, p, max_len, iarray.get(prev, cand & 32767):, prev, steps - 1, nb_len, nb_dist):
+    }
+
+    def insert_span_hash(src, p, end, n, head, prev) {
+        using lz_hash3(src, p): -> h
+        p >= end || p + 2 >= n ? (head, prev) :
+        insert_span_hash(src, p + 1, end, n, iarray.set(head, h, p):, iarray.set(prev, p & 32767, iarray.get(head, h):):):
+    }
+
+    def lz77_loop(src, p, n, max_chain, ins_inner, head, prev, toks) {
+        using p + 3 <= n -> can_match
+        using lz_hash3(src, p): -> h
+        using iarray.get(head, h): -> cand
+        using iarray.set(head, h, p): -> head1
+        using iarray.set(prev, p & 32767, cand): -> prev1
+        using n - p < 258 ? n - p : 258 -> max_len
+        using cand >= 0 && p - cand <= 32768 ? search_chain(src, p, max_len, cand, prev1, max_chain, 2, 0): : (2, 0) -> sr
+        using tuple.first(sr): -> blen
+        using tuple.second(sr): -> bdist
+        using ins_inner && blen > 1 ? insert_span_hash(src, p + 1, p + blen, n, head1, prev1): : (head1, prev1) -> hp2
+        p >= n ? toks :
+        !can_match ? lz77_loop(src, p + 1, n, max_chain, ins_inner, head, prev, iarray.push(toks, bytes.get(src, p):):): :
+        blen >= 3
+            ? lz77_loop(
+                src, p + blen, n, max_chain, ins_inner,
+                tuple.first(hp2):, tuple.second(hp2):,
+                iarray.push(toks, 256 | (blen << 9) | (bdist << 18)):
+            ):
+            : lz77_loop(src, p + 1, n, max_chain, ins_inner, head1, prev1, iarray.push(toks, bytes.get(src, p):):):
+    }
+
+    def lz77_tokenize(src, level) {
+        using bytes.len(src): -> n
+        using level == 1 ? 8 : 32 -> max_chain
+        lz77_loop(src, 0, n, max_chain, level >= 6, iarray.make(32768, -1):, iarray.make(32768, -1):, iarray.empty:):
+    }
+
+    // --- Emit LZ77 tokens using given (lit_lens, lit_rev, dist_lens, dist_rev) ---
+    def emit_tokens_loop(toks, i, nt, lit_lens, lit_rev, dist_lens, dist_rev, buf, cnt, out) {
+        using iarray.get(toks, i): -> tok
+        using (tok >>> 9) & 511 -> mlen
+        using tok >>> 18 -> dist
+        using iarray.get(deflatex_const.len_to_sym:, mlen): -> lidx
+        using 257 + lidx -> lsym
+        using dist_to_code(dist): -> dsym
+        using iarray.get(deflatex_const.len_extra:, lidx): -> lex
+        using mlen - iarray.get(deflatex_const.len_base:, lidx): -> lex_v
+        using iarray.get(deflatex_const.dist_extra:, dsym): -> dex
+        using dist - iarray.get(deflatex_const.dist_base:, dsym): -> dex_v
+        using bw_put(buf, cnt, iarray.get(lit_rev, tok):, iarray.get(lit_lens, tok):, out): -> w_lit
+        using bw_put(buf, cnt, iarray.get(lit_rev, lsym):, iarray.get(lit_lens, lsym):, out): -> w1
+        using lex > 0 ? bw_put(tuple.get(w1, 0):, tuple.get(w1, 1):, lex_v, lex, tuple.get(w1, 2):): : w1 -> w2
+        using bw_put(tuple.get(w2, 0):, tuple.get(w2, 1):, iarray.get(dist_rev, dsym):, iarray.get(dist_lens, dsym):, tuple.get(w2, 2):): -> w3
+        using dex > 0 ? bw_put(tuple.get(w3, 0):, tuple.get(w3, 1):, dex_v, dex, tuple.get(w3, 2):): : w3 -> w4
+        i >= nt ? bw_put(buf, cnt, iarray.get(lit_rev, 256):, iarray.get(lit_lens, 256):, out): :
+        tok < 256
+            ? emit_tokens_loop(toks, i + 1, nt, lit_lens, lit_rev, dist_lens, dist_rev, tuple.get(w_lit, 0):, tuple.get(w_lit, 1):, tuple.get(w_lit, 2):):
+            : emit_tokens_loop(toks, i + 1, nt, lit_lens, lit_rev, dist_lens, dist_rev, tuple.get(w4, 0):, tuple.get(w4, 1):, tuple.get(w4, 2):):
+    }
+
+    // --- Dynamic Huffman Block Header RLE & Emitter ---
+    def count_tok_freqs(toks, i, nt, lf, df) {
+        using iarray.get(toks, i): -> tok
+        using (tok >>> 9) & 511 -> mlen
+        using tok >>> 18 -> dist
+        using 257 + iarray.get(deflatex_const.len_to_sym:, mlen): -> lsym
+        using dist_to_code(dist): -> dsym
+        i >= nt ? (iarray.set(lf, 256, 1):, df) :
+        tok < 256
+            ? count_tok_freqs(toks, i + 1, nt, iarray.set(lf, tok, iarray.get(lf, tok): + 1):, df):
+            : count_tok_freqs(toks, i + 1, nt, iarray.set(lf, lsym, iarray.get(lf, lsym): + 1):, iarray.set(df, dsym, iarray.get(df, dsym): + 1):):
+    }
+
+    def find_last_nz(arr, i, min_len) {
+        i < min_len ? min_len :
+        iarray.get(arr, i): != 0 ? i + 1 :
+        find_last_nz(arr, i - 1, min_len):
+    }
+
+    def count_run(arr, i, n, val, lim) {
+        i >= n || lim <= 0 || iarray.get(arr, i): != val ? 0 :
+        1 + count_run(arr, i + 1, n, val, lim - 1):
+    }
+
+    // RLE-encode combined `lit_lens ++ dist_lens` into `(rle_syms, rle_ex_vals, rle_ex_bits, cl_freq)`.
+    def rle_encode_lens(arr, i, n, syms, exv, exb, clf) {
+        using iarray.get(arr, i): -> v
+        using count_run(arr, i, n, 0, 138): -> zrun
+        using count_run(arr, i + 1, n, v, 6): -> nrun
+        i >= n ? (syms, exv, exb, clf) :
+        v == 0 && zrun >= 11 ? (
+            rle_encode_lens(arr, i + zrun, n, iarray.push(syms, 18):, iarray.push(exv, zrun - 11):, iarray.push(exb, 7):, iarray.set(clf, 18, iarray.get(clf, 18): + 1):):
+        ) :
+        v == 0 && zrun >= 3 ? (
+            rle_encode_lens(arr, i + zrun, n, iarray.push(syms, 17):, iarray.push(exv, zrun - 3):, iarray.push(exb, 3):, iarray.set(clf, 17, iarray.get(clf, 17): + 1):):
+        ) :
+        v != 0 && nrun >= 3 ? (
+            rle_encode_lens(
+                arr, i + 1 + nrun, n,
+                iarray.push(iarray.push(syms, v):, 16):,
+                iarray.push(iarray.push(exv, 0):, nrun - 3):,
+                iarray.push(iarray.push(exb, 0):, 2):,
+                iarray.set(iarray.set(clf, v, iarray.get(clf, v): + 1):, 16, iarray.get(clf, 16): + 1):
+            ):
+        ) :
+        rle_encode_lens(arr, i + 1, n, iarray.push(syms, v):, iarray.push(exv, 0):, iarray.push(exb, 0):, iarray.set(clf, v, iarray.get(clf, v): + 1):):
+    }
+
+    def find_hclen(cl_lens, ord, i) {
+        i < 4 ? 4 :
+        iarray.get(cl_lens, iarray.get(ord, i):): != 0 ? i + 1 :
+        find_hclen(cl_lens, ord, i - 1):
+    }
+
+    def emit_cl_lens_loop(cl_lens, ord, i, hclen, buf, cnt, out) {
+        using bw_put(buf, cnt, iarray.get(cl_lens, iarray.get(ord, i):):, 3, out): -> w
+        i >= hclen ? (buf, cnt, out) :
+        emit_cl_lens_loop(cl_lens, ord, i + 1, hclen, tuple.get(w, 0):, tuple.get(w, 1):, tuple.get(w, 2):):
+    }
+
+    def emit_rle_loop(syms, exv, exb, i, n, cl_lens, cl_rev, buf, cnt, out) {
+        using iarray.get(syms, i): -> s
+        using iarray.get(exb, i): -> eb
+        using bw_put(buf, cnt, iarray.get(cl_rev, s):, iarray.get(cl_lens, s):, out): -> w1
+        using eb > 0 ? bw_put(tuple.get(w1, 0):, tuple.get(w1, 1):, iarray.get(exv, i):, eb, tuple.get(w1, 2):): : w1 -> w2
+        i >= n ? (buf, cnt, out) :
+        emit_rle_loop(syms, exv, exb, i + 1, n, cl_lens, cl_rev, tuple.get(w2, 0):, tuple.get(w2, 1):, tuple.get(w2, 2):):
+    }
+
+    def has_any_nz(arr, i, n) {
+        i >= n ? false :
+        iarray.get(arr, i): != 0 ? true :
+        has_any_nz(arr, i + 1, n):
+    }
+
+    // Emit one Stored BTYPE=00 block (`len(blk) <= 65535`). Returns `(new_buf, new_cnt, out_bytes)`.
+    def emit_stored_block(blk, bfinal, buf, cnt) {
+        using bytes.len(blk): -> bn
+        using bw_put(buf, cnt, bfinal, 3, bytes.empty:): -> w1
+        using bw_flush_byte(tuple.get(w1, 0):, tuple.get(w1, 1):, tuple.get(w1, 2):): -> hdr_pad
+        (0, 0, bytes.concat(hdr_pad, bytes.u16_le(bn):, bytes.u16_le((~bn) & 0xFFFF):, blk):)
+    }
+
+    // Emit one Fixed BTYPE=01 block from LZ77 tokens. Returns `(new_buf, new_cnt, out_bytes)`.
+    def emit_fixed_block(toks, bfinal, buf, cnt) {
+        using bw_put(buf, cnt, bfinal | 2, 3, bytes.empty:): -> w1
+        emit_tokens_loop(
+            toks, 0, iarray.len(toks):,
+            deflatex_const.fixed_lit_lens:, deflatex_const.fixed_lit_rev:,
+            deflatex_const.fixed_dist_lens:, deflatex_const.fixed_dist_rev:,
+            tuple.get(w1, 0):, tuple.get(w1, 1):, tuple.get(w1, 2):
+        ):
+    }
+
+    // Emit one Dynamic BTYPE=10 block from LZ77 tokens; falls back to Stored if smaller!
+    def emit_dynamic_block(blk, toks, bfinal, buf, cnt) {
+        using count_tok_freqs(toks, 0, iarray.len(toks):, iarray.make(286, 0):, iarray.make(30, 0):): -> fr
+        using tuple.first(fr): -> lf
+        using tuple.second(fr): -> df0
+        using has_any_nz(df0, 0, 30): ? df0 : iarray.set(df0, 0, 1): -> df
+        using bitpackx.build_limited_lengths(lf, 286, 15): -> lit_lens
+        using bitpackx.build_limited_lengths(df, 30, 15): -> dist_lens
+        using bitpackx.canonical_assign(lit_lens, 15):.value -> lit_codes
+        using bitpackx.canonical_assign(dist_lens, 15):.value -> dist_codes
+        using deflatex_const.build_rev_arr(lit_lens, lit_codes, 0, 286, iarray.make(286, 0):): -> lit_rev
+        using deflatex_const.build_rev_arr(dist_lens, dist_codes, 0, 30, iarray.make(30, 0):): -> dist_rev
+        using find_last_nz(lit_lens, 285, 257): -> hlit
+        using find_last_nz(dist_lens, 29, 1): -> hdist
+        using iarray.concat(iarray.slice(lit_lens, 0, hlit):, iarray.slice(dist_lens, 0, hdist):): -> comb
+        using rle_encode_lens(comb, 0, hlit + hdist, iarray.empty:, iarray.empty:, iarray.empty:, iarray.make(19, 0):): -> rr
+        using bitpackx.build_limited_lengths(tuple.get(rr, 3):, 19, 7): -> cl_lens
+        using bitpackx.canonical_assign(cl_lens, 7):.value -> cl_codes
+        using deflatex_const.build_rev_arr(cl_lens, cl_codes, 0, 19, iarray.make(19, 0):): -> cl_rev
+        using find_hclen(cl_lens, deflatex_const.cl_order:, 18): -> hclen
+        using bw_put(buf, cnt, bfinal | 4, 3, bytes.empty:): -> w1
+        using bw_put(tuple.get(w1, 0):, tuple.get(w1, 1):, hlit - 257, 5, tuple.get(w1, 2):): -> w2
+        using bw_put(tuple.get(w2, 0):, tuple.get(w2, 1):, hdist - 1, 5, tuple.get(w2, 2):): -> w3
+        using bw_put(tuple.get(w3, 0):, tuple.get(w3, 1):, hclen - 4, 4, tuple.get(w3, 2):): -> w4
+        using emit_cl_lens_loop(cl_lens, deflatex_const.cl_order:, 0, hclen, tuple.get(w4, 0):, tuple.get(w4, 1):, tuple.get(w4, 2):): -> w5
+        using emit_rle_loop(tuple.get(rr, 0):, tuple.get(rr, 1):, tuple.get(rr, 2):, 0, iarray.len(tuple.get(rr, 0):):, cl_lens, cl_rev, tuple.get(w5, 0):, tuple.get(w5, 1):, tuple.get(w5, 2):): -> w6
+        using emit_tokens_loop(toks, 0, iarray.len(toks):, lit_lens, lit_rev, dist_lens, dist_rev, tuple.get(w6, 0):, tuple.get(w6, 1):, tuple.get(w6, 2):): -> dyn_res
+        using emit_fixed_block(toks, bfinal, buf, cnt): -> fix_res
+        using bytes.len(tuple.get(dyn_res, 2):): -> dsz
+        using bytes.len(tuple.get(fix_res, 2):): -> fsz
+        using fsz < dsz ? fix_res : dyn_res -> best_huff
+        using bytes.len(blk): <= 65535 && bytes.len(tuple.get(best_huff, 2):): >= bytes.len(blk): + 5
+            ? emit_stored_block(blk, bfinal, buf, cnt):
+            : best_huff -> fin
+        fin
+    }
+
+    // Compress one chunk (`<= 65535` bytes) at level `0 | 1 | 6`, carrying `(buf, cnt)`.
+    def compress_block(blk, level, bfinal, buf, cnt) {
+        level == 0 ? emit_stored_block(blk, bfinal, buf, cnt): :
+        bytes.len(blk): == 0 ? emit_stored_block(blk, bfinal, buf, cnt): :
+        level == 1 ? emit_fixed_block(lz77_tokenize(blk, 1):, bfinal, buf, cnt): :
+        emit_dynamic_block(blk, lz77_tokenize(blk, 6):, bfinal, buf, cnt):
+    }
+
+    // Complete in-memory Zlib compress (reused directly by #28 png-codec!).
+    def compress_blocks_loop(src, pos, n, level, buf, cnt, acc) {
+        using pos + 65535 < n ? pos + 65535 : n -> end
+        using end >= n ? 1 : 0 -> bfinal
+        using compress_block(bytes.slice(src, pos, end):, level, bfinal, buf, cnt): -> br
+        using bytes.concat(acc, tuple.get(br, 2):): -> acc2
+        bfinal == 1
+            ? bw_flush_byte(tuple.get(br, 0):, tuple.get(br, 1):, acc2):
+            : compress_blocks_loop(src, end, n, level, tuple.get(br, 0):, tuple.get(br, 1):, acc2):
+    }
+
+    def compress_raw(src, level) {
+        using bytes.len(src): -> n
+        n == 0 ? bytes.from_list([0x01, 0x00, 0x00, 0xFF, 0xFF]): :
+        compress_blocks_loop(src, 0, n, level, 0, 0, bytes.empty:):
+    }
+
+    def compress_zlib(src, level) {
+        bytes.concat(
+            bytes.from_list([0x78, 0x9C]):,
+            compress_raw(src, level):,
+            bytes.u32_be(crcx.adler32(src):):
+        ):
+    }
+}

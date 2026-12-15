@@ -1,0 +1,883 @@
+// cborx — Pure RFC 8949 CBOR Binary Codec, Manual IEEE-754 Float16/32/64 & §4.2 Deterministic Encoder (#24).
+// 100% 4-keyword Pure Soli + VM.
+
+import "./binx.soli"
+import "./jsonx.soli"
+
+def cborx {
+    // --- CBOR value representation (zero-overhead tagged tuples) ---
+    //   (0, u64_int)             : uint
+    //   (1, u64_arg)             : nint (value = -1 - u64_arg)
+    //   (2, bytes_val)           : bytes
+    //   (3, str_val)             : text (valid UTF-8)
+    //   (4, list_of_items)       : array
+    //   (5, list_of_kv_tuples)   : map [(k, v), ...]
+    //   (6, u64_tag, item)       : semantic tag
+    //   (7, bool_val)            : bool
+    //   (8,)                     : null
+    //   (9,)                     : undefined
+    //   (10, simple_int)         : other simple (0..19, 32..255)
+    //   (11, bits_int, float_val): float (bits = 16 | 32 | 64)
+
+    // --- Manual IEEE-754 binary16 (Float16) <-> Float64 ---
+    def decode_float16(h) {
+        using (h >>> 15) & 1 -> sign
+        using (h >>> 10) & 31 -> exp
+        using h & 1023 -> mant
+        using to_float(mant): / 16777216.0 -> sub
+        exp == 0 && mant == 0 ? float.from_bits(sign << 63): :
+        exp == 0 ? (sign == 1 ? -sub : sub) :
+        exp == 31 && mant == 0 ? float.from_bits((sign << 63) | 0x7FF0000000000000): :
+        exp == 31 ? float.from_bits(0x7FF8000000000000): :
+        float.from_bits((sign << 63) | ((exp + 1008) << 52) | (mant << 42)):
+    }
+
+    // Exact lossless Float64 -> Float16 conversion; returns 0..65535 if exact, else -1.
+    def try_float16_exact(f) {
+        using float.to_bits(f): -> fb
+        using (fb >>> 63) & 1 -> sign
+        using (fb >>> 52) & 0x7FF -> exp64
+        using fb & 0xFFFFFFFFFFFFF -> mant64
+        using exp64 - 1008 -> exp16
+        using 1 - exp16 -> sub_shift
+        using (1 << 52) | mant64 -> full_m
+        using 42 + sub_shift -> total_sh
+        float.is_nan(f): ? 0x7E00 :
+        exp64 == 0x7FF && mant64 == 0 ? (sign << 15) | 0x7C00 :
+        exp64 == 0 && mant64 == 0 ? sign << 15 :
+        exp16 >= 1 && exp16 <= 30 ? (
+            (mant64 & 0x3FFFFFFFFFF) == 0
+                ? (sign << 15) | (exp16 << 10) | (mant64 >>> 42)
+                : -1
+        ) :
+        exp16 <= 0 && exp16 >= -9 ? (
+            (full_m & ((1 << total_sh) - 1)) == 0
+                ? (sign << 15) | (full_m >>> total_sh)
+                : -1
+        ) :
+        -1
+    }
+
+    // Round-to-nearest-even Float64 -> Float16 (for explicit `"bits": 16`).
+    def encode_float16_round(f) {
+        using float.to_bits(f): -> fb
+        using (fb >>> 63) & 1 -> sign
+        using (fb >>> 52) & 0x7FF -> exp64
+        using fb & 0xFFFFFFFFFFFFF -> mant64
+        using exp64 - 1008 -> exp16
+        using mant64 >>> 42 -> m10
+        using mant64 & 0x3FFFFFFFFFF -> rem42
+        using 0x20000000000 -> half42
+        using rem42 > half42 || (rem42 == half42 && (m10 & 1) == 1) ? 1 : 0 -> inc_n
+        using ((exp16 << 10) | m10) + inc_n -> norm_bits
+        using 1 - exp16 -> sub_shift
+        using 42 + sub_shift -> tsh
+        using (1 << 52) | mant64 -> full_m
+        using full_m >>> tsh -> ms
+        using full_m & ((1 << tsh) - 1) -> rems
+        using 1 << (tsh - 1) -> halfs
+        using rems > halfs || (rems == halfs && (ms & 1) == 1) ? 1 : 0 -> inc_s
+        float.is_nan(f): ? 0x7E00 :
+        exp64 == 0x7FF && mant64 == 0 ? (sign << 15) | 0x7C00 :
+        exp64 == 0 && mant64 == 0 ? sign << 15 :
+        exp16 >= 31 ? (sign << 15) | 0x7C00 :
+        exp16 >= 1 ? (sign << 15) | (norm_bits >= 0x7C00 ? 0x7C00 : norm_bits) :
+        exp16 >= -10 ? (sign << 15) | (ms + inc_s) :
+        sign << 15
+    }
+
+    def try_float32_exact(f) {
+        using float.to_bits32(f): -> b32
+        using float.from_bits32(b32): -> rt_f
+        float.to_bits(rt_f): == float.to_bits(f): ? b32 : -1
+    }
+
+    def format_nint_str(u) {
+        u == -1 ? "-18446744073709551616" : "-{bits.u64_to_str(u + 1):}"
+    }
+
+    def format_float_str(f) {
+        using float.to_bits(f): -> fb
+        float.is_nan(f): ? "NaN" :
+        float.is_inf(f): ? (f < 0 ? "-Infinity" : "Infinity") :
+        fb == (1 << 63) ? "-0" :
+        fb == 0 ? "0" :
+        to_str(f):
+    }
+
+    // --- Decoder (RFC 8949, O(1) DoS length-bomb check, depth limit 512) ---
+    def read_head_arg(bs, pos, n, ai) {
+        ai < 24 ? result.ok((ai, pos)) :
+        ai == 24 ? (pos + 1 > n ? result.err("truncated 1-byte CBOR arg") : result.ok((bytes.get(bs, pos):, pos + 1))) :
+        ai == 25 ? (pos + 2 > n ? result.err("truncated 2-byte CBOR arg") : result.ok((bytes.get_u16_be(bs, pos):, pos + 2))) :
+        ai == 26 ? (pos + 4 > n ? result.err("truncated 4-byte CBOR arg") : result.ok((bytes.get_u32_be(bs, pos):, pos + 4))) :
+        ai == 27 ? (pos + 8 > n ? result.err("truncated 8-byte CBOR arg") : result.ok((bytes.get_u64_be(bs, pos):, pos + 8))) :
+        result.err("reserved CBOR additional info {ai}")
+    }
+
+    def decode_indef_str(bs, pos, n, want_major, acc) {
+        using bytes.get(bs, pos): -> b0
+        using b0 >>> 5 -> maj
+        using b0 & 31 -> ai
+        using read_head_arg(bs, pos + 1, n, ai): -> ar
+        using tuple.first(ar.value): -> clen
+        using tuple.second(ar.value): -> p1
+        pos >= n ? result.err("unterminated indefinite-length CBOR string") :
+        b0 == 0xFF ? result.ok((acc, pos + 1)) :
+        maj != want_major || ai == 31 ? result.err("indefinite CBOR string chunk must be definite string of matching major type") :
+        !is(ar, result.ok): ? ar :
+        bits.u64_lt(n - p1, clen): ? result.err("CBOR chunk length exceeds remaining input") :
+        (
+            want_major == 3 && !bytes.is_valid_utf8(bytes.slice(bs, p1, p1 + clen):):
+                ? result.err("invalid UTF-8 in indefinite CBOR text chunk")
+                : decode_indef_str(bs, p1 + clen, n, want_major, bytes.concat(acc, bytes.slice(bs, p1, p1 + clen):):):
+        )
+    }
+
+    def decode_def_array(bs, pos, n, rem_items, depth, acc) {
+        using decode_item(bs, pos, n, depth): -> ir
+        rem_items == 0 ? result.ok(((4, acc), pos)) :
+        !is(ir, result.ok): ? ir :
+        decode_def_array(bs, tuple.second(ir.value):, n, rem_items - 1, depth, list.push(acc, tuple.first(ir.value):):):
+    }
+
+    def decode_indef_array(bs, pos, n, depth, acc) {
+        using decode_item(bs, pos, n, depth): -> ir
+        pos >= n ? result.err("unterminated indefinite CBOR array") :
+        bytes.get(bs, pos): == 0xFF ? result.ok(((4, acc), pos + 1)) :
+        !is(ir, result.ok): ? ir :
+        decode_indef_array(bs, tuple.second(ir.value):, n, depth, list.push(acc, tuple.first(ir.value):):):
+    }
+
+    def decode_def_map(bs, pos, n, rem_pairs, depth, acc) {
+        using decode_item(bs, pos, n, depth): -> kr
+        using decode_item(bs, tuple.second(kr.value):, n, depth): -> vr
+        rem_pairs == 0 ? result.ok(((5, acc), pos)) :
+        !is(kr, result.ok): ? kr :
+        !is(vr, result.ok): ? vr :
+        decode_def_map(bs, tuple.second(vr.value):, n, rem_pairs - 1, depth, list.push(acc, (tuple.first(kr.value):, tuple.first(vr.value):)):):
+    }
+
+    def decode_indef_map(bs, pos, n, depth, acc) {
+        using decode_item(bs, pos, n, depth): -> kr
+        using tuple.second(kr.value): -> p_after_k
+        using decode_item(bs, p_after_k, n, depth): -> vr
+        pos >= n ? result.err("unterminated indefinite CBOR map") :
+        bytes.get(bs, pos): == 0xFF ? result.ok(((5, acc), pos + 1)) :
+        !is(kr, result.ok): ? kr :
+        p_after_k >= n || bytes.get(bs, p_after_k): == 0xFF ? result.err("odd number of items in indefinite CBOR map") :
+        !is(vr, result.ok): ? vr :
+        decode_indef_map(bs, tuple.second(vr.value):, n, depth, list.push(acc, (tuple.first(kr.value):, tuple.first(vr.value):)):):
+    }
+
+    def decode_major7(bs, pos, n, ai) {
+        ai < 20 ? result.ok(((10, ai), pos)) :
+        ai == 20 ? result.ok(((7, false), pos)) :
+        ai == 21 ? result.ok(((7, true), pos)) :
+        ai == 22 ? result.ok(((8,), pos)) :
+        ai == 23 ? result.ok(((9,), pos)) :
+        ai == 24 ? (
+            pos + 1 > n ? result.err("truncated simple value") :
+            bytes.get(bs, pos): < 32 ? result.err("ill-formed 2-byte CBOR simple value < 32") :
+            result.ok(((10, bytes.get(bs, pos):), pos + 1))
+        ) :
+        ai == 25 ? (
+            pos + 2 > n ? result.err("truncated CBOR float16") :
+            result.ok(((11, 16, decode_float16(bytes.get_u16_be(bs, pos):):), pos + 2))
+        ) :
+        ai == 26 ? (
+            pos + 4 > n ? result.err("truncated CBOR float32") :
+            result.ok(((11, 32, float.from_bits32(bytes.get_u32_be(bs, pos):):), pos + 4))
+        ) :
+        ai == 27 ? (
+            pos + 8 > n ? result.err("truncated CBOR float64") :
+            result.ok(((11, 64, float.from_bits(bytes.get_u64_be(bs, pos):):), pos + 8))
+        ) :
+        ai == 31 ? result.err("unexpected CBOR break code 0xFF outside indefinite container") :
+        result.err("reserved CBOR major-7 additional info {ai}")
+    }
+
+    def decode_item(bs, pos, n, depth) {
+        using bytes.get(bs, pos): -> b0
+        using b0 >>> 5 -> maj
+        using b0 & 31 -> ai
+        using read_head_arg(bs, pos + 1, n, ai): -> ar
+        using tuple.first(ar.value): -> arg
+        using tuple.second(ar.value): -> p1
+        using n - p1 -> rem
+        depth > 512 ? result.err("CBOR maximum nesting depth 512 exceeded") :
+        pos >= n ? result.err("unexpected EOF in CBOR stream") :
+        maj == 7 ? decode_major7(bs, pos + 1, n, ai): :
+        ai == 31 ? (
+            maj == 2 ? (
+                decode_indef_bytes_wrap(bs, pos + 1, n):
+            ) :
+            maj == 3 ? (
+                decode_indef_text_wrap(bs, pos + 1, n):
+            ) :
+            maj == 4 ? decode_indef_array(bs, pos + 1, n, depth + 1, []): :
+            maj == 5 ? decode_indef_map(bs, pos + 1, n, depth + 1, []): :
+            result.err("indefinite length (ai=31) illegal for CBOR major type {maj}")
+        ) :
+        !is(ar, result.ok): ? ar :
+        maj == 0 ? result.ok(((0, arg), p1)) :
+        maj == 1 ? result.ok(((1, arg), p1)) :
+        maj == 2 ? (
+            bits.u64_lt(rem, arg): ? result.err("CBOR byte string length exceeds remaining input") :
+            result.ok(((2, bytes.slice(bs, p1, p1 + arg):), p1 + arg))
+        ) :
+        maj == 3 ? (
+            bits.u64_lt(rem, arg): ? result.err("CBOR text string length exceeds remaining input") :
+            !bytes.is_valid_utf8(bytes.slice(bs, p1, p1 + arg):): ? result.err("invalid UTF-8 in CBOR text string") :
+            result.ok(((3, bytes.to_str(bytes.slice(bs, p1, p1 + arg):):), p1 + arg))
+        ) :
+        maj == 4 ? (
+            bits.u64_lt(rem, arg): ? result.err("CBOR array length exceeds remaining input") :
+            decode_def_array(bs, p1, n, arg, depth + 1, []):
+        ) :
+        maj == 5 ? (
+            bits.u64_lt(rem >>> 1, arg): ? result.err("CBOR map length exceeds remaining input") :
+            decode_def_map(bs, p1, n, arg, depth + 1, []):
+        ) :
+        // maj == 6: semantic tag
+        decode_tag_wrap(bs, p1, n, arg, depth + 1):
+    }
+
+    def decode_indef_bytes_wrap(bs, pos, n) {
+        using decode_indef_str(bs, pos, n, 2, bytes.empty:): -> r
+        !is(r, result.ok): ? r :
+        result.ok(((2, tuple.first(r.value):), tuple.second(r.value):))
+    }
+
+    def decode_indef_text_wrap(bs, pos, n) {
+        using decode_indef_str(bs, pos, n, 3, bytes.empty:): -> r
+        !is(r, result.ok): ? r :
+        result.ok(((3, bytes.to_str(tuple.first(r.value):):), tuple.second(r.value):))
+    }
+
+    def decode_tag_wrap(bs, pos, n, tag_u, depth) {
+        using decode_item(bs, pos, n, depth): -> r
+        !is(r, result.ok): ? r :
+        result.ok(((6, tag_u, tuple.first(r.value):), tuple.second(r.value):))
+    }
+
+    def decode_root(bs) {
+        using bytes.len(bs): -> n
+        using decode_item(bs, 0, n, 0): -> r
+        n == 0 ? result.err("empty CBOR input") :
+        !is(r, result.ok): ? r :
+        tuple.second(r.value): != n ? result.err("trailing bytes after CBOR root item") :
+        result.ok(tuple.first(r.value):)
+    }
+
+    // --- Tagged JSON serializer (for `decode`) ---
+    def to_tagged_json_arr(items, i, n, acc) {
+        using i > 0 ? bytes.push_byte(acc, 0x2C): : acc -> a0
+        i >= n ? bytes.push_byte(acc, 0x5D): :
+        to_tagged_json_arr(items, i + 1, n, bytes.concat(a0, to_tagged_json(list.get(items, i):):):):
+    }
+
+    def to_tagged_json_map(pairs, i, n, acc) {
+        using list.get(pairs, i): -> p
+        using i > 0 ? bytes.push_byte(acc, 0x2C): : acc -> a0
+        i >= n ? bytes.push_byte(acc, 0x5D): :
+        to_tagged_json_map(
+            pairs, i + 1, n,
+            bytes.concat(a0, "[", to_tagged_json(tuple.first(p):):, ",", to_tagged_json(tuple.second(p):):, "]"):
+        ):
+    }
+
+    def to_tagged_json(item) {
+        using tuple.get(item, 0): -> tag
+        tag == 0 ? bytes.from_str("\{\"t\":\"uint\",\"v\":\"{bits.u64_to_str(tuple.get(item, 1):):}\"}"): :
+        tag == 1 ? bytes.from_str("\{\"t\":\"nint\",\"v\":\"{format_nint_str(tuple.get(item, 1):):}\"}"): :
+        tag == 2 ? bytes.concat("\{\"t\":\"bytes\",\"v\":\"", binx.hex_encode_lower(tuple.get(item, 1):):, "\"}"): :
+        tag == 3 ? bytes.concat("\{\"t\":\"text\",\"v\":", jsonx.encode_string(tuple.get(item, 1):):, "}"): :
+        tag == 4 ? bytes.concat("\{\"t\":\"array\",\"v\":", to_tagged_json_arr(tuple.get(item, 1):, 0, list.len(tuple.get(item, 1):):, bytes.from_str("["):):, "}"): :
+        tag == 5 ? bytes.concat("\{\"t\":\"map\",\"v\":", to_tagged_json_map(tuple.get(item, 1):, 0, list.len(tuple.get(item, 1):):, bytes.from_str("["):):, "}"): :
+        tag == 6 ? bytes.concat("\{\"t\":\"tag\",\"tag\":\"", bits.u64_to_str(tuple.get(item, 1):):, "\",\"v\":", to_tagged_json(tuple.get(item, 2):):, "}"): :
+        tag == 7 ? bytes.from_str(tuple.get(item, 1): ? "\{\"t\":\"bool\",\"v\":true}" : "\{\"t\":\"bool\",\"v\":false}"): :
+        tag == 8 ? bytes.from_str("\{\"t\":\"null\"}"): :
+        tag == 9 ? bytes.from_str("\{\"t\":\"undefined\"}"): :
+        tag == 10 ? bytes.from_str("\{\"t\":\"simple\",\"v\":{tuple.get(item, 1):}}"): :
+        bytes.from_str("\{\"t\":\"float\",\"bits\":{tuple.get(item, 1):},\"v\":\"{format_float_str(tuple.get(item, 2):):}\"}"):
+    }
+
+    // --- CBOR Binary Encoder (normal & RFC 8949 §4.2 deterministic) ---
+    def encode_head(maj, arg) {
+        using maj << 5 -> hi
+        bits.u64_lt(arg, 24): ? bytes.from_list([hi | arg]): :
+        bits.u64_lt(arg, 256): ? bytes.from_list([hi | 24, arg]): :
+        bits.u64_lt(arg, 65536): ? bytes.concat(bytes.from_list([hi | 25]):, bytes.u16_be(arg):): :
+        bits.u64_lt(arg, 4294967296): ? bytes.concat(bytes.from_list([hi | 26]):, bytes.u32_be(arg):): :
+        bytes.concat(bytes.from_list([hi | 27]):, bytes.u64_be(arg):):
+    }
+
+    def encode_float_canonical(f) {
+        using try_float16_exact(f): -> h16
+        using try_float32_exact(f): -> b32
+        h16 >= 0 ? bytes.concat(bytes.from_list([0xF9]):, bytes.u16_be(h16):): :
+        b32 >= 0 ? bytes.concat(bytes.from_list([0xFA]):, bytes.u32_be(b32):): :
+        bytes.concat(bytes.from_list([0xFB]):, bytes.u64_be(float.to_bits(f):):):
+    }
+
+    def encode_float_item(bits_w, f, canon) {
+        canon ? encode_float_canonical(f): :
+        bits_w == 16 ? bytes.concat(bytes.from_list([0xF9]):, bytes.u16_be(encode_float16_round(f):):): :
+        bits_w == 32 ? bytes.concat(bytes.from_list([0xFA]):, bytes.u32_be(float.to_bits32(f):):): :
+        bytes.concat(bytes.from_list([0xFB]):, bytes.u64_be(float.to_bits(f):):):
+    }
+
+    def encode_array_loop(items, i, n, canon, acc) {
+        using encode_item(list.get(items, i):, canon): -> er
+        i >= n ? result.ok(acc) :
+        !is(er, result.ok): ? er :
+        encode_array_loop(items, i + 1, n, canon, bytes.concat(acc, er.value):):
+    }
+
+    def encode_map_plain(pairs, i, n, canon, acc) {
+        using list.get(pairs, i): -> p
+        using encode_item(tuple.first(p):, canon): -> kr
+        using encode_item(tuple.second(p):, canon): -> vr
+        i >= n ? result.ok(acc) :
+        !is(kr, result.ok): ? kr :
+        !is(vr, result.ok): ? vr :
+        encode_map_plain(pairs, i + 1, n, canon, bytes.concat(acc, kr.value, vr.value):):
+    }
+
+    def encode_map_pairs_canon(pairs, i, n, acc) {
+        using list.get(pairs, i): -> p
+        using encode_item(tuple.first(p):, true): -> kr
+        using encode_item(tuple.second(p):, true): -> vr
+        i >= n ? result.ok(acc) :
+        !is(kr, result.ok): ? kr :
+        !is(vr, result.ok): ? vr :
+        encode_map_pairs_canon(pairs, i + 1, n, list.push(acc, (kr.value, vr.value)):):
+    }
+
+    // Merge sort [(key_bytes, val_bytes)] by unsigned lexicographic key bytes (bytes.cmp).
+    def merge_kv(a, ia, na, b, ib, nb, acc) {
+        ia >= na && ib >= nb ? acc :
+        ia >= na ? merge_kv(a, ia, na, b, ib + 1, nb, list.push(acc, list.get(b, ib):):): :
+        ib >= nb ? merge_kv(a, ia + 1, na, b, ib, nb, list.push(acc, list.get(a, ia):):): :
+        bytes.cmp(tuple.first(list.get(a, ia):):, tuple.first(list.get(b, ib):):): <= 0
+            ? merge_kv(a, ia + 1, na, b, ib, nb, list.push(acc, list.get(a, ia):):):
+            : merge_kv(a, ia, na, b, ib + 1, nb, list.push(acc, list.get(b, ib):):):
+    }
+
+    def sort_kv_slice(lst, lo, hi) {
+        using hi - lo -> len_s
+        using lo + (len_s >>> 1) -> mid
+        len_s <= 0 ? [] :
+        len_s == 1 ? [list.get(lst, lo):] :
+        (
+            merge_kv_sorted(sort_kv_slice(lst, lo, mid):, sort_kv_slice(lst, mid, hi):):
+        )
+    }
+
+    def merge_kv_sorted(l, r) {
+        merge_kv(l, 0, list.len(l):, r, 0, list.len(r):, []):
+    }
+
+    def emit_sorted_kv(sorted, i, n, acc) {
+        using list.get(sorted, i): -> cur
+        using list.get(sorted, i - 1): -> prev
+        i >= n ? result.ok(acc) :
+        i > 0 && tuple.first(cur): == tuple.first(prev): ? result.err("duplicate canonical CBOR map key") :
+        emit_sorted_kv(sorted, i + 1, n, bytes.concat(acc, tuple.first(cur):, tuple.second(cur):):):
+    }
+
+    def encode_map_canon(pairs) {
+        using list.len(pairs): -> n
+        using encode_map_pairs_canon(pairs, 0, n, []): -> er
+        using sort_kv_slice(er.value, 0, n): -> sorted
+        !is(er, result.ok): ? er :
+        emit_sorted_kv(sorted, 0, n, encode_head(5, n):):
+    }
+
+    def encode_item(item, canon) {
+        using tuple.get(item, 0): -> tag
+        tag == 0 ? result.ok(encode_head(0, tuple.get(item, 1):):) :
+        tag == 1 ? result.ok(encode_head(1, tuple.get(item, 1):):) :
+        tag == 2 ? result.ok(bytes.concat(encode_head(2, bytes.len(tuple.get(item, 1):):):, tuple.get(item, 1):):) :
+        tag == 3 ? (
+            result.ok(bytes.concat(encode_head(3, bytes.len(bytes.from_str(tuple.get(item, 1):):):):, bytes.from_str(tuple.get(item, 1):):):)
+        ) :
+        tag == 4 ? encode_array_loop(tuple.get(item, 1):, 0, list.len(tuple.get(item, 1):):, canon, encode_head(4, list.len(tuple.get(item, 1):):):): :
+        tag == 5 ? (
+            canon ? encode_map_canon(tuple.get(item, 1):): :
+            encode_map_plain(tuple.get(item, 1):, 0, list.len(tuple.get(item, 1):):, false, encode_head(5, list.len(tuple.get(item, 1):):):):
+        ) :
+        tag == 6 ? encode_tag_item(tuple.get(item, 1):, tuple.get(item, 2):, canon): :
+        tag == 7 ? result.ok(bytes.from_list([tuple.get(item, 1): ? 0xF5 : 0xF4]):) :
+        tag == 8 ? result.ok(bytes.from_list([0xF6]):) :
+        tag == 9 ? result.ok(bytes.from_list([0xF7]):) :
+        tag == 10 ? (
+            tuple.get(item, 1): < 24
+                ? result.ok(bytes.from_list([0xE0 | tuple.get(item, 1):]):)
+                : result.ok(bytes.from_list([0xF8, tuple.get(item, 1):]):)
+        ) :
+        result.ok(encode_float_item(tuple.get(item, 1):, tuple.get(item, 2):, canon):)
+    }
+
+    def encode_tag_item(tag_u, inner, canon) {
+        using encode_item(inner, canon): -> ir
+        !is(ir, result.ok): ? ir :
+        result.ok(bytes.concat(encode_head(6, tag_u):, ir.value):)
+    }
+
+    // --- Tagged JSON parser (for `encode` input) ---
+    def parse_nint_str(s) {
+        using str.slice(s, 1, str.len(s):): -> mag_s
+        using bits.parse_u64(mag_s, 10): -> ur
+        !str.starts_with(s, "-"): ? result.err("nint value must be negative: '{s}'") :
+        mag_s == "18446744073709551616" ? result.ok(-1) :
+        !is(ur, result.ok): || ur.value == 0 ? result.err("invalid nint value '{s}'") :
+        result.ok(ur.value - 1)
+    }
+
+    def parse_float_str(s) {
+        s == "NaN" ? result.ok(float.from_bits(0x7FF8000000000000):) :
+        s == "Infinity" ? result.ok(float.from_bits(0x7FF0000000000000):) :
+        s == "-Infinity" ? result.ok(float.from_bits(0xFFF0000000000000):) :
+        s == "-0" || s == "-0.0" ? result.ok(float.from_bits(1 << 63):) :
+        parse_float(s):
+    }
+
+    def from_tagged_arr(lst, i, n, acc) {
+        using from_tagged_json(list.get(lst, i):): -> ir
+        i >= n ? result.ok((4, acc)) :
+        !is(ir, result.ok): ? ir :
+        from_tagged_arr(lst, i + 1, n, list.push(acc, ir.value):):
+    }
+
+    def from_tagged_map(lst, i, n, acc) {
+        using list.get(lst, i): -> kv_item
+        using from_tagged_json(list.get(kv_item, 0):): -> kr
+        using from_tagged_json(list.get(kv_item, 1):): -> vr
+        i >= n ? result.ok((5, acc)) :
+        !jsonx.is_arr(kv_item): || list.len(kv_item): != 2 ? result.err("tagged CBOR map entry must be [key, val]") :
+        !is(kr, result.ok): ? kr :
+        !is(vr, result.ok): ? vr :
+        from_tagged_map(lst, i + 1, n, list.push(acc, (kr.value, vr.value)):):
+    }
+
+    def from_tagged_json(jv) {
+        using jsonx.obj_get(jv, "t"): -> t
+        using jsonx.obj_get(jv, "v"): -> v
+        !jsonx.is_obj(jv): || !jsonx.is_str(t): ? result.err("expected tagged CBOR JSON object with string 't'") :
+        t == "uint" ? from_tagged_uint(v): :
+        t == "nint" ? from_tagged_nint(v): :
+        t == "bytes" ? from_tagged_bytes(v): :
+        t == "text" ? (!jsonx.is_str(v): ? result.err("text 'v' must be string") : result.ok((3, v))) :
+        t == "array" ? (!jsonx.is_arr(v): ? result.err("array 'v' must be array") : from_tagged_arr(v, 0, list.len(v):, []):) :
+        t == "map" ? (!jsonx.is_arr(v): ? result.err("map 'v' must be array of pairs") : from_tagged_map(v, 0, list.len(v):, []):) :
+        t == "tag" ? from_tagged_tag(jsonx.obj_get(jv, "tag"):, v): :
+        t == "bool" ? (!jsonx.is_bool(v): ? result.err("bool 'v' must be boolean") : result.ok((7, v))) :
+        t == "null" ? result.ok((8,)) :
+        t == "undefined" ? result.ok((9,)) :
+        t == "simple" ? from_tagged_simple(v): :
+        t == "float" ? from_tagged_float(jsonx.obj_get(jv, "bits"):, v): :
+        result.err("unknown tagged CBOR type '{t}'")
+    }
+
+    def from_tagged_uint(v) {
+        using bits.parse_u64(v, 10): -> ur
+        !jsonx.is_str(v): ? result.err("uint 'v' must be decimal string") :
+        !is(ur, result.ok): ? result.err("invalid uint '{v}'") :
+        result.ok((0, ur.value))
+    }
+
+    def from_tagged_nint(v) {
+        using parse_nint_str(v): -> nr
+        !jsonx.is_str(v): ? result.err("nint 'v' must be decimal string") :
+        !is(nr, result.ok): ? nr :
+        result.ok((1, nr.value))
+    }
+
+    def from_tagged_bytes(v) {
+        using binx.hex_decode(v, false): -> hr
+        !jsonx.is_str(v): ? result.err("bytes 'v' must be hex string") :
+        !is(hr, result.ok): ? result.err("invalid bytes hex: {hr.error}") :
+        result.ok((2, hr.value))
+    }
+
+    def from_tagged_tag(tag_s, v) {
+        using bits.parse_u64(tag_s, 10): -> tr
+        using from_tagged_json(v): -> vr
+        !jsonx.is_str(tag_s): || !is(tr, result.ok): ? result.err("invalid CBOR tag number") :
+        !is(vr, result.ok): ? vr :
+        result.ok((6, tr.value, vr.value))
+    }
+
+    def from_tagged_simple(v) {
+        using jsonx.num_to_int(v): -> ir
+        !jsonx.is_num(v): || !is(ir, result.ok): ? result.err("simple 'v' must be integer") :
+        (ir.value < 0 || ir.value > 255 || (ir.value >= 20 && ir.value <= 31))
+            ? result.err("simple value {ir.value} out of valid range")
+            : result.ok((10, ir.value))
+    }
+
+    def from_tagged_float(bits_v, v) {
+        using jsonx.num_to_int(bits_v): -> br
+        using parse_float_str(v): -> fr
+        !jsonx.is_num(bits_v): || !is(br, result.ok): || (br.value != 16 && br.value != 32 && br.value != 64)
+            ? result.err("float 'bits' must be 16, 32, or 64") :
+        !jsonx.is_str(v): || !is(fr, result.ok): ? result.err("invalid float 'v'") :
+        result.ok((11, br.value, fr.value))
+    }
+
+    // Direct 1-pass tagged-JSON -> CBOR encoder (avoids holding a second full CBOR AST in RAM).
+    def enc_tagged_arr(lst, i, n, canon, acc) {
+        using encode_tagged_json(list.get(lst, i):, canon): -> ir
+        i >= n ? result.ok(acc) :
+        !is(ir, result.ok): ? ir :
+        enc_tagged_arr(lst, i + 1, n, canon, bytes.concat(acc, ir.value):):
+    }
+
+    def enc_tagged_map_plain(lst, i, n, canon, acc) {
+        using list.get(lst, i): -> kv_item
+        using encode_tagged_json(list.get(kv_item, 0):, canon): -> kr
+        using encode_tagged_json(list.get(kv_item, 1):, canon): -> vr
+        i >= n ? result.ok(acc) :
+        !jsonx.is_arr(kv_item): || list.len(kv_item): != 2 ? result.err("tagged CBOR map entry must be [key, val]") :
+        !is(kr, result.ok): ? kr :
+        !is(vr, result.ok): ? vr :
+        enc_tagged_map_plain(lst, i + 1, n, canon, bytes.concat(acc, kr.value, vr.value):):
+    }
+
+    def enc_tagged_map_pairs_canon(lst, i, n, acc) {
+        using list.get(lst, i): -> kv_item
+        using encode_tagged_json(list.get(kv_item, 0):, true): -> kr
+        using encode_tagged_json(list.get(kv_item, 1):, true): -> vr
+        i >= n ? result.ok(acc) :
+        !jsonx.is_arr(kv_item): || list.len(kv_item): != 2 ? result.err("tagged CBOR map entry must be [key, val]") :
+        !is(kr, result.ok): ? kr :
+        !is(vr, result.ok): ? vr :
+        enc_tagged_map_pairs_canon(lst, i + 1, n, list.push(acc, (kr.value, vr.value)):):
+    }
+
+    def enc_tagged_map_canon(lst) {
+        using list.len(lst): -> n
+        using enc_tagged_map_pairs_canon(lst, 0, n, []): -> er
+        using sort_kv_slice(er.value, 0, n): -> sorted
+        !is(er, result.ok): ? er :
+        emit_sorted_kv(sorted, 0, n, encode_head(5, n):):
+    }
+
+    def enc_tagged_tag(tag_s, v, canon) {
+        using bits.parse_u64(tag_s, 10): -> tr
+        using encode_tagged_json(v, canon): -> vr
+        !jsonx.is_str(tag_s): || !is(tr, result.ok): ? result.err("invalid CBOR tag number") :
+        !is(vr, result.ok): ? vr :
+        result.ok(bytes.concat(encode_head(6, tr.value):, vr.value):)
+    }
+
+    def encode_tagged_json(jv, canon) {
+        using jsonx.obj_get(jv, "t"): -> t
+        using jsonx.obj_get(jv, "v"): -> v
+        !jsonx.is_obj(jv): || !jsonx.is_str(t): ? result.err("expected tagged CBOR JSON object with string 't'") :
+        t == "uint" ? (
+            !jsonx.is_str(v): ? result.err("uint 'v' must be decimal string") :
+            !is(bits.parse_u64(v, 10):, result.ok): ? result.err("invalid uint '{v}'") :
+            result.ok(encode_head(0, bits.parse_u64(v, 10):.value):)
+        ) :
+        t == "nint" ? (
+            !jsonx.is_str(v): ? result.err("nint 'v' must be decimal string") :
+            !is(parse_nint_str(v):, result.ok): ? parse_nint_str(v): :
+            result.ok(encode_head(1, parse_nint_str(v):.value):)
+        ) :
+        t == "bytes" ? (
+            !jsonx.is_str(v): ? result.err("bytes 'v' must be hex string") :
+            !is(binx.hex_decode(v, false):, result.ok): ? result.err("invalid bytes hex") :
+            result.ok(bytes.concat(encode_head(2, bytes.len(binx.hex_decode(v, false):.value):):, binx.hex_decode(v, false):.value):)
+        ) :
+        t == "text" ? (
+            !jsonx.is_str(v): ? result.err("text 'v' must be string") :
+            result.ok(bytes.concat(encode_head(3, bytes.len(bytes.from_str(v):):):, bytes.from_str(v):):)
+        ) :
+        t == "array" ? (
+            !jsonx.is_arr(v): ? result.err("array 'v' must be array") :
+            enc_tagged_arr(v, 0, list.len(v):, canon, encode_head(4, list.len(v):):):
+        ) :
+        t == "map" ? (
+            !jsonx.is_arr(v): ? result.err("map 'v' must be array of pairs") :
+            canon ? enc_tagged_map_canon(v): :
+            enc_tagged_map_plain(v, 0, list.len(v):, false, encode_head(5, list.len(v):):):
+        ) :
+        t == "tag" ? enc_tagged_tag(jsonx.obj_get(jv, "tag"):, v, canon): :
+        t == "bool" ? (!jsonx.is_bool(v): ? result.err("bool 'v' must be boolean") : result.ok(bytes.from_list([v ? 0xF5 : 0xF4]):)) :
+        t == "null" ? result.ok(bytes.from_list([0xF6]):) :
+        t == "undefined" ? result.ok(bytes.from_list([0xF7]):) :
+        t == "simple" ? (
+            !is(from_tagged_simple(v):, result.ok): ? from_tagged_simple(v): :
+            encode_item(from_tagged_simple(v):.value, canon):
+        ) :
+        t == "float" ? (
+            !is(from_tagged_float(jsonx.obj_get(jv, "bits"):, v):, result.ok): ? from_tagged_float(jsonx.obj_get(jv, "bits"):, v): :
+            encode_item(from_tagged_float(jsonx.obj_get(jv, "bits"):, v):.value, canon):
+        ) :
+        result.err("unknown tagged CBOR type '{t}'")
+    }
+
+    // --- Direct byte-level tagged-JSON -> CBOR encoder (O(depth) RAM, skips 140k AST nodes!) ---
+    def j_skip_ws(bs, pos, n) {
+        using bytes.get(bs, pos): -> b
+        pos >= n ? n :
+        b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D ? j_skip_ws(bs, pos + 1, n): : pos
+    }
+
+    // Fast scan of a JSON string starting at opening `"` at `pos`.
+    // Returns result.ok((str_val, next_pos)) or falls back via jsonx.parse on escapes.
+    def j_scan_str_plain(bs, i, n) {
+        using bytes.get(bs, i): -> b
+        i >= n ? -1 :
+        b == 0x22 ? i :
+        b == 0x5C || b < 0x20 ? -2 :
+        j_scan_str_plain(bs, i + 1, n):
+    }
+
+    def j_scan_str_esc(bs, i, n) {
+        using bytes.get(bs, i): -> b
+        i >= n ? -1 :
+        b == 0x5C ? (i + 1 >= n ? -1 : j_scan_str_esc(bs, i + 2, n):) :
+        b == 0x22 ? i :
+        j_scan_str_esc(bs, i + 1, n):
+    }
+
+    def j_read_str(bs, pos, n) {
+        using j_scan_str_plain(bs, pos + 1, n): -> pe
+        using j_scan_str_esc(bs, pos + 1, n): -> ee
+        using jsonx.parse(bytes.slice(bs, pos, ee + 1):, 16): -> jr
+        pos >= n || bytes.get(bs, pos): != 0x22 ? result.err("expected JSON string") :
+        pe >= 0 ? (
+            !bytes.is_valid_utf8(bytes.slice(bs, pos + 1, pe):):
+                ? result.err("invalid UTF-8 in JSON string")
+                : result.ok((bytes.to_str(bytes.slice(bs, pos + 1, pe):):, pe + 1))
+        ) :
+        pe == -1 || ee < 0 ? result.err("unterminated JSON string") :
+        !is(jr, result.ok): ? jr :
+        result.ok((jr.value, ee + 1))
+    }
+
+    def j_expect_byte(bs, pos, n, ch) {
+        using j_skip_ws(bs, pos, n): -> p
+        p < n && bytes.get(bs, p): == ch ? p + 1 : -1
+    }
+
+    def j_enc_array_items(bs, pos, n, canon, cnt, acc) {
+        using j_skip_ws(bs, pos, n): -> p
+        using j_enc_tagged_at(bs, p, n, canon): -> ir
+        using j_skip_ws(bs, tuple.second(ir.value):, n): -> p2
+        p >= n ? result.err("unterminated JSON array") :
+        cnt == 0 && bytes.get(bs, p): == 0x5D ? result.ok((bytes.concat(encode_head(4, 0):, acc):, p + 1)) :
+        !is(ir, result.ok): ? ir :
+        p2 >= n ? result.err("unterminated JSON array") :
+        bytes.get(bs, p2): == 0x2C ? j_enc_array_items(bs, p2 + 1, n, canon, cnt + 1, bytes.concat(acc, tuple.first(ir.value):):): :
+        bytes.get(bs, p2): == 0x5D ? result.ok((bytes.concat(encode_head(4, cnt + 1):, acc, tuple.first(ir.value):):, p2 + 1)) :
+        result.err("expected ',' or ']' in JSON array")
+    }
+
+    def j_enc_map_pairs(bs, pos, n, canon, pairs_acc, plain_acc, cnt) {
+        using j_skip_ws(bs, pos, n): -> p
+        using j_expect_byte(bs, p, n, 0x5B): -> p_k
+        using j_enc_tagged_at(bs, p_k, n, canon): -> kr
+        using j_expect_byte(bs, tuple.second(kr.value):, n, 0x2C): -> p_v
+        using j_enc_tagged_at(bs, p_v, n, canon): -> vr
+        using j_expect_byte(bs, tuple.second(vr.value):, n, 0x5D): -> p_end
+        using j_skip_ws(bs, p_end, n): -> p_sep
+        p >= n ? result.err("unterminated JSON map array") :
+        cnt == 0 && bytes.get(bs, p): == 0x5D ? result.ok((encode_head(5, 0):, p + 1)) :
+        p_k < 0 ? result.err("expected '[' for map pair") :
+        !is(kr, result.ok): ? kr :
+        p_v < 0 ? result.err("expected ',' in map pair") :
+        !is(vr, result.ok): ? vr :
+        p_end < 0 ? result.err("expected ']' closing map pair") :
+        p_sep >= n ? result.err("unterminated JSON map array") :
+        bytes.get(bs, p_sep): == 0x2C ? (
+            canon
+                ? j_enc_map_pairs(bs, p_sep + 1, n, true, list.push(pairs_acc, (tuple.first(kr.value):, tuple.first(vr.value):)):, plain_acc, cnt + 1):
+                : j_enc_map_pairs(bs, p_sep + 1, n, false, pairs_acc, bytes.concat(plain_acc, tuple.first(kr.value):, tuple.first(vr.value):):, cnt + 1):
+        ) :
+        bytes.get(bs, p_sep): == 0x5D ? (
+            canon
+                ? j_finish_canon_map(list.push(pairs_acc, (tuple.first(kr.value):, tuple.first(vr.value):)):, cnt + 1, p_sep + 1):
+                : result.ok((bytes.concat(encode_head(5, cnt + 1):, plain_acc, tuple.first(kr.value):, tuple.first(vr.value):):, p_sep + 1))
+        ) :
+        result.err("expected ',' or ']' in map array")
+    }
+
+    def j_finish_canon_map(pairs, n, next_p) {
+        using sort_kv_slice(pairs, 0, n): -> sorted
+        using emit_sorted_kv(sorted, 0, n, encode_head(5, n):): -> er
+        !is(er, result.ok): ? er :
+        result.ok((er.value, next_p))
+    }
+
+    // Parse simple `"t":"<kind>"` + `"v":...` fast path; returns result.err("__FALLBACK__") for
+    // complex/reordered objects so the caller falls back to full `jsonx.parse` cleanly.
+    def j_enc_tagged_after_t(bs, p_after_t, n, t, canon) {
+        using j_skip_ws(bs, p_after_t, n): -> p1
+        using j_read_str(bs, p1 + 1, n): -> k2r
+        using j_expect_byte(bs, tuple.second(k2r.value):, n, 0x3A): -> p_v
+        using j_skip_ws(bs, p_v, n): -> pv
+        using j_read_str(bs, pv, n): -> vsr
+        using j_expect_byte(bs, tuple.second(vsr.value):, n, 0x7D): -> p_close_s
+        p1 >= n ? result.err("unterminated JSON object") :
+        bytes.get(bs, p1): == 0x7D ? (
+            t == "null" ? result.ok((bytes.from_list([0xF6]):, p1 + 1)) :
+            t == "undefined" ? result.ok((bytes.from_list([0xF7]):, p1 + 1)) :
+            result.err("__FALLBACK__")
+        ) :
+        bytes.get(bs, p1): != 0x2C ? result.err("expected ',' or '}' in JSON object") :
+        !is(k2r, result.ok): || tuple.first(k2r.value): != "v" || p_v < 0 ? result.err("__FALLBACK__") :
+        t == "uint" ? (
+            !is(vsr, result.ok): || p_close_s < 0 ? result.err("__FALLBACK__") :
+            !is(bits.parse_u64(tuple.first(vsr.value):, 10):, result.ok): ? result.err("invalid uint '{tuple.first(vsr.value):}'") :
+            result.ok((encode_head(0, bits.parse_u64(tuple.first(vsr.value):, 10):.value):, p_close_s))
+        ) :
+        t == "nint" ? (
+            !is(vsr, result.ok): || p_close_s < 0 ? result.err("__FALLBACK__") :
+            !is(parse_nint_str(tuple.first(vsr.value):):, result.ok): ? parse_nint_str(tuple.first(vsr.value):): :
+            result.ok((encode_head(1, parse_nint_str(tuple.first(vsr.value):):.value):, p_close_s))
+        ) :
+        t == "text" ? (
+            !is(vsr, result.ok): || p_close_s < 0 ? result.err("__FALLBACK__") :
+            result.ok((bytes.concat(encode_head(3, bytes.len(bytes.from_str(tuple.first(vsr.value):):):):, bytes.from_str(tuple.first(vsr.value):):):, p_close_s))
+        ) :
+        t == "bytes" ? (
+            !is(vsr, result.ok): || p_close_s < 0 ? result.err("__FALLBACK__") :
+            !is(binx.hex_decode(tuple.first(vsr.value):, false):, result.ok): ? result.err("invalid bytes hex") :
+            result.ok((bytes.concat(encode_head(2, bytes.len(binx.hex_decode(tuple.first(vsr.value):, false):.value):):, binx.hex_decode(tuple.first(vsr.value):, false):.value):, p_close_s))
+        ) :
+        t == "bool" ? (
+            pv + 4 <= n && bytes.starts_with_at(bs, pv, "true"): && j_expect_byte(bs, pv + 4, n, 0x7D): >= 0
+                ? result.ok((bytes.from_list([0xF5]):, j_expect_byte(bs, pv + 4, n, 0x7D):))
+                : (pv + 5 <= n && bytes.starts_with_at(bs, pv, "false"): && j_expect_byte(bs, pv + 5, n, 0x7D): >= 0
+                    ? result.ok((bytes.from_list([0xF4]):, j_expect_byte(bs, pv + 5, n, 0x7D):))
+                    : result.err("__FALLBACK__"))
+        ) :
+        t == "array" && pv < n && bytes.get(bs, pv): == 0x5B ? j_enc_array_close(bs, pv + 1, n, canon): :
+        t == "map" && pv < n && bytes.get(bs, pv): == 0x5B ? j_enc_map_close(bs, pv + 1, n, canon): :
+        result.err("__FALLBACK__")
+    }
+
+    def j_enc_array_close(bs, pos, n, canon) {
+        using j_enc_array_items(bs, pos, n, canon, 0, bytes.empty:): -> ar
+        using j_expect_byte(bs, tuple.second(ar.value):, n, 0x7D): -> pc
+        !is(ar, result.ok): ? ar :
+        pc < 0 ? result.err("__FALLBACK__") :
+        result.ok((tuple.first(ar.value):, pc))
+    }
+
+    def j_enc_map_close(bs, pos, n, canon) {
+        using j_enc_map_pairs(bs, pos, n, canon, [], bytes.empty:, 0): -> mr
+        using j_expect_byte(bs, tuple.second(mr.value):, n, 0x7D): -> pc
+        !is(mr, result.ok): ? mr :
+        pc < 0 ? result.err("__FALLBACK__") :
+        result.ok((tuple.first(mr.value):, pc))
+    }
+
+    def j_enc_tagged_at(bs, pos, n, canon) {
+        using j_skip_ws(bs, pos, n): -> p0
+        using j_skip_ws(bs, p0 + 1, n): -> pk1
+        using j_read_str(bs, pk1, n): -> k1r
+        using j_expect_byte(bs, tuple.second(k1r.value):, n, 0x3A): -> pv1
+        using j_skip_ws(bs, pv1, n): -> pt
+        using j_read_str(bs, pt, n): -> tr
+        p0 >= n || bytes.get(bs, p0): != 0x7B ? result.err("__FALLBACK__") :
+        !is(k1r, result.ok): || tuple.first(k1r.value): != "t" || pv1 < 0 ? result.err("__FALLBACK__") :
+        !is(tr, result.ok): ? result.err("__FALLBACK__") :
+        j_enc_tagged_after_t(bs, tuple.second(tr.value):, n, tuple.first(tr.value):, canon):
+    }
+
+    def encode_tagged_bytes_fallback(raw, canon) {
+        using jsonx.parse(raw, 1024): -> jr
+        !is(jr, result.ok): ? result.err("invalid JSON input: {jr.error}") :
+        encode_tagged_json(jr.value, canon):
+    }
+
+    def encode_tagged_bytes(raw, canon) {
+        using bytes.len(raw): -> n
+        using j_enc_tagged_at(raw, 0, n, canon): -> fast_r
+        using j_skip_ws(raw, tuple.second(fast_r.value):, n): -> end_p
+        is(fast_r, result.ok): && end_p == n ? result.ok(tuple.first(fast_r.value):) :
+        !is(fast_r, result.ok): && fast_r.error != "__FALLBACK__" ? fast_r :
+        encode_tagged_bytes_fallback(raw, canon):
+    }
+
+    // --- Plain JSON <-> CBOR (`from-json` / `to-json`) ---
+    def from_plain_num(jv) {
+        using jsonx.num_bytes(jv): -> nb
+        using bytes.to_str(nb): -> ns
+        using bytes.index_of_any(nb, ".eE", 0): >= 0 -> is_flt
+        using bytes.get(nb, 0): == 0x2D -> is_neg
+        using parse_nint_str(ns): -> nr
+        using bits.parse_u64(ns, 10): -> ur
+        using parse_float(ns): -> fr
+        !is_flt && !is_neg && is(ur, result.ok): ? result.ok((0, ur.value)) :
+        !is_flt && is_neg && ns != "-0" && is(nr, result.ok): ? result.ok((1, nr.value)) :
+        !is(fr, result.ok): ? result.err("invalid JSON number '{ns}'") :
+        result.ok((11, 64, fr.value))
+    }
+
+    def from_plain_arr(lst, i, n, acc) {
+        using from_plain_json(list.get(lst, i):): -> ir
+        i >= n ? result.ok((4, acc)) :
+        !is(ir, result.ok): ? ir :
+        from_plain_arr(lst, i + 1, n, list.push(acc, ir.value):):
+    }
+
+    def from_plain_obj(pairs, i, n, acc) {
+        using list.get(pairs, i): -> p
+        using from_plain_json(tuple.second(p):): -> vr
+        i >= n ? result.ok((5, acc)) :
+        !is(vr, result.ok): ? vr :
+        from_plain_obj(pairs, i + 1, n, list.push(acc, ((3, tuple.first(p):), vr.value)):):
+    }
+
+    def from_plain_json(jv) {
+        jsonx.is_null(jv): ? result.ok((8,)) :
+        jsonx.is_bool(jv): ? result.ok((7, jv)) :
+        jsonx.is_num(jv): ? from_plain_num(jv): :
+        jsonx.is_str(jv): ? result.ok((3, jv)) :
+        jsonx.is_arr(jv): ? from_plain_arr(jv, 0, list.len(jv):, []): :
+        from_plain_obj(jsonx.obj_pairs(jv):, 0, jsonx.obj_len(jv):, []):
+    }
+
+    def to_plain_arr(items, i, n, acc) {
+        using to_plain_json(list.get(items, i):): -> ir
+        using i > 0 ? bytes.push_byte(acc, 0x2C): : acc -> a0
+        i >= n ? result.ok(bytes.push_byte(acc, 0x5D):) :
+        !is(ir, result.ok): ? ir :
+        to_plain_arr(items, i + 1, n, bytes.concat(a0, ir.value):):
+    }
+
+    def to_plain_map(pairs, i, n, acc) {
+        using list.get(pairs, i): -> p
+        using tuple.first(p): -> k
+        using to_plain_json(tuple.second(p):): -> vr
+        using i > 0 ? bytes.push_byte(acc, 0x2C): : acc -> a0
+        i >= n ? result.ok(bytes.push_byte(acc, 0x7D):) :
+        tuple.get(k, 0): != 3 ? result.err("to-json: CBOR map contains non-string key") :
+        !is(vr, result.ok): ? vr :
+        to_plain_map(pairs, i + 1, n, bytes.concat(a0, jsonx.encode_string(tuple.get(k, 1):):, ":", vr.value):):
+    }
+
+    def to_plain_json(item) {
+        using tuple.get(item, 0): -> tag
+        tag == 0 ? result.ok(bytes.from_str(bits.u64_to_str(tuple.get(item, 1):):):) :
+        tag == 1 ? result.ok(bytes.from_str(format_nint_str(tuple.get(item, 1):):):) :
+        tag == 3 ? result.ok(jsonx.encode_string(tuple.get(item, 1):):) :
+        tag == 4 ? to_plain_arr(tuple.get(item, 1):, 0, list.len(tuple.get(item, 1):):, bytes.from_str("["):): :
+        tag == 5 ? to_plain_map(tuple.get(item, 1):, 0, list.len(tuple.get(item, 1):):, bytes.from_list([0x7B]):): :
+        tag == 7 ? result.ok(bytes.from_str(tuple.get(item, 1): ? "true" : "false"):) :
+        tag == 8 ? result.ok(bytes.from_str("null"):) :
+        tag == 11 ? (
+            float.is_nan(tuple.get(item, 2):): || float.is_inf(tuple.get(item, 2):):
+                ? result.err("to-json: non-finite CBOR float cannot be represented in RFC 8259 JSON")
+                : result.ok(bytes.from_str(format_float_str(tuple.get(item, 2):):):)
+        ) :
+        result.err("to-json: CBOR item type cannot be represented in JSON")
+    }
+}

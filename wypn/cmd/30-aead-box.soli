@@ -1,0 +1,303 @@
+// WYPN #30: aead-box — RFC 8439 ChaCha20, Poly1305, ChaCha20-Poly1305 AEAD & BOX1 Envelope
+// 4-keyword Pure Soli + Dialogue I/O (L2 CSPRNG for default salt/nonce, strict fail-closed open).
+
+import "../lib/coreio.soli"
+import "../lib/binx.soli"
+import "../lib/aeadx.soli"
+
+def aead_box_app {
+    def decode_exact_hex(hex_s, want_len, label) {
+        using binx.hex_decode(hex_s, false): -> hr
+        !is(hr, result.ok): ? result.err("invalid {label} hex") :
+        bytes.len(hr.value): != want_len ? result.err("{label} must be {want_len} bytes ({want_len * 2} hex chars)") :
+        hr
+    }
+
+    // --- CLI parsing ---
+    def parse_chacha(args, i, n, key_s, nonce_s, ctr, use_hex, file) {
+        using list.get(args, i): -> a
+        using decode_exact_hex(key_s, 32, "--key-hex"): -> kr
+        using decode_exact_hex(nonce_s, 12, "--nonce-hex"): -> nr
+        using coreio.parse_uint_ascii(list.get(args, i + 1):): -> cv
+        i >= n ? (
+            is_nil(key_s): ? result.err("chacha20: missing --key-hex") :
+            is_nil(nonce_s): ? result.err("chacha20: missing --nonce-hex") :
+            !is(kr, result.ok): ? kr :
+            !is(nr, result.ok): ? nr :
+            result.ok((1, kr.value, nr.value, ctr, use_hex, file))
+        ) :
+        a == "--key-hex" ? (i + 1 >= n ? result.err("chacha20: --key-hex needs value") : parse_chacha(args, i + 2, n, list.get(args, i + 1):, nonce_s, ctr, use_hex, file):) :
+        a == "--nonce-hex" ? (i + 1 >= n ? result.err("chacha20: --nonce-hex needs value") : parse_chacha(args, i + 2, n, key_s, list.get(args, i + 1):, ctr, use_hex, file):) :
+        a == "--counter" ? (
+            i + 1 >= n ? result.err("chacha20: --counter needs u32 value") :
+            cv < 0 || cv > 4294967295 ? result.err("chacha20: --counter out of u32 range") :
+            parse_chacha(args, i + 2, n, key_s, nonce_s, cv, use_hex, file):
+        ) :
+        a == "--hex" ? parse_chacha(args, i + 1, n, key_s, nonce_s, ctr, true, file): :
+        str.starts_with(a, "-"): && a != "-" ? result.err("chacha20: unknown flag '{a}'") :
+        !is_nil(file): ? result.err("chacha20: too many arguments") :
+        parse_chacha(args, i + 1, n, key_s, nonce_s, ctr, use_hex, a):
+    }
+
+    def parse_poly(args, i, n, key_s, file) {
+        using list.get(args, i): -> a
+        using decode_exact_hex(key_s, 32, "--key-hex"): -> kr
+        i >= n ? (
+            is_nil(key_s): ? result.err("poly1305: missing --key-hex") :
+            !is(kr, result.ok): ? kr :
+            result.ok((2, kr.value, file))
+        ) :
+        a == "--key-hex" ? (i + 1 >= n ? result.err("poly1305: --key-hex needs value") : parse_poly(args, i + 2, n, list.get(args, i + 1):, file):) :
+        str.starts_with(a, "-"): && a != "-" ? result.err("poly1305: unknown flag '{a}'") :
+        !is_nil(file): ? result.err("poly1305: too many arguments") :
+        parse_poly(args, i + 1, n, key_s, a):
+    }
+
+    def parse_aead(sub_id, args, i, n, key_s, nonce_s, aad_s, aad_hex_s, use_hex, file) {
+        using list.get(args, i): -> a
+        using decode_exact_hex(key_s, 32, "--key-hex"): -> kr
+        using decode_exact_hex(nonce_s, 12, "--nonce-hex"): -> nr
+        using !is_nil(aad_hex_s): ? binx.hex_decode(aad_hex_s, false): : result.ok(is_nil(aad_s): ? bytes.empty: : bytes.from_str(aad_s):) -> ar
+        i >= n ? (
+            is_nil(key_s): ? result.err("missing required --key-hex") :
+            is_nil(nonce_s): ? result.err("missing required --nonce-hex") :
+            !is_nil(aad_s): && !is_nil(aad_hex_s): ? result.err("cannot pass both --aad and --aad-hex") :
+            !is(kr, result.ok): ? kr :
+            !is(nr, result.ok): ? nr :
+            !is(ar, result.ok): ? result.err("invalid --aad-hex") :
+            result.ok((sub_id, kr.value, nr.value, ar.value, use_hex, file))
+        ) :
+        a == "--key-hex" ? (i + 1 >= n ? result.err("--key-hex needs value") : parse_aead(sub_id, args, i + 2, n, list.get(args, i + 1):, nonce_s, aad_s, aad_hex_s, use_hex, file):) :
+        a == "--nonce-hex" ? (i + 1 >= n ? result.err("--nonce-hex needs value") : parse_aead(sub_id, args, i + 2, n, key_s, list.get(args, i + 1):, aad_s, aad_hex_s, use_hex, file):) :
+        a == "--aad" ? (i + 1 >= n ? result.err("--aad needs value") : parse_aead(sub_id, args, i + 2, n, key_s, nonce_s, list.get(args, i + 1):, aad_hex_s, use_hex, file):) :
+        a == "--aad-hex" ? (i + 1 >= n ? result.err("--aad-hex needs value") : parse_aead(sub_id, args, i + 2, n, key_s, nonce_s, aad_s, list.get(args, i + 1):, use_hex, file):) :
+        a == "--hex" ? parse_aead(sub_id, args, i + 1, n, key_s, nonce_s, aad_s, aad_hex_s, true, file): :
+        str.starts_with(a, "-"): && a != "-" ? result.err("unknown flag '{a}'") :
+        !is_nil(file): ? result.err("too many arguments") :
+        parse_aead(sub_id, args, i + 1, n, key_s, nonce_s, aad_s, aad_hex_s, use_hex, a):
+    }
+
+    def parse_box_seal(args, i, n, sec, salt_s, nonce_s, aad_s, file) {
+        using list.get(args, i): -> a
+        using is_nil(salt_s): ? result.ok(nil) : decode_exact_hex(salt_s, 16, "--salt-hex"): -> sr
+        using is_nil(nonce_s): ? result.ok(nil) : decode_exact_hex(nonce_s, 12, "--nonce-hex"): -> nr
+        i >= n ? (
+            is_nil(sec): ? result.err("box-seal: missing required --secret") :
+            !is(sr, result.ok): ? sr :
+            !is(nr, result.ok): ? nr :
+            result.ok((5, sec, sr.value, nr.value, is_nil(aad_s): ? bytes.empty: : bytes.from_str(aad_s):, file))
+        ) :
+        a == "--secret" ? (i + 1 >= n ? result.err("box-seal: --secret needs value") : parse_box_seal(args, i + 2, n, list.get(args, i + 1):, salt_s, nonce_s, aad_s, file):) :
+        a == "--salt-hex" ? (i + 1 >= n ? result.err("box-seal: --salt-hex needs value") : parse_box_seal(args, i + 2, n, sec, list.get(args, i + 1):, nonce_s, aad_s, file):) :
+        a == "--nonce-hex" ? (i + 1 >= n ? result.err("box-seal: --nonce-hex needs value") : parse_box_seal(args, i + 2, n, sec, salt_s, list.get(args, i + 1):, aad_s, file):) :
+        a == "--aad" ? (i + 1 >= n ? result.err("box-seal: --aad needs value") : parse_box_seal(args, i + 2, n, sec, salt_s, nonce_s, list.get(args, i + 1):, file):) :
+        str.starts_with(a, "-"): && a != "-" ? result.err("box-seal: unknown flag '{a}'") :
+        !is_nil(file): ? result.err("box-seal: too many arguments") :
+        parse_box_seal(args, i + 1, n, sec, salt_s, nonce_s, aad_s, a):
+    }
+
+    def parse_box_open(args, i, n, sec, aad_s, file) {
+        using list.get(args, i): -> a
+        i >= n ? (
+            is_nil(sec): ? result.err("box-open: missing required --secret") :
+            result.ok((6, sec, is_nil(aad_s): ? bytes.empty: : bytes.from_str(aad_s):, file))
+        ) :
+        a == "--secret" ? (i + 1 >= n ? result.err("box-open: --secret needs value") : parse_box_open(args, i + 2, n, list.get(args, i + 1):, aad_s, file):) :
+        a == "--aad" ? (i + 1 >= n ? result.err("box-open: --aad needs value") : parse_box_open(args, i + 2, n, sec, list.get(args, i + 1):, file):) :
+        str.starts_with(a, "-"): && a != "-" ? result.err("box-open: unknown flag '{a}'") :
+        !is_nil(file): ? result.err("box-open: too many arguments") :
+        parse_box_open(args, i + 1, n, sec, aad_s, a):
+    }
+
+    def parse_cli(args) {
+        using list.len(args): -> n
+        using list.get(args, 0): -> sub
+        n == 0 ? result.err("usage: aead-box <chacha20|poly1305|seal|open|box-seal|box-open> ...") :
+        sub == "chacha20" ? parse_chacha(args, 1, n, nil, nil, 1, false, nil): :
+        sub == "poly1305" ? parse_poly(args, 1, n, nil, nil): :
+        sub == "seal" ? parse_aead(3, args, 1, n, nil, nil, nil, nil, false, nil): :
+        sub == "open" ? parse_aead(4, args, 1, n, nil, nil, nil, nil, false, nil): :
+        sub == "box-seal" ? parse_box_seal(args, 1, n, nil, nil, nil, nil, nil): :
+        sub == "box-open" ? parse_box_open(args, 1, n, nil, nil, nil): :
+        result.err("unknown subcommand '{sub}'")
+    }
+
+    // --- Streaming helpers (64 KiB multiple-of-64B chunks -> O(1) RAM!) ---
+    def stream_chacha(fd, key, nonce, ctr, use_hex, carry) {
+        def on_chunk(chunk) {
+            using bytes.is_empty(chunk): -> eof
+            using bytes.is_empty(carry): ? chunk : bytes.concat(carry, chunk): -> buf
+            using bytes.len(buf): -> bn
+            using bn - (bn & 63) -> full
+            using full == bn ? buf : bytes.slice(buf, 0, full): -> body
+            using full == bn ? bytes.empty: : bytes.slice(buf, full, bn): -> next_carry
+            using aeadx.chacha20_xor_chunk(key, nonce, ctr, body): -> cr
+            using aeadx.chacha20_xor_chunk(key, nonce, ctr, carry): -> fin_r
+            eof ? (
+                bytes.is_empty(carry):
+                    ? (use_hex ? host.write_stdout("\n", host.close_if_open(fd, host.done()):) : host.close_if_open(fd, host.done()):)
+                    : host.write_stdout(
+                        use_hex ? bytes.push_byte(binx.hex_encode_lower(tuple.first(fin_r):):, 0x0A): : tuple.first(fin_r):,
+                        host.close_if_open(fd, host.done()):
+                    )
+            ) :
+            full == 0 ? stream_chacha(fd, key, nonce, ctr, use_hex, next_carry): :
+            host.write_stdout(
+                use_hex ? binx.hex_encode_lower(tuple.first(cr):): : tuple.first(cr):,
+                stream_chacha(fd, key, nonce, tuple.second(cr):, use_hex, next_carry):
+            )
+        }
+        host.read_source(fd, 65536, on_chunk):
+    }
+
+    def stream_poly(fd, pst) {
+        def on_chunk(chunk) {
+            bytes.is_empty(chunk):
+                ? host.write_stdout("{binx.hex_encode_str(aeadx.poly1305_final(pst):):}\n", host.close_if_open(fd, host.done()):)
+                : stream_poly(fd, aeadx.poly1305_update(pst, chunk):):
+        }
+        host.read_source(fd, 65536, on_chunk):
+    }
+
+    // Streaming AEAD seal: encrypts & MACs in 64 KiB chunks, emits ct then 16B tag!
+    def stream_seal(fd, key, nonce, aad_len, ctr, pst, ct_len, use_hex, carry) {
+        def on_chunk(chunk) {
+            using bytes.is_empty(chunk): -> eof
+            using bytes.is_empty(carry): ? chunk : bytes.concat(carry, chunk): -> buf
+            using bytes.len(buf): -> bn
+            using bn - (bn & 63) -> full
+            using full == bn ? buf : bytes.slice(buf, 0, full): -> body
+            using full == bn ? bytes.empty: : bytes.slice(buf, full, bn): -> next_carry
+            using aeadx.chacha20_xor_chunk(key, nonce, ctr, body): -> cr
+            using tuple.first(cr): -> ct_body
+            using aeadx.chacha20_xor_chunk(key, nonce, ctr, carry): -> fin_r
+            using tuple.first(fin_r): -> ct_tail
+            using bytes.len(carry): -> tlen
+            using tlen > 0 ? aeadx.poly1305_update(pst, ct_tail): : pst -> pst_fin
+            using aeadx.aead_mac_finish(pst_fin, aad_len, ct_len + tlen): -> tag
+            using bytes.concat(ct_tail, tag): -> fin_out
+            eof ? host.write_stdout(
+                use_hex ? bytes.push_byte(binx.hex_encode_lower(fin_out):, 0x0A): : fin_out,
+                host.close_if_open(fd, host.done()):
+            ) :
+            full == 0 ? stream_seal(fd, key, nonce, aad_len, ctr, pst, ct_len, use_hex, next_carry): :
+            host.write_stdout(
+                use_hex ? binx.hex_encode_lower(ct_body): : ct_body,
+                stream_seal(fd, key, nonce, aad_len, tuple.second(cr):, aeadx.poly1305_update(pst, ct_body):, ct_len + full, use_hex, next_carry):
+            )
+        }
+        host.read_source(fd, 65536, on_chunk):
+    }
+
+    def read_all_fd(fd, acc, then) {
+        def on_chunk(chunk) {
+            bytes.is_empty(chunk):
+                ? host.close_if_open(fd, then(acc):):
+                : read_all_fd(fd, bytes.concat(acc, chunk):, then):
+        }
+        host.read_source(fd, 65536, on_chunk):
+    }
+
+    // Strict fail-closed AEAD open: verify Poly1305 tag in constant time BEFORE decrypting/emitting ANY byte!
+    def decrypt_in_chunks(ct, off, n, key, nonce, ctr) {
+        using off + 65536 < n ? off + 65536 : n -> end
+        using aeadx.chacha20_xor_chunk(key, nonce, ctr, bytes.slice(ct, off, end):): -> dr
+        off >= n ? host.done() :
+        host.write_stdout(tuple.first(dr):, decrypt_in_chunks(ct, end, n, key, nonce, tuple.second(dr):):)
+    }
+
+    def verify_and_open_ct(key, nonce, aad, ct, want_tag) {
+        using bytes.len(ct): -> ct_len
+        using aeadx.aead_mac_init(key, nonce, aad): -> pst0
+        using aeadx.poly1305_update(pst0, ct): -> pst1
+        using aeadx.aead_mac_finish(pst1, bytes.len(aad):, ct_len): -> got_tag
+        !bytes.const_time_eq(got_tag, want_tag):
+            ? host.fail(1, "aead-box: authentication failed (invalid Poly1305 tag)\n"):
+            : (ct_len == 0 ? host.done() : decrypt_in_chunks(ct, 0, ct_len, key, nonce, 1):)
+    }
+
+    def run_open_raw(key, nonce, aad, use_hex, raw) {
+        using use_hex ? binx.hex_decode(raw, true): : result.ok(raw) -> br
+        using br.value -> data
+        using bytes.len(data): -> n
+        !is(br, result.ok): ? host.fail(1, "aead-box: invalid hex input\n"): :
+        n < 16 ? host.fail(1, "aead-box: ciphertext shorter than 16-byte tag\n"): :
+        verify_and_open_ct(key, nonce, aad, bytes.slice(data, 0, n - 16):, bytes.slice(data, n - 16, n):):
+    }
+
+    def run_box_seal(sec, opt_salt, opt_nonce, user_aad, file) {
+        def with_salt_nonce(salt16, nonce12) {
+            using aeadx.box_subkey(sec, salt16): -> subkey
+            using bytes.concat("BOX1", salt16, nonce12): -> hdr
+            using bytes.concat(hdr, user_aad): -> eff_aad
+            using aeadx.aead_mac_init(subkey, nonce12, eff_aad): -> pst0
+            def start_fd(fd) {
+                host.write_stdout(hdr, stream_seal(fd, subkey, nonce12, bytes.len(eff_aad):, 1, pst0, 0, false, bytes.empty:):)
+            }
+            open_input_and(file, start_fd):
+        }
+        def with_salt(salt16) {
+            def on_rand_nonce(rn) { with_salt_nonce(salt16, rn): }
+            is_nil(opt_nonce): ? host.rand_bytes(12, on_rand_nonce) : with_salt_nonce(salt16, opt_nonce):
+        }
+        def on_rand_salt(rs) { with_salt(rs): }
+        is_nil(opt_salt): ? host.rand_bytes(16, on_rand_salt) : with_salt(opt_salt):
+    }
+
+    def run_box_open_raw(sec, user_aad, data) {
+        using bytes.len(data): -> n
+        using bytes.slice(data, 4, 20): -> salt16
+        using bytes.slice(data, 20, 32): -> nonce12
+        using bytes.concat(bytes.slice(data, 0, 32):, user_aad): -> eff_aad
+        using aeadx.box_subkey(sec, salt16): -> subkey
+        n < 48 ? host.fail(1, "aead-box: BOX1 input shorter than 48 bytes\n"): :
+        !bytes.starts_with_at(data, 0, "BOX1"): ? host.fail(1, "aead-box: invalid BOX1 magic\n"): :
+        verify_and_open_ct(subkey, nonce12, eff_aad, bytes.slice(data, 32, n - 16):, bytes.slice(data, n - 16, n):):
+    }
+
+    def open_input_and(file, on_fd) {
+        def on_open(res) {
+            !is(res, result.ok):
+                ? host.fail(1, "aead-box: cannot open '{file}': {res.error}\n"):
+                : on_fd(res.value):
+        }
+        is_nil(file): || file == "-" ? on_fd(nil): : host.open_read(file, on_open)
+    }
+
+    def dispatch(cmd) {
+        using tuple.get(cmd, 0): -> sub
+        def go_chacha(fd) { stream_chacha(fd, tuple.get(cmd, 1):, tuple.get(cmd, 2):, tuple.get(cmd, 3):, tuple.get(cmd, 4):, bytes.empty:): }
+        def go_poly(fd) { stream_poly(fd, aeadx.poly1305_init(tuple.get(cmd, 1):):): }
+        def go_seal(fd) {
+            using tuple.get(cmd, 1): -> key
+            using tuple.get(cmd, 2): -> nonce
+            using tuple.get(cmd, 3): -> aad
+            stream_seal(fd, key, nonce, bytes.len(aad):, 1, aeadx.aead_mac_init(key, nonce, aad):, 0, tuple.get(cmd, 4):, bytes.empty:):
+        }
+        def go_open(fd) {
+            def on_raw(raw) { run_open_raw(tuple.get(cmd, 1):, tuple.get(cmd, 2):, tuple.get(cmd, 3):, tuple.get(cmd, 4):, raw): }
+            read_all_fd(fd, bytes.empty:, on_raw):
+        }
+        def go_box_open(fd) {
+            def on_raw(raw) { run_box_open_raw(tuple.get(cmd, 1):, tuple.get(cmd, 2):, raw): }
+            read_all_fd(fd, bytes.empty:, on_raw):
+        }
+        sub == 1 ? open_input_and(tuple.get(cmd, 5):, go_chacha): :
+        sub == 2 ? open_input_and(tuple.get(cmd, 2):, go_poly): :
+        sub == 3 ? open_input_and(tuple.get(cmd, 5):, go_seal): :
+        sub == 4 ? open_input_and(tuple.get(cmd, 5):, go_open): :
+        sub == 5 ? run_box_seal(tuple.get(cmd, 1):, tuple.get(cmd, 2):, tuple.get(cmd, 3):, tuple.get(cmd, 4):, tuple.get(cmd, 5):): :
+        open_input_and(tuple.get(cmd, 3):, go_box_open):
+    }
+
+    def main {
+        def on_args(args) {
+            using parse_cli(args): -> parsed
+            !is(parsed, result.ok): ? host.fail(2, "aead-box: {parsed.error}\n"): :
+            dispatch(parsed.value):
+        }
+        host.args(on_args)
+    }
+}
+
+entry aead_box_app.main:

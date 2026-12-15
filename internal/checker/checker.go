@@ -42,10 +42,12 @@ var BuiltinPures = map[string]bool{
 	"is":       true,
 
 	// Built-in primitive modules (list & str are merged onto stdlib defs)
-	"bytes": true,
-	"tuple": true,
-	"float": true,
-	"int":   true,
+	"bytes":  true,
+	"tuple":  true,
+	"float":  true,
+	"int":    true,
+	"bits":   true,
+	"iarray": true,
 
 	// Collections & HOFs
 	"concat":     true,

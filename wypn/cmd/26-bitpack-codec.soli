@@ -1,0 +1,263 @@
+// WYPN #26: bitpack-codec — LEB128/ZigZag Varints, LSB/MSB Bit-Packing & 15-bit Canonical Huffman
+// 4-keyword Pure Soli + Dialogue I/O.
+
+import "../lib/coreio.soli"
+import "../lib/binx.soli"
+import "../lib/bitpackx.soli"
+
+def bitpack_codec_app {
+    def varint_mode_code(s) {
+        s == "uleb32" ? 1 :
+        s == "sleb32" ? 2 :
+        s == "uleb64" ? 3 :
+        s == "sleb64" ? 4 :
+        s == "zigzag32" ? 5 :
+        s == "zigzag64" ? 6 :
+        -1
+    }
+
+    def parse_varint(sub_id, args, i, n, mode, use_hex, file) {
+        using list.get(args, i): -> a
+        i >= n ? (
+            mode < 0 ? result.err("missing required --mode") :
+            result.ok((sub_id, mode, use_hex, file))
+        ) :
+        a == "--mode" ? (
+            i + 1 >= n ? result.err("--mode requires value") :
+            varint_mode_code(list.get(args, i + 1):): < 0 ? result.err("unknown --mode '{list.get(args, i + 1):}'") :
+            parse_varint(sub_id, args, i + 2, n, varint_mode_code(list.get(args, i + 1):):, use_hex, file):
+        ) :
+        a == "--hex" ? parse_varint(sub_id, args, i + 1, n, mode, true, file): :
+        str.starts_with(a, "-"): && a != "-" ? result.err("unknown flag '{a}'") :
+        !is_nil(file): ? result.err("too many positional arguments") :
+        parse_varint(sub_id, args, i + 1, n, mode, use_hex, a):
+    }
+
+    def parse_widths_list(parts, i, n, acc) {
+        using coreio.parse_uint_ascii(list.get(parts, i):): -> w
+        i >= n ? (list.len(acc): == 0 ? result.err("empty --widths") : result.ok(acc)) :
+        w < 1 || w > 24 ? result.err("width must be integer in 1..24") :
+        parse_widths_list(parts, i + 1, n, list.push(acc, w):):
+    }
+
+    def parse_bitpack(args, i, n, order, mode, widths_s, use_hex, file) {
+        using list.get(args, i): -> a
+        i >= n ? (
+            order < 0 ? result.err("bitpack: missing required --order <lsb|msb>") :
+            mode < 0 ? result.err("bitpack: missing required --mode <pack|unpack>") :
+            mode == 2 && is_nil(widths_s): ? result.err("bitpack unpack: missing required --widths") :
+            mode == 2 ? (
+                wrap_bp_widths(parse_widths_list(str.split(widths_s, ","):, 0, list.len(str.split(widths_s, ","):):, []):, order, use_hex, file):
+            ) :
+            result.ok((3, order, 1, [], use_hex, file))
+        ) :
+        a == "--order" ? (
+            i + 1 >= n ? result.err("bitpack: --order requires lsb or msb") :
+            list.get(args, i + 1): == "lsb" ? parse_bitpack(args, i + 2, n, 0, mode, widths_s, use_hex, file): :
+            list.get(args, i + 1): == "msb" ? parse_bitpack(args, i + 2, n, 1, mode, widths_s, use_hex, file): :
+            result.err("bitpack: invalid --order '{list.get(args, i + 1):}'")
+        ) :
+        a == "--mode" ? (
+            i + 1 >= n ? result.err("bitpack: --mode requires pack or unpack") :
+            list.get(args, i + 1): == "pack" ? parse_bitpack(args, i + 2, n, order, 1, widths_s, use_hex, file): :
+            list.get(args, i + 1): == "unpack" ? parse_bitpack(args, i + 2, n, order, 2, widths_s, use_hex, file): :
+            result.err("bitpack: invalid --mode '{list.get(args, i + 1):}'")
+        ) :
+        a == "--widths" ? (
+            i + 1 >= n ? result.err("bitpack: --widths requires value") :
+            parse_bitpack(args, i + 2, n, order, mode, list.get(args, i + 1):, use_hex, file):
+        ) :
+        a == "--hex" ? parse_bitpack(args, i + 1, n, order, mode, widths_s, true, file): :
+        str.starts_with(a, "-"): && a != "-" ? result.err("bitpack: unknown flag '{a}'") :
+        !is_nil(file): ? result.err("bitpack: too many positional arguments") :
+        parse_bitpack(args, i + 1, n, order, mode, widths_s, use_hex, a):
+    }
+
+    def wrap_bp_widths(wr, order, use_hex, file) {
+        !is(wr, result.ok): ? wr :
+        result.ok((3, order, 2, wr.value, use_hex, file))
+    }
+
+    def parse_opt_file(sub_id, args, i, n, file) {
+        using list.get(args, i): -> a
+        i >= n ? result.ok((sub_id, file)) :
+        str.starts_with(a, "-"): && a != "-" ? result.err("unknown flag '{a}'") :
+        !is_nil(file): ? result.err("too many positional arguments") :
+        parse_opt_file(sub_id, args, i + 1, n, a):
+    }
+
+    def parse_cli(args) {
+        using list.len(args): -> n
+        using list.get(args, 0): -> sub
+        n == 0 ? result.err("usage: bitpack-codec <varint-enc|varint-dec|bitpack|canonical-codes|huff-enc|huff-dec> ...") :
+        sub == "varint-enc" ? parse_varint(1, args, 1, n, -1, false, nil): :
+        sub == "varint-dec" ? parse_varint(2, args, 1, n, -1, false, nil): :
+        sub == "bitpack" ? parse_bitpack(args, 1, n, -1, -1, nil, false, nil): :
+        sub == "canonical-codes" ? parse_opt_file(4, args, 1, n, nil): :
+        sub == "huff-enc" ? parse_opt_file(5, args, 1, n, nil): :
+        sub == "huff-dec" ? parse_opt_file(6, args, 1, n, nil): :
+        result.err("unknown subcommand '{sub}'")
+    }
+
+    // --- Token scanner over ASCII whitespace ---
+    def skip_ws(bs, i, n) {
+        using bytes.get(bs, i): -> b
+        i >= n ? n :
+        b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D ? skip_ws(bs, i + 1, n): : i
+    }
+
+    def scan_non_ws(bs, i, n) {
+        using bytes.get(bs, i): -> b
+        i >= n ? n :
+        b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D ? i : scan_non_ws(bs, i + 1, n):
+    }
+
+    def run_varint_enc_loop(bs, pos, n, mode, use_hex, acc) {
+        using skip_ws(bs, pos, n): -> s
+        using scan_non_ws(bs, s, n): -> e
+        using bytes.to_str(bytes.slice(bs, s, e):): -> tok
+        using bitpackx.encode_varint_token(mode, tok): -> er
+        s >= n ? result.ok(acc) :
+        !is(er, result.ok): ? er :
+        use_hex
+            ? run_varint_enc_loop(bs, e, n, mode, true, bytes.concat(acc, binx.hex_encode_lower(er.value):, "\n"):):
+            : run_varint_enc_loop(bs, e, n, mode, false, bytes.concat(acc, er.value):):
+    }
+
+    def run_varint_dec_loop(bs, pos, n, mode, acc) {
+        using bitpackx.decode_one_varint(mode, bs, pos, n): -> dr
+        pos >= n ? result.ok(acc) :
+        !is(dr, result.ok): ? dr :
+        run_varint_dec_loop(bs, tuple.second(dr.value):, n, mode, bytes.concat(acc, tuple.first(dr.value):, "\n"):):
+    }
+
+    def run_varint_dec_hex_loop(bs, pos, n, mode, acc) {
+        using skip_ws(bs, pos, n): -> s
+        using scan_non_ws(bs, s, n): -> e
+        using binx.hex_decode(bytes.slice(bs, s, e):, false): -> hr
+        using run_varint_dec_loop(hr.value, 0, bytes.len(hr.value):, mode, acc): -> dr
+        s >= n ? result.ok(acc) :
+        !is(hr, result.ok): ? hr :
+        !is(dr, result.ok): ? dr :
+        run_varint_dec_hex_loop(bs, e, n, mode, dr.value):
+    }
+
+    // Parse `<width>:<val>` lines for `bitpack --mode pack`
+    def parse_pack_line(line) {
+        using bytes.from_str(line): -> bs
+        using bytes.index_of(bs, 0x3A, 0): -> col
+        using coreio.parse_uint_bytes(bs, 0, col): -> w
+        using coreio.parse_uint_bytes(bs, col + 1, bytes.len(bs):): -> v
+        col <= 0 || col + 1 >= bytes.len(bs): ? result.err("expected <width>:<val> line, got '{line}'") :
+        w < 1 || w > 24 ? result.err("bitpack width {w} out of range 1..24") :
+        v < 0 || v >= (1 << w) ? result.err("bitpack value {v} out of range for width {w}") :
+        result.ok((w, v))
+    }
+
+    def parse_pack_lines(lines, i, n, acc) {
+        using str.trim(list.get(lines, i):): -> line
+        using parse_pack_line(line): -> pr
+        i >= n ? result.ok(acc) :
+        line == "" ? parse_pack_lines(lines, i + 1, n, acc): :
+        !is(pr, result.ok): ? pr :
+        parse_pack_lines(lines, i + 1, n, list.push(acc, pr.value):):
+    }
+
+    def parse_canon_lens_loop(bs, pos, n, acc) {
+        using skip_ws(bs, pos, n): -> s
+        using scan_non_ws(bs, s, n): -> e
+        using coreio.parse_uint_bytes(bs, s, e): -> l
+        s >= n ? result.ok(acc) :
+        l < 0 || l > 15 ? result.err("canonical-codes: invalid bit length (must be 0..15)") :
+        parse_canon_lens_loop(bs, e, n, iarray.push(acc, l):):
+    }
+
+    def read_all_fd(fd, acc, then) {
+        def on_chunk(chunk) {
+            bytes.is_empty(chunk):
+                ? host.close_if_open(fd, then(acc):):
+                : read_all_fd(fd, bytes.concat(acc, chunk):, then):
+        }
+        host.read_source(fd, 65536, on_chunk):
+    }
+
+    def run_cmd_with_bytes(cmd, raw) {
+        using tuple.get(cmd, 0): -> sub
+        sub == 1 ? emit_res(run_varint_enc_loop(raw, 0, bytes.len(raw):, tuple.get(cmd, 1):, tuple.get(cmd, 2):, bytes.empty:):): :
+        sub == 2 ? (
+            tuple.get(cmd, 2):
+                ? emit_res(run_varint_dec_hex_loop(raw, 0, bytes.len(raw):, tuple.get(cmd, 1):, bytes.empty:):):
+                : emit_res(run_varint_dec_loop(raw, 0, bytes.len(raw):, tuple.get(cmd, 1):, bytes.empty:):):
+        ) :
+        sub == 3 ? run_bitpack_bytes(tuple.get(cmd, 1):, tuple.get(cmd, 2):, tuple.get(cmd, 3):, tuple.get(cmd, 4):, raw): :
+        sub == 4 ? run_canonical_bytes(raw): :
+        sub == 5 ? host.write_stdout(bitpackx.huf1_encode(raw):, host.done()) :
+        emit_res(bitpackx.huf1_decode(raw):):
+    }
+
+    def emit_res(res) {
+        !is(res, result.ok): ? host.fail(1, "bitpack-codec: {res.error}\n"): :
+        bytes.is_empty(res.value): ? host.done() :
+        host.write_stdout(res.value, host.done())
+    }
+
+    def run_bitpack_bytes(order, mode, widths, use_hex, raw) {
+        mode == 1 ? run_bp_pack(order, use_hex, raw): : run_bp_unpack(order, widths, use_hex, raw):
+    }
+
+    def run_bp_pack(order, use_hex, raw) {
+        using str.split(bytes.to_str(raw):, "\n"): -> lines
+        using parse_pack_lines(lines, 0, list.len(lines):, []): -> pr
+        using order == 0
+            ? bitpackx.pack_lsb_loop(pr.value, 0, list.len(pr.value):, 0, 0, bytes.empty:):
+            : bitpackx.pack_msb_loop(pr.value, 0, list.len(pr.value):, 0, 0, bytes.empty:): -> packed
+        !is(pr, result.ok): ? host.fail(1, "bitpack-codec: {pr.error}\n"): :
+        use_hex
+            ? host.write_stdout(bytes.push_byte(binx.hex_encode_lower(packed):, 0x0A):, host.done())
+            : host.write_stdout(packed, host.done())
+    }
+
+    def run_bp_unpack(order, widths, use_hex, raw) {
+        using use_hex ? binx.hex_decode(raw, true): : result.ok(raw) -> br
+        using order == 0
+            ? bitpackx.unpack_lsb_loop(br.value, bytes.len(br.value):, widths, 0, list.len(widths):, 0, 0, 0, bytes.empty:):
+            : bitpackx.unpack_msb_loop(br.value, bytes.len(br.value):, widths, 0, list.len(widths):, 0, 0, 0, bytes.empty:): -> ur
+        !is(br, result.ok): ? host.fail(1, "bitpack-codec: invalid hex: {br.error}\n"): :
+        emit_res(ur):
+    }
+
+    def run_canonical_bytes(raw) {
+        using parse_canon_lens_loop(raw, 0, bytes.len(raw):, iarray.empty:): -> lr
+        using bitpackx.canonical_assign(lr.value, 15): -> cr
+        !is(lr, result.ok): ? host.fail(1, "bitpack-codec: {lr.error}\n"): :
+        !is(cr, result.ok): ? host.fail(1, "bitpack-codec: {cr.error}\n"): :
+        host.write_stdout(bitpackx.format_canonical_table(lr.value, cr.value, 0, iarray.len(lr.value):, bytes.empty:):, host.done())
+    }
+
+    def cmd_file(cmd) {
+        using tuple.get(cmd, 0): -> sub
+        sub == 1 || sub == 2 ? tuple.get(cmd, 3): :
+        sub == 3 ? tuple.get(cmd, 5): :
+        tuple.get(cmd, 1):
+    }
+
+    def main {
+        def on_args(args) {
+            using parse_cli(args): -> parsed
+            using parsed.value -> cmd
+            using cmd_file(cmd): -> file
+            def on_raw(raw) { run_cmd_with_bytes(cmd, raw): }
+            def on_open(res) {
+                !is(res, result.ok):
+                    ? host.fail(1, "bitpack-codec: cannot open '{file}': {res.error}\n"):
+                    : read_all_fd(res.value, bytes.empty:, on_raw):
+            }
+            !is(parsed, result.ok): ? host.fail(2, "bitpack-codec: {parsed.error}\n"): :
+            is_nil(file): || file == "-" ? read_all_fd(nil, bytes.empty:, on_raw): :
+            host.open_read(file, on_open)
+        }
+        host.args(on_args)
+    }
+}
+
+entry bitpack_codec_app.main:

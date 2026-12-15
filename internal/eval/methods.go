@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/JDK8u341/soli/internal/token"
 )
 
 // compareNums compares two Soli values (Int, Float, Str, Bool, List, Tuple).
@@ -192,7 +194,7 @@ func builtinListPrimitives() map[string]*BuiltinDef {
 	asList := func(name string, v Value) (*ListVal, error) {
 		lv, ok := v.(*ListVal)
 		if !ok {
-			return nil, fmt.Errorf("list.%s: expected List, got %s", name, v.TypeName())
+			return nil, newRuntimeErr(ErrType, token.Pos{}, "list.%s: expected List, got %s", name, v.TypeName())
 		}
 		return lv, nil
 	}
@@ -279,11 +281,11 @@ func builtinListPrimitives() map[string]*BuiltinDef {
 			}
 			idxVal, ok := args[1].(IntVal)
 			if !ok {
-				return nil, fmt.Errorf("list.get(xs, i): index must be Int, got %s", args[1].TypeName())
+				return nil, newRuntimeErr(ErrType, token.Pos{}, "list.get(xs, i): index must be Int, got %s", args[1].TypeName())
 			}
 			idx, inBounds := normalizeIndex(lv.Len(), idxVal.V)
 			if !inBounds {
-				return nil, fmt.Errorf("list.get(%d) out of range for list of length %d", idxVal.V, lv.Len())
+				return nil, newRuntimeErr(ErrOutOfRange, token.Pos{}, "list.get(%d) out of range for list of length %d", idxVal.V, lv.Len())
 			}
 			return lv.Get(idx), nil
 		}),
@@ -757,7 +759,7 @@ func builtinTupleModule() *BuiltinDef {
 	asTuple := func(name string, v Value) (*TupleVal, error) {
 		tv, ok := v.(*TupleVal)
 		if !ok {
-			return nil, fmt.Errorf("tuple.%s: expected Tuple, got %s", name, v.TypeName())
+			return nil, newRuntimeErr(ErrType, token.Pos{}, "tuple.%s: expected Tuple, got %s", name, v.TypeName())
 		}
 		return tv, nil
 	}
@@ -780,11 +782,11 @@ func builtinTupleModule() *BuiltinDef {
 				}
 				idxVal, ok := args[1].(IntVal)
 				if !ok {
-					return nil, fmt.Errorf("tuple.get(t, i): index must be Int, got %s", args[1].TypeName())
+					return nil, newRuntimeErr(ErrType, token.Pos{}, "tuple.get(t, i): index must be Int, got %s", args[1].TypeName())
 				}
 				idx, inBounds := normalizeIndex(len(tv.Elems), idxVal.V)
 				if !inBounds {
-					return nil, fmt.Errorf("tuple.get(%d) out of range for tuple of length %d", idxVal.V, len(tv.Elems))
+					return nil, newRuntimeErr(ErrOutOfRange, token.Pos{}, "tuple.get(%d) out of range for tuple of length %d", idxVal.V, len(tv.Elems))
 				}
 				return tv.Elems[idx], nil
 			}),
@@ -794,7 +796,7 @@ func builtinTupleModule() *BuiltinDef {
 					return nil, err
 				}
 				if len(tv.Elems) < 1 {
-					return nil, fmt.Errorf("tuple.first: called on empty tuple")
+					return nil, newRuntimeErr(ErrOutOfRange, token.Pos{}, "tuple.first: called on empty tuple")
 				}
 				return tv.Elems[0], nil
 			}),
@@ -804,7 +806,7 @@ func builtinTupleModule() *BuiltinDef {
 					return nil, err
 				}
 				if len(tv.Elems) < 2 {
-					return nil, fmt.Errorf("tuple.second: called on tuple of length %d", len(tv.Elems))
+					return nil, newRuntimeErr(ErrOutOfRange, token.Pos{}, "tuple.second: called on tuple of length %d", len(tv.Elems))
 				}
 				return tv.Elems[1], nil
 			}),
@@ -994,6 +996,34 @@ func builtinFloatModule() *BuiltinDef {
 					return nil, err
 				}
 				return StrVal{V: s}, nil
+			}),
+			"to_bits": fastBuiltin("to_bits", 1, func(rt *Runtime, args []Value) (Value, error) {
+				f, err := asFloat("to_bits", args[0])
+				if err != nil {
+					return nil, err
+				}
+				return boxInt(int64(math.Float64bits(f))), nil
+			}),
+			"from_bits": fastBuiltin("from_bits", 1, func(rt *Runtime, args []Value) (Value, error) {
+				iv, ok := args[0].(IntVal)
+				if !ok {
+					return nil, fmt.Errorf("float.from_bits: expected Int, got %s", args[0].TypeName())
+				}
+				return FloatVal{V: math.Float64frombits(uint64(iv.V))}, nil
+			}),
+			"to_bits32": fastBuiltin("to_bits32", 1, func(rt *Runtime, args []Value) (Value, error) {
+				f, err := asFloat("to_bits32", args[0])
+				if err != nil {
+					return nil, err
+				}
+				return boxInt(int64(math.Float32bits(float32(f)))), nil
+			}),
+			"from_bits32": fastBuiltin("from_bits32", 1, func(rt *Runtime, args []Value) (Value, error) {
+				iv, ok := args[0].(IntVal)
+				if !ok {
+					return nil, fmt.Errorf("float.from_bits32: expected Int, got %s", args[0].TypeName())
+				}
+				return FloatVal{V: float64(math.Float32frombits(uint32(iv.V)))}, nil
 			}),
 		},
 	}

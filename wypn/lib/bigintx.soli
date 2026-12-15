@@ -1,0 +1,624 @@
+// bigintx — Pure Arbitrary-Precision Signed Integer & Exact Reduced Rational Arithmetic (#29).
+// Base-2^32 little-endian limb arrays (IArrayVal), Karatsuba multiplication, Knuth Algorithm D
+// (with exact Step D6 add-back), chunked base-10^9 decimal I/O, egcd, modinv, powmod, and Rat.
+// 100% 4-keyword Pure Soli running in the unboxed bytecode VM.
+
+import "./binx.soli"
+
+def bigintx {
+    // Signed BigInt tuple: (sign, limbs)
+    //   sign == 0  iff limbs is empty (canonical zero; never "-0")
+    //   sign == 1  positive, limbs[len-1] != 0
+    //   sign == -1 negative, limbs[len-1] != 0
+    def zero { (0, iarray.empty:) }
+    def one { (1, iarray.from_list([1]):) }
+    def neg_one { (-1, iarray.from_list([1]):) }
+
+    def find_top_nz(limbs, i) {
+        i < 0 ? -1 :
+        iarray.get(limbs, i): != 0 ? i :
+        find_top_nz(limbs, i - 1):
+    }
+
+    def trim(limbs) {
+        using iarray.len(limbs): -> n
+        using find_top_nz(limbs, n - 1): -> top
+        top < 0 ? iarray.empty: :
+        top + 1 == n ? limbs :
+        iarray.slice(limbs, 0, top + 1):
+    }
+
+    def make_signed(sign, limbs) {
+        using trim(limbs): -> t
+        iarray.len(t): == 0 ? zero: : (sign, t)
+    }
+
+    def neg(a) {
+        tuple.first(a): == 0 ? zero: : (-tuple.first(a):, tuple.second(a):)
+    }
+
+    def is_zero(a) { tuple.first(a): == 0 }
+    def is_one(a) { tuple.first(a): == 1 && iarray.len(tuple.second(a):): == 1 && iarray.get(tuple.second(a):, 0): == 1 }
+
+    // --- Unsigned limb comparisons & add/sub ---
+    def ucmp_loop(a, b, i) {
+        using iarray.get(a, i): -> va
+        using iarray.get(b, i): -> vb
+        i < 0 ? 0 :
+        va != vb ? (va < vb ? -1 : 1) :
+        ucmp_loop(a, b, i - 1):
+    }
+
+    def ucmp(a, b) {
+        using iarray.len(a): -> na
+        using iarray.len(b): -> nb
+        na != nb ? (na < nb ? -1 : 1) :
+        ucmp_loop(a, b, na - 1):
+    }
+
+    def uadd_loop(a, na, b, nb, i, max_n, carry, out) {
+        using i < na ? iarray.get(a, i): : 0 -> va
+        using i < nb ? iarray.get(b, i): : 0 -> vb
+        using va + vb + carry -> s
+        i >= max_n ? (carry != 0 ? iarray.push(out, carry): : out) :
+        uadd_loop(a, na, b, nb, i + 1, max_n, s >>> 32, iarray.set(out, i, s & 0xFFFFFFFF):):
+    }
+
+    def uadd(a, b) {
+        using iarray.len(a): -> na
+        using iarray.len(b): -> nb
+        using na > nb ? na : nb -> m
+        m == 0 ? iarray.empty: :
+        uadd_loop(a, na, b, nb, 0, m, 0, iarray.make(m, 0):):
+    }
+
+    // Requires ucmp(a, b) >= 0.
+    def usub_loop(a, na, b, nb, i, borrow, out) {
+        using iarray.get(a, i): -> va
+        using i < nb ? iarray.get(b, i): : 0 -> vb
+        using va - vb - borrow -> d
+        i >= na ? trim(out): :
+        usub_loop(a, na, b, nb, i + 1, d < 0 ? 1 : 0, iarray.set(out, i, d & 0xFFFFFFFF):):
+    }
+
+    def usub(a, b) {
+        using iarray.len(a): -> na
+        using iarray.len(b): -> nb
+        na == 0 ? iarray.empty: :
+        usub_loop(a, na, b, nb, 0, 0, iarray.make(na, 0):):
+    }
+
+    // --- Unsigned multiplication: Schoolbook + Karatsuba (threshold 32 limbs) ---
+    def umul_row(a, ai, b, j, nb, carry, out) {
+        using ai * iarray.get(b, j): + iarray.get(out, j): + carry -> prod
+        // NOTE: caller passes shifted index via `off + j` in umul_row_off
+        j >= nb ? (out, carry) :
+        umul_row(a, ai, b, j + 1, nb, prod >>> 32, iarray.set(out, j, prod & 0xFFFFFFFF):):
+    }
+
+    def umul_row_off(ai, b, j, nb, off, carry, out) {
+        using ai * iarray.get(b, j): + iarray.get(out, off + j): + carry -> prod
+        j >= nb ? iarray.set(out, off + nb, iarray.get(out, off + nb): + carry): :
+        umul_row_off(ai, b, j + 1, nb, off, prod >>> 32, iarray.set(out, off + j, prod & 0xFFFFFFFF):):
+    }
+
+    def umul_school_outer(a, i, na, b, nb, out) {
+        using iarray.get(a, i): -> ai
+        i >= na ? trim(out): :
+        ai == 0 ? umul_school_outer(a, i + 1, na, b, nb, out): :
+        umul_school_outer(a, i + 1, na, b, nb, umul_row_off(ai, b, 0, nb, i, 0, out):):
+    }
+
+    def umul_schoolbook(a, b) {
+        using iarray.len(a): -> na
+        using iarray.len(b): -> nb
+        na == 0 || nb == 0 ? iarray.empty: :
+        umul_school_outer(a, 0, na, b, nb, iarray.make(na + nb, 0):):
+    }
+
+    def uadd_at_carry(out, idx, carry) {
+        using iarray.get(out, idx): + carry -> s
+        carry == 0 ? out :
+        uadd_at_carry(iarray.set(out, idx, s & 0xFFFFFFFF):, idx + 1, s >>> 32):
+    }
+
+    def uadd_at_loop(out, src, i, n, off, carry) {
+        using iarray.get(out, off + i): + iarray.get(src, i): + carry -> s
+        i >= n ? uadd_at_carry(out, off + n, carry): :
+        uadd_at_loop(iarray.set(out, off + i, s & 0xFFFFFFFF):, src, i + 1, n, off, s >>> 32):
+    }
+
+    def umul_karatsuba_combine(z0, z1, z2, m, total) {
+        using iarray.make(total, 0): -> o0
+        using uadd_at_loop(o0, z0, 0, iarray.len(z0):, 0, 0): -> o1
+        using uadd_at_loop(o1, z1, 0, iarray.len(z1):, m, 0): -> o2
+        using uadd_at_loop(o2, z2, 0, iarray.len(z2):, m * 2, 0): -> o3
+        trim(o3):
+    }
+
+    def umul(a, b) {
+        using iarray.len(a): -> na
+        using iarray.len(b): -> nb
+        using na > nb ? na : nb -> max_n
+        using max_n >>> 1 -> m
+        using na > m ? trim(iarray.slice(a, 0, m):): : a -> a0
+        using na > m ? iarray.slice(a, m, na): : iarray.empty: -> a1
+        using nb > m ? trim(iarray.slice(b, 0, m):): : b -> b0
+        using nb > m ? iarray.slice(b, m, nb): : iarray.empty: -> b1
+        using umul(a0, b0): -> z0
+        using umul(a1, b1): -> z2
+        using umul(uadd(a0, a1):, uadd(b0, b1):): -> z1_raw
+        using usub(usub(z1_raw, z0):, z2): -> z1
+        na == 0 || nb == 0 ? iarray.empty: :
+        na < 32 || nb < 32 ? umul_schoolbook(a, b): :
+        umul_karatsuba_combine(z0, z1, z2, m, na + nb + 2):
+    }
+
+    // --- Single-limb multiply-add & single-limb divide (used for decimal I/O & 1-limb divmod) ---
+    def umul_add_u32_loop(a, i, n, mul, carry, out) {
+        using iarray.get(a, i): * mul + carry -> prod
+        i >= n ? (carry != 0 ? iarray.push(out, carry): : out) :
+        umul_add_u32_loop(a, i + 1, n, mul, prod >>> 32, iarray.set(out, i, prod & 0xFFFFFFFF):):
+    }
+
+    def umul_add_u32(a, mul, addv) {
+        using iarray.len(a): -> n
+        n == 0 ? (addv == 0 ? iarray.empty: : iarray.from_list([addv]):) :
+        umul_add_u32_loop(a, 0, n, mul, addv, iarray.make(n, 0):):
+    }
+
+    def udiv_u32_loop(a, i, d, rem, q) {
+        using (rem << 32) | iarray.get(a, i): -> cur
+        i < 0 ? (trim(q):, rem) :
+        udiv_u32_loop(a, i - 1, d, bits.u64_mod(cur, d):, iarray.set(q, i, bits.u64_div(cur, d):):):
+    }
+
+    def udiv_u32(a, d) {
+        using iarray.len(a): -> n
+        n == 0 ? (iarray.empty:, 0) :
+        udiv_u32_loop(a, n - 1, d, 0, iarray.make(n, 0):):
+    }
+
+    // --- Bit shifts for Knuth Algorithm D normalization (0 <= s < 32) ---
+    def ushl_bits_loop(src, i, n, s, rs, carry, out) {
+        using iarray.get(src, i): -> v
+        i >= n ? (carry, out) :
+        ushl_bits_loop(src, i + 1, n, s, rs, v >>> rs, iarray.set(out, i, ((v << s) | carry) & 0xFFFFFFFF):):
+    }
+
+    def ushl_norm_v(v, s) {
+        using iarray.len(v): -> n
+        s == 0 ? v :
+        tuple.second(ushl_bits_loop(v, 0, n, s, 32 - s, 0, iarray.make(n, 0):):):
+    }
+
+    def ushl_norm_u(u, s) {
+        using iarray.len(u): -> n
+        using iarray.make(n + 1, 0): -> out0
+        using ushl_bits_loop(u, 0, n, s, 32 - s, 0, out0): -> r
+        s == 0 ? copy_into_u(u, 0, n, out0): :
+        iarray.set(tuple.second(r):, n, tuple.first(r):):
+    }
+
+    def copy_into_u(u, i, n, out) {
+        i >= n ? out : copy_into_u(u, i + 1, n, iarray.set(out, i, iarray.get(u, i):):):
+    }
+
+    def ushr_bits_loop(src, i, s, ls, carry, out) {
+        using iarray.get(src, i): -> v
+        i < 0 ? trim(out): :
+        ushr_bits_loop(src, i - 1, s, ls, (v << ls) & 0xFFFFFFFF, iarray.set(out, i, (v >>> s) | carry):):
+    }
+
+    def ushr_unnorm(un, n, s) {
+        s == 0 ? trim(iarray.slice(un, 0, n):): :
+        ushr_bits_loop(un, n - 1, s, 32 - s, 0, iarray.make(n, 0):):
+    }
+
+    // --- Knuth Algorithm D (TAOCP Vol. 2 §4.3.1, exact Step D3 refine & Step D6 add-back) ---
+    def knuth_refine_q(qhat, rhat, vn1, vn2, u_next) {
+        rhat >= 0x100000000 ? qhat :
+        bits.u64_lt((rhat << 32) | u_next, qhat * vn2):
+            ? knuth_refine_q(qhat - 1, rhat + vn1, vn1, vn2, u_next):
+            : qhat
+    }
+
+    // D4: un[j..j+n] -= qhat * vn[0..n-1]; returns (un2, t_top) where t_top < 0 triggers D6!
+    def knuth_mul_sub(un, j, vn, i, n, qhat, k) {
+        using qhat * iarray.get(vn, i): -> p
+        using iarray.get(un, j + i): - (p & 0xFFFFFFFF) - k -> t
+        using (p >>> 32) - (t >> 32) -> nk
+        using iarray.get(un, j + n): - k -> t_top
+        i >= n ? (iarray.set(un, j + n, t_top & 0xFFFFFFFF):, t_top) :
+        knuth_mul_sub(iarray.set(un, j + i, t & 0xFFFFFFFF):, j, vn, i + 1, n, qhat, nk):
+    }
+
+    // D6: add vn[0..n-1] back into un[j..j+n] mod 2^(32*(n+1))
+    def knuth_add_back(un, j, vn, i, n, carry) {
+        using iarray.get(un, j + i): + iarray.get(vn, i): + carry -> s
+        i >= n ? iarray.set(un, j + n, (iarray.get(un, j + n): + carry) & 0xFFFFFFFF): :
+        knuth_add_back(iarray.set(un, j + i, s & 0xFFFFFFFF):, j, vn, i + 1, n, s >>> 32):
+    }
+
+    def knuth_d_loop(un, vn, j, n, vn1, vn2, q) {
+        using iarray.get(un, j + n): -> u_hi
+        using iarray.get(un, j + n - 1): -> u_lo
+        using iarray.get(un, j + n - 2): -> u_next
+        using (u_hi << 32) | u_lo -> num
+        using u_hi >= vn1 ? 0xFFFFFFFF : bits.u64_div(num, vn1): -> q0
+        using u_hi >= vn1 ? u_lo + vn1 : bits.u64_mod(num, vn1): -> r0
+        using knuth_refine_q(q0, r0, vn1, vn2, u_next): -> qhat
+        using knuth_mul_sub(un, j, vn, 0, n, qhat, 0): -> ms
+        using tuple.first(ms): -> un1
+        using tuple.second(ms): -> t_top
+        using t_top < 0 -> need_d6
+        using need_d6 ? knuth_add_back(un1, j, vn, 0, n, 0): : un1 -> un2
+        using need_d6 ? qhat - 1 : qhat -> q_fin
+        j < 0 ? (trim(q):, un) :
+        knuth_d_loop(un2, vn, j - 1, n, vn1, vn2, iarray.set(q, j, q_fin):):
+    }
+
+    def udivmod(u, v) {
+        using iarray.len(u): -> nu
+        using iarray.len(v): -> nv
+        using udiv_u32(u, iarray.get(v, 0):): -> r1
+        using bits.clz32(iarray.get(v, nv - 1):): -> s
+        using ushl_norm_v(v, s): -> vn
+        using ushl_norm_u(u, s): -> un
+        using nu - nv -> m
+        using knuth_d_loop(un, vn, m, nv, iarray.get(vn, nv - 1):, iarray.get(vn, nv - 2):, iarray.make(m + 1, 0):): -> dr
+        ucmp(u, v): < 0 ? (iarray.empty:, u) :
+        nv == 1 ? (tuple.first(r1):, tuple.second(r1): == 0 ? iarray.empty: : iarray.from_list([tuple.second(r1):]):) :
+        (tuple.first(dr):, ushr_unnorm(tuple.second(dr):, nv, s):)
+    }
+
+    // --- Signed BigInt Operations ---
+    def add(a, b) {
+        using tuple.first(a): -> sa
+        using tuple.second(a): -> la
+        using tuple.first(b): -> sb
+        using tuple.second(b): -> lb
+        using ucmp(la, lb): -> c
+        sa == 0 ? b :
+        sb == 0 ? a :
+        sa == sb ? (sa, uadd(la, lb):) :
+        c == 0 ? zero: :
+        c > 0 ? (sa, usub(la, lb):) :
+        (sb, usub(lb, la):)
+    }
+
+    def sub(a, b) {
+        add(a, neg(b):):
+    }
+
+    def mul(a, b) {
+        using tuple.first(a): -> sa
+        using tuple.first(b): -> sb
+        sa == 0 || sb == 0 ? zero: :
+        make_signed(sa * sb, umul(tuple.second(a):, tuple.second(b):):):
+    }
+
+    // Truncated division toward zero: A = q*B + r, sign(r) == sign(A) when r != 0.
+    def tdivmod(a, b) {
+        using tuple.first(a): -> sa
+        using tuple.first(b): -> sb
+        using udivmod(tuple.second(a):, tuple.second(b):): -> dm
+        sb == 0 ? result.err("division by zero") :
+        sa == 0 ? result.ok((zero:, zero:)) :
+        result.ok((make_signed(sa * sb, tuple.first(dm):):, make_signed(sa, tuple.second(dm):):))
+    }
+
+    // Euclidean division: A = q*B + r, 0 <= r < |B|.
+    def divmod(a, b) {
+        using tdivmod(a, b): -> tr
+        using tuple.first(tr.value): -> qt
+        using tuple.second(tr.value): -> rt
+        !is(tr, result.ok): ? tr :
+        tuple.first(rt): >= 0 ? tr :
+        tuple.first(b): > 0
+            ? result.ok((sub(qt, one:):, add(rt, b):))
+            : result.ok((add(qt, one:):, sub(rt, b):))
+    }
+
+    // --- GCD, Extended GCD, ModInv, PowMod ---
+    def ugcd(a, b) {
+        iarray.len(b): == 0 ? a :
+        ugcd(b, tuple.second(udivmod(a, b):):):
+    }
+
+    def gcd(a, b) {
+        make_signed(1, ugcd(tuple.second(a):, tuple.second(b):):):
+    }
+
+    def egcd_loop(r0, r1, s0, s1, t0, t1) {
+        using udivmod(r0, r1): -> dm
+        using (1, tuple.first(dm):) -> q_bi
+        iarray.len(r1): == 0 ? (make_signed(1, r0):, s0, t0) :
+        egcd_loop(
+            r1, tuple.second(dm):,
+            s1, sub(s0, mul(q_bi, s1):):,
+            t1, sub(t0, mul(q_bi, t1):):
+        ):
+    }
+
+    def egcd(a, b) {
+        using tuple.first(a): -> sa
+        using tuple.first(b): -> sb
+        using egcd_loop(tuple.second(a):, tuple.second(b):, one:, zero:, zero:, one:): -> r
+        using tuple.get(r, 0): -> g
+        using tuple.get(r, 1): -> x0
+        using tuple.get(r, 2): -> y0
+        sa == 0 && sb == 0 ? (zero:, zero:, zero:) :
+        (g, sa < 0 ? neg(x0): : x0, sb < 0 ? neg(y0): : y0)
+    }
+
+    def modinv(a, m) {
+        using egcd(a, m): -> er
+        using tuple.get(er, 0): -> g
+        using tuple.get(er, 1): -> x
+        using divmod(x, m): -> dm
+        tuple.first(m): <= 0 ? result.err("modinv: modulus must be > 0") :
+        is_one(m): ? result.ok(zero:) :
+        !is_one(g): ? result.err("modinv: modular inverse does not exist (gcd != 1)") :
+        result.ok(tuple.second(dm.value):)
+    }
+
+    // --- 4-bit Windowed Montgomery Multiplication for fast odd-modulus powmod ---
+    def mont_n0_inv_step(m0, inv, k) {
+        k >= 5 ? (-inv) & 0xFFFFFFFF :
+        mont_n0_inv_step(m0, (inv * (2 - m0 * inv)) & 0xFFFFFFFF, k + 1):
+    }
+
+    def mont_add_row(t, m, j, k, off, u, carry) {
+        using u * iarray.get(m, j): + iarray.get(t, off + j): + carry -> prod
+        j >= k ? uadd_at_carry(t, off + k, carry): :
+        mont_add_row(iarray.set(t, off + j, prod & 0xFFFFFFFF):, m, j + 1, k, off, u, prod >>> 32):
+    }
+
+    def mont_redc_loop(t, m, i, k, n0_inv) {
+        using (iarray.get(t, i): * n0_inv) & 0xFFFFFFFF -> u
+        i >= k ? t :
+        mont_redc_loop(mont_add_row(t, m, 0, k, i, u, 0):, m, i + 1, k, n0_inv):
+    }
+
+    def copy_pad_limbs(src, i, n, out) {
+        i >= n ? out :
+        copy_pad_limbs(src, i + 1, n, iarray.set(out, i, iarray.get(src, i):):):
+    }
+
+    def mont_redc(prod, m, k, n0_inv) {
+        using copy_pad_limbs(prod, 0, iarray.len(prod):, iarray.make(k * 2 + 2, 0):): -> t0
+        using mont_redc_loop(t0, m, 0, k, n0_inv): -> t1
+        using trim(iarray.slice(t1, k, k * 2 + 1):): -> res
+        ucmp(res, m): >= 0 ? usub(res, m): : res
+    }
+
+    def mont_mul(a, b, m, k, n0_inv) {
+        mont_redc(umul(a, b):, m, k, n0_inv):
+    }
+
+    def mont_build_win(a_m, m, k, n0_inv, i, prev, tbl) {
+        using mont_mul(prev, a_m, m, k, n0_inv): -> cur
+        i >= 16 ? tbl :
+        mont_build_win(a_m, m, k, n0_inv, i + 1, cur, list.push(tbl, cur):):
+    }
+
+    def mont_sqr4(acc, m, k, n0_inv) {
+        using mont_mul(acc, acc, m, k, n0_inv): -> s1
+        using mont_mul(s1, s1, m, k, n0_inv): -> s2
+        using mont_mul(s2, s2, m, k, n0_inv): -> s3
+        mont_mul(s3, s3, m, k, n0_inv):
+    }
+
+    def mont_pow_nibbles(e_limbs, nib_idx, win, m, k, n0_inv, acc) {
+        using nib_idx >>> 3 -> li
+        using (nib_idx & 7) << 2 -> sh
+        using (iarray.get(e_limbs, li): >>> sh) & 15 -> w
+        using mont_sqr4(acc, m, k, n0_inv): -> s4
+        using w == 0 ? s4 : mont_mul(s4, list.get(win, w):, m, k, n0_inv): -> acc2
+        nib_idx < 0 ? acc :
+        mont_pow_nibbles(e_limbs, nib_idx - 1, win, m, k, n0_inv, acc2):
+    }
+
+    def make_pow_b(k_limbs) {
+        iarray.set(iarray.make(k_limbs + 1, 0):, k_limbs, 1):
+    }
+
+    def powmod_mont(base_l, e_limbs, ml) {
+        using iarray.len(ml): -> k
+        using mont_n0_inv_step(iarray.get(ml, 0):, 1, 0): -> n0_inv
+        using tuple.second(udivmod(make_pow_b(k):, ml):): -> r_mod_m
+        using tuple.second(udivmod(make_pow_b(k * 2):, ml):): -> r2_mod_m
+        using mont_mul(base_l, r2_mod_m, ml, k, n0_inv): -> base_m
+        using mont_build_win(base_m, ml, k, n0_inv, 2, base_m, [r_mod_m, base_m]): -> win
+        using iarray.len(e_limbs): -> ne
+        using 32 - bits.clz32(iarray.get(e_limbs, ne - 1):): -> top_bits
+        using ((ne - 1) * 8) + ((top_bits - 1) >>> 2) -> top_nib
+        using (iarray.get(e_limbs, top_nib >>> 3): >>> ((top_nib & 7) << 2)) & 15 -> w0
+        using mont_pow_nibbles(e_limbs, top_nib - 1, win, ml, k, n0_inv, list.get(win, w0):): -> acc_m
+        mont_redc(acc_m, ml, k, n0_inv):
+    }
+
+    // Binary square-and-multiply fallback for even moduli.
+    def powmod_bits(e_limbs, limb_idx, bit_idx, n_limbs, top_bits, base, acc, mod_l) {
+        using iarray.get(e_limbs, limb_idx): -> w
+        using ((w >>> bit_idx) & 1) == 1 -> bit_set
+        using bit_set ? tuple.second(udivmod(umul(acc, base):, mod_l):): : acc -> acc2
+        using limb_idx + 1 == n_limbs && bit_idx + 1 >= top_bits -> done_now
+        using done_now ? base : tuple.second(udivmod(umul(base, base):, mod_l):): -> base2
+        using bit_idx + 1 == 32 -> next_limb
+        done_now ? acc2 :
+        powmod_bits(
+            e_limbs,
+            next_limb ? limb_idx + 1 : limb_idx,
+            next_limb ? 0 : bit_idx + 1,
+            n_limbs, top_bits, base2, acc2, mod_l
+        ):
+    }
+
+    def powmod(a, e, m) {
+        using tuple.first(e): -> se
+        using tuple.first(m): -> sm
+        using tuple.second(e): -> el
+        using tuple.second(m): -> ml
+        using iarray.len(el): -> ne
+        using 32 - bits.clz32(iarray.get(el, ne - 1):): -> top_bits
+        using tuple.second(divmod(a, m):.value): -> base_bi
+        using (iarray.get(ml, 0): & 1) == 1 -> is_odd_m
+        se < 0 ? result.err("powmod: exponent must be >= 0") :
+        sm <= 0 ? result.err("powmod: modulus must be > 0") :
+        is_one(m): ? result.ok(zero:) :
+        se == 0 ? result.ok(one:) :
+        is_odd_m && iarray.len(ml): >= 2
+            ? result.ok(make_signed(1, powmod_mont(tuple.second(base_bi):, el, ml):):)
+            : result.ok(make_signed(1, powmod_bits(el, 0, 0, ne, top_bits, tuple.second(base_bi):, iarray.from_list([1]):, ml):):)
+    }
+
+    // --- Chunked Base-10^9 Decimal & Base-16 Parsing and Formatting ---
+    def pow10_u32(k) {
+        k == 1 ? 10 : k == 2 ? 100 : k == 3 ? 1000 : k == 4 ? 10000 :
+        k == 5 ? 100000 : k == 6 ? 1000000 : k == 7 ? 10000000 : k == 8 ? 100000000 : 1000000000
+    }
+
+    def parse_dec_chunk(bs, i, end, acc) {
+        using bytes.get(bs, i): -> b
+        i >= end ? result.ok(acc) :
+        b < 0x30 || b > 0x39 ? result.err("invalid decimal digit") :
+        parse_dec_chunk(bs, i + 1, end, acc * 10 + (b - 0x30)):
+    }
+
+    def parse_dec_loop(bs, pos, n, limbs) {
+        using pos + 9 < n ? pos + 9 : n -> end
+        using parse_dec_chunk(bs, pos, end, 0): -> cr
+        pos >= n ? result.ok(limbs) :
+        !is(cr, result.ok): ? cr :
+        parse_dec_loop(bs, end, n, umul_add_u32(limbs, pow10_u32(end - pos):, cr.value):):
+    }
+
+    def parse_hex_chunk(bs, i, end, inv, acc) {
+        using iarray.get(inv, bytes.get(bs, i):): -> d
+        i >= end ? result.ok(acc) :
+        d < 0 ? result.err("invalid hex digit") :
+        parse_hex_chunk(bs, i + 1, end, inv, (acc << 4) | d):
+    }
+
+    def parse_hex_limbs(bs, start, end, inv, acc) {
+        using end - 8 > start ? end - 8 : start -> lo
+        using parse_hex_chunk(bs, lo, end, inv, 0): -> cr
+        end <= start ? result.ok(trim(acc):) :
+        !is(cr, result.ok): ? cr :
+        parse_hex_limbs(bs, start, lo, inv, iarray.push(acc, cr.value):):
+    }
+
+    def parse_int_str(s) {
+        using bytes.from_str(s): -> bs
+        using bytes.len(bs): -> n
+        using n > 0 && bytes.get(bs, 0): == 0x2D -> is_neg
+        using is_neg ? 1 : 0 -> p0
+        using p0 + 2 <= n && bytes.get(bs, p0): == 0x30 && (bytes.get(bs, p0 + 1): == 0x78 || bytes.get(bs, p0 + 1): == 0x58) -> is_hex
+        using is_hex
+            ? (p0 + 2 >= n ? result.err("empty hex literal '{s}'") : parse_hex_limbs(bs, p0 + 2, n, binx_tables.hex_inv:, iarray.empty:):)
+            : (p0 >= n ? result.err("empty integer literal '{s}'") : parse_dec_loop(bs, p0, n, iarray.empty:):) -> lr
+        n == 0 ? result.err("empty integer") :
+        !is(lr, result.ok): ? lr :
+        result.ok(make_signed(is_neg ? -1 : 1, lr.value):)
+    }
+
+    def format_dec_chunks_rev(limbs, chunks) {
+        using udiv_u32(limbs, 1000000000): -> dr
+        iarray.len(limbs): == 0 ? chunks :
+        format_dec_chunks_rev(tuple.first(dr):, iarray.push(chunks, tuple.second(dr):):):
+    }
+
+    def pad9_dec(v) {
+        using to_str(v): -> s
+        using str.len(s): -> n
+        n >= 9 ? s : str.repeat("0", 9 - n): + s
+    }
+
+    def emit_dec_chunks(chunks, i, acc) {
+        i < 0 ? acc :
+        emit_dec_chunks(chunks, i - 1, bytes.concat(acc, pad9_dec(iarray.get(chunks, i):):):):
+    }
+
+    def format_dec(a) {
+        using tuple.first(a): -> sa
+        using format_dec_chunks_rev(tuple.second(a):, iarray.empty:): -> chunks
+        using iarray.len(chunks): -> nc
+        using bytes.concat(sa < 0 ? "-" : "", to_str(iarray.get(chunks, nc - 1):):): -> head
+        sa == 0 ? "0" :
+        bytes.to_str(emit_dec_chunks(chunks, nc - 2, head):):
+    }
+
+    def emit_hex_limbs(limbs, i, acc) {
+        i < 0 ? acc :
+        emit_hex_limbs(limbs, i - 1, bytes.concat(acc, binx.hex_u32_lower(iarray.get(limbs, i):):):):
+    }
+
+    def format_hex(a) {
+        using tuple.first(a): -> sa
+        using tuple.second(a): -> limbs
+        using iarray.len(limbs): -> n
+        using bytes.concat(sa < 0 ? "-0x" : "0x", bits.u64_to_hex(iarray.get(limbs, n - 1):):): -> head
+        sa == 0 ? "0x0" :
+        bytes.to_str(emit_hex_limbs(limbs, n - 2, head):):
+    }
+
+    def format_int(a, use_hex) {
+        use_hex ? format_hex(a): : format_dec(a):
+    }
+
+    // --- Exact Reduced Rationals (num, den) with den > 0, gcd(|num|, den) == 1 ---
+    def rat_make(num, den) {
+        using tuple.first(den): -> sd
+        using sd < 0 ? neg(num): : num -> n1
+        using sd < 0 ? neg(den): : den -> d1
+        using gcd(n1, d1): -> g
+        sd == 0 ? result.err("rational denominator cannot be zero") :
+        is_zero(n1): ? result.ok((zero:, one:)) :
+        is_one(g): ? result.ok((n1, d1)) :
+        result.ok((tuple.first(tdivmod(n1, g):.value):, tuple.first(tdivmod(d1, g):.value):))
+    }
+
+    def parse_rat(s) {
+        using bytes.from_str(s): -> bs
+        using bytes.index_of(bs, 0x2F, 0): -> sl
+        using parse_int_str(s): -> bare
+        using parse_int_str(bytes.to_str(bytes.slice(bs, 0, sl):):): -> nr
+        using parse_int_str(bytes.to_str(bytes.slice(bs, sl + 1, bytes.len(bs):):):): -> dr
+        sl < 0 ? (
+            !is(bare, result.ok): ? bare : result.ok((bare.value, one:))
+        ) :
+        bytes.index_of(bs, 0x2F, sl + 1): >= 0 ? result.err("invalid rational '{s}'") :
+        !is(nr, result.ok): ? nr :
+        !is(dr, result.ok): ? dr :
+        rat_make(nr.value, dr.value):
+    }
+
+    def rat_add(r1, r2) {
+        rat_make(
+            add(mul(tuple.first(r1):, tuple.second(r2):):, mul(tuple.first(r2):, tuple.second(r1):):):,
+            mul(tuple.second(r1):, tuple.second(r2):):
+        ):
+    }
+
+    def rat_sub(r1, r2) {
+        rat_make(
+            sub(mul(tuple.first(r1):, tuple.second(r2):):, mul(tuple.first(r2):, tuple.second(r1):):):,
+            mul(tuple.second(r1):, tuple.second(r2):):
+        ):
+    }
+
+    def rat_mul(r1, r2) {
+        rat_make(mul(tuple.first(r1):, tuple.first(r2):):, mul(tuple.second(r1):, tuple.second(r2):):):
+    }
+
+    def rat_div(r1, r2) {
+        is_zero(tuple.first(r2):): ? result.err("rational division by zero") :
+        rat_make(mul(tuple.first(r1):, tuple.second(r2):):, mul(tuple.second(r1):, tuple.first(r2):):):
+    }
+
+    def format_rat(r, use_hex) {
+        "{format_int(tuple.first(r):, use_hex):}/{format_int(tuple.second(r):, use_hex):}"
+    }
+}

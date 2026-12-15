@@ -13,7 +13,8 @@ def coreio {
         str.repeat(" ", 6 - n): + s + "\t"
     }
 
-    // Parse a non-negative ASCII decimal integer string, returning -1 if invalid.
+    // Parse a non-negative ASCII decimal integer string into signed Int64.
+    // Returns: >= 0 on success, -1 on syntax error, -2 on Int64 overflow (> 9223372036854775807).
     def parse_uint_ascii(s) { parse_uint_bytes_all(bytes.from_str(s):): }
 
     def parse_uint_bytes_all(bs) {
@@ -26,13 +27,22 @@ def coreio {
         parse_uint_rec(bs, start, end, 0):
     }
 
+    def check_all_digits(bs, i, end) {
+        using bytes.get(bs, i): -> b
+        i >= end ? -2 :
+        b < 0x30 || b > 0x39 ? -1 :
+        check_all_digits(bs, i + 1, end):
+    }
+
     def parse_uint_rec(bs, i, end, acc) {
         i >= end ? acc :
         parse_uint_byte(bs, i, end, acc, bytes.get(bs, i):):
     }
 
     def parse_uint_byte(bs, i, end, acc, b) {
+        using b - 0x30 -> d
         b < 0x30 || b > 0x39 ? -1 :
-        parse_uint_rec(bs, i + 1, end, acc * 10 + (b - 0x30)):
+        acc > 922337203685477580 || (acc == 922337203685477580 && d > 7) ? check_all_digits(bs, i + 1, end): :
+        parse_uint_rec(bs, i + 1, end, acc * 10 + d):
     }
 }

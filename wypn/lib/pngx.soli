@@ -1,0 +1,602 @@
+// pngx — Pure W3C PNG Image Decoder, Scanline Filter Engine, Adam7 De-Interlacer & Lossless Encoder (#28).
+// 100% 4-keyword Pure Soli, reusing crcx (#22) and deflatex (#27).
+// Exported for direct reuse by Stage 9 (#82 SVG rasterizer, #83 3D raytracer).
+
+import "./crcx.soli"
+import "./deflatex.soli"
+
+def pngx_const {
+    // 8-byte W3C PNG signature: 89 50 4E 47 0D 0A 1A 0A
+    def signature { bytes.from_list([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]): }
+
+    // Adam7 7-pass parameters: (row0, col0, drow, dcol)
+    def adam7_r0 { iarray.from_list([0, 0, 4, 0, 2, 0, 1]): }
+    def adam7_c0 { iarray.from_list([0, 4, 0, 2, 0, 1, 0]): }
+    def adam7_dr { iarray.from_list([8, 8, 8, 4, 4, 2, 2]): }
+    def adam7_dc { iarray.from_list([8, 8, 4, 4, 2, 2, 1]): }
+}
+
+def pngx {
+    // =========================================================================
+    // PART 1: HELPERS & VALIDATION
+    // =========================================================================
+
+    def channels_of(ct) {
+        ct == 0 ? 1 :
+        ct == 2 ? 3 :
+        ct == 3 ? 1 :
+        ct == 4 ? 2 :
+        ct == 6 ? 4 :
+        0
+    }
+
+    def valid_color_depth(ct, bd) {
+        ct == 0 ? (bd == 1 || bd == 2 || bd == 4 || bd == 8 || bd == 16) :
+        ct == 2 ? (bd == 8 || bd == 16) :
+        ct == 3 ? (bd == 1 || bd == 2 || bd == 4 || bd == 8) :
+        ct == 4 ? (bd == 8 || bd == 16) :
+        ct == 6 ? (bd == 8 || bd == 16) :
+        false
+    }
+
+    def is_ascii_letter(b) {
+        (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+    }
+
+    def check_chunk_type_letters(bs, pos) {
+        (is_ascii_letter(bytes.get(bs, pos):): &&
+            is_ascii_letter(bytes.get(bs, pos + 1):): &&
+            is_ascii_letter(bytes.get(bs, pos + 2):): &&
+            is_ascii_letter(bytes.get(bs, pos + 3):):)
+    }
+
+    def check_sig_loop(bs, sig, i) {
+        i >= 8 ? true :
+        bytes.get(bs, i): != bytes.get(sig, i): ? false :
+        check_sig_loop(bs, sig, i + 1):
+    }
+
+    // Strict W3C Paeth predictor: signed arithmetic, tie-break a -> b -> c.
+    def paeth(a, b, c) {
+        using a + b - c -> p
+        using p - a -> da
+        using p - b -> db
+        using p - c -> dc
+        using da < 0 ? -da : da -> pa
+        using db < 0 ? -db : db -> pb
+        using dc < 0 ? -dc : dc -> pc
+        pa <= pb && pa <= pc ? a :
+        pb <= pc ? b :
+        c
+    }
+
+    // Signed 8-bit absolute value: abs(int8(v)) for v in 0..255.
+    def abs_s8(v) {
+        v > 128 ? 256 - v : v
+    }
+
+    // =========================================================================
+    // PART 2: CHUNK PARSING & VALIDATION
+    // =========================================================================
+
+    def parse_ihdr(data) {
+        using bytes.get_u32_be(data, 0): -> w
+        using bytes.get_u32_be(data, 4): -> h
+        using bytes.get(data, 8): -> bd
+        using bytes.get(data, 9): -> ct
+        using bytes.get(data, 10): -> comp
+        using bytes.get(data, 11): -> filt
+        using bytes.get(data, 12): -> interlace
+        w <= 0 || h <= 0 || w > 0x7FFFFFFF || h > 0x7FFFFFFF ? result.err("png: invalid IHDR dimensions ({w}x{h})") :
+        w > 16777216 / h ? result.err("png: image dimensions ({w}x{h}) exceed 16M pixel limit") :
+        comp != 0 ? result.err("png: unsupported compression method {comp}") :
+        filt != 0 ? result.err("png: unsupported filter method {filt}") :
+        interlace != 0 && interlace != 1 ? result.err("png: invalid interlace method {interlace}") :
+        !valid_color_depth(ct, bd): ? result.err("png: invalid (color_type={ct}, bit_depth={bd})") :
+        result.ok((w, h, bd, ct, interlace))
+    }
+
+    // Walk all chunks after 8-byte signature.
+    // idat_state: 0 = not seen, 1 = in contiguous IDAT run, 2 = after IDAT run.
+    // Returns result.ok((ihdr_tuple, plte_or_nil, trns_or_nil, idat_bytes, chunks_list))
+    def parse_chunks_loop(bs, n, pos, idx, ihdr, plte, trns, idat_acc, idat_state, chunks) {
+        using bytes.get_u32_be(bs, pos): -> clen
+        using pos + 4 -> type_pos
+        using pos + 8 -> data_pos
+        using data_pos + clen -> crc_pos
+        using crc_pos + 4 -> next_pos
+        using bytes.to_str(bytes.slice(bs, type_pos, data_pos):): -> ctype
+        using bytes.get(bs, type_pos): -> b0
+        using (b0 & 32) == 0 -> is_critical
+        using crcx.crc32(bytes.slice(bs, type_pos, crc_pos):): -> got_crc
+        using bytes.get_u32_be(bs, crc_pos): -> want_crc
+        using bytes.slice(bs, data_pos, crc_pos): -> data
+        using list.push(chunks, ctype): -> chunks2
+        using parse_ihdr(data): -> ihdr_res
+        using is_nil(ihdr): ? -1 : tuple.get(ihdr, 3): -> ct
+        pos >= n ? result.err("png: unexpected EOF before IEND chunk") :
+        n - pos < 12 ? result.err("png: truncated chunk header") :
+        clen > 0x7FFFFFFF ? result.err("png: chunk length exceeds 2^31-1") :
+        clen > n - pos - 12 ? result.err("png: truncated chunk '{ctype}' payload") :
+        !check_chunk_type_letters(bs, type_pos): ? result.err("png: non-ASCII-letter chunk type") :
+        got_crc != want_crc ? result.err("png: chunk '{ctype}' CRC-32 mismatch") :
+        idx == 0 ? (
+            ctype != "IHDR" || clen != 13 ? result.err("png: first chunk must be 13-byte IHDR") :
+            !is(ihdr_res, result.ok): ? ihdr_res :
+            parse_chunks_loop(bs, n, next_pos, 1, ihdr_res.value, nil, nil, idat_acc, 0, chunks2):
+        ) :
+        ctype == "IHDR" ? result.err("png: duplicate IHDR chunk") :
+        ctype == "IEND" ? (
+            clen != 0 ? result.err("png: IEND chunk must have length 0") :
+            next_pos != n ? result.err("png: unexpected trailing bytes after IEND") :
+            idat_state == 0 ? result.err("png: missing IDAT chunk") :
+            ct == 3 && is_nil(plte): ? result.err("png: indexed PNG missing required PLTE chunk") :
+            result.ok((ihdr, plte, trns, idat_acc, chunks2))
+        ) :
+        ctype == "IDAT" ? (
+            idat_state == 2 ? result.err("png: non-contiguous IDAT chunks") :
+            parse_chunks_loop(bs, n, next_pos, idx + 1, ihdr, plte, trns, bytes.concat(idat_acc, data):, 1, chunks2):
+        ) :
+        ctype == "PLTE" ? (
+            idat_state != 0 ? result.err("png: PLTE chunk after IDAT") :
+            !is_nil(plte): ? result.err("png: duplicate PLTE chunk") :
+            ct == 0 || ct == 4 ? result.err("png: PLTE chunk forbidden for grayscale color type {ct}") :
+            clen == 0 || clen % 3 != 0 || clen > 768 ? result.err("png: invalid PLTE length {clen}") :
+            !is_nil(trns): ? result.err("png: PLTE chunk after tRNS") :
+            parse_chunks_loop(bs, n, next_pos, idx + 1, ihdr, data, trns, idat_acc, idat_state, chunks2):
+        ) :
+        ctype == "tRNS" ? (
+            idat_state != 0 ? result.err("png: tRNS chunk after IDAT") :
+            !is_nil(trns): ? result.err("png: duplicate tRNS chunk") :
+            ct == 4 || ct == 6 ? result.err("png: tRNS forbidden for color type {ct} with alpha channel") :
+            ct == 0 && clen != 2 ? result.err("png: tRNS for grayscale must be 2 bytes") :
+            ct == 2 && clen != 6 ? result.err("png: tRNS for RGB must be 6 bytes") :
+            ct == 3 && is_nil(plte): ? result.err("png: tRNS before PLTE for indexed PNG") :
+            ct == 3 && clen > bytes.len(plte): / 3 ? result.err("png: tRNS entries ({clen}) exceed PLTE size") :
+            parse_chunks_loop(bs, n, next_pos, idx + 1, ihdr, plte, data, idat_acc, idat_state, chunks2):
+        ) :
+        is_critical ? result.err("png: unknown critical chunk '{ctype}'") :
+        parse_chunks_loop(bs, n, next_pos, idx + 1, ihdr, plte, trns, idat_acc, idat_state == 1 ? 2 : idat_state, chunks2):
+    }
+
+    // =========================================================================
+    // PART 3: SCANLINE UNFILTERING (ALL 5 W3C FILTERS)
+    // =========================================================================
+
+    def unfilter_sub_loop(zdata, row_off, bpp, i, n, raw) {
+        using bytes.get(zdata, row_off + i): -> f
+        using i >= bpp ? iarray.get(raw, i - bpp): : 0 -> a
+        i >= n ? iarray.to_bytes(raw): :
+        unfilter_sub_loop(zdata, row_off, bpp, i + 1, n, iarray.set(raw, i, (f + a) & 0xFF):):
+    }
+
+    def unfilter_up_loop(zdata, row_off, prev, has_prev, i, n, raw) {
+        using bytes.get(zdata, row_off + i): -> f
+        using has_prev ? bytes.get(prev, i): : 0 -> b
+        i >= n ? iarray.to_bytes(raw): :
+        unfilter_up_loop(zdata, row_off, prev, has_prev, i + 1, n, iarray.set(raw, i, (f + b) & 0xFF):):
+    }
+
+    def unfilter_avg_loop(zdata, row_off, prev, has_prev, bpp, i, n, raw) {
+        using bytes.get(zdata, row_off + i): -> f
+        using i >= bpp ? iarray.get(raw, i - bpp): : 0 -> a
+        using has_prev ? bytes.get(prev, i): : 0 -> b
+        i >= n ? iarray.to_bytes(raw): :
+        unfilter_avg_loop(zdata, row_off, prev, has_prev, bpp, i + 1, n, iarray.set(raw, i, (f + ((a + b) >>> 1)) & 0xFF):):
+    }
+
+    def unfilter_paeth_loop(zdata, row_off, prev, has_prev, bpp, i, n, raw) {
+        using bytes.get(zdata, row_off + i): -> f
+        using i >= bpp ? iarray.get(raw, i - bpp): : 0 -> a
+        using has_prev ? bytes.get(prev, i): : 0 -> b
+        using has_prev && i >= bpp ? bytes.get(prev, i - bpp): : 0 -> c
+        i >= n ? iarray.to_bytes(raw): :
+        unfilter_paeth_loop(zdata, row_off, prev, has_prev, bpp, i + 1, n, iarray.set(raw, i, (f + paeth(a, b, c):) & 0xFF):):
+    }
+
+    // Unfilter one scanline at `zdata[row_off .. row_off + row_bytes)` with filter byte `ftype`.
+    // Tail-calls the specific filter loop so initial `iarray` is never pinned on the stack!
+    def unfilter_scanline(ftype, zdata, row_off, row_bytes, prev, has_prev, bpp) {
+        ftype == 0 ? result.ok(bytes.slice(zdata, row_off, row_off + row_bytes):) :
+        ftype == 1 ? result.ok(unfilter_sub_loop(zdata, row_off, bpp, 0, row_bytes, iarray.make(row_bytes, 0):):) :
+        ftype == 2 ? (
+            !has_prev
+                ? result.ok(bytes.slice(zdata, row_off, row_off + row_bytes):)
+                : result.ok(unfilter_up_loop(zdata, row_off, prev, true, 0, row_bytes, iarray.make(row_bytes, 0):):)
+        ) :
+        ftype == 3 ? result.ok(unfilter_avg_loop(zdata, row_off, prev, has_prev, bpp, 0, row_bytes, iarray.make(row_bytes, 0):):) :
+        ftype == 4 ? result.ok(unfilter_paeth_loop(zdata, row_off, prev, has_prev, bpp, 0, row_bytes, iarray.make(row_bytes, 0):):) :
+        result.err("png: invalid scanline filter byte {ftype}")
+    }
+
+    // =========================================================================
+    // PART 4: PIXEL UNPACKING TO CANONICAL RGBA8 + ADAM7 DE-INTERLACING
+    // =========================================================================
+
+    def gray_sample(raw, px, bd) {
+        bd == 8 ? bytes.get(raw, px): :
+        bd == 16 ? bytes.get_u16_be(raw, px << 1): :
+        bd == 4 ? (bytes.get(raw, px >>> 1): >>> ((px & 1) == 0 ? 4 : 0)) & 15 :
+        bd == 2 ? (bytes.get(raw, px >>> 2): >>> (6 - ((px & 3) << 1))) & 3 :
+        (bytes.get(raw, px >>> 3): >>> (7 - (px & 7))) & 1
+    }
+
+    def gray_to_u8(s, bd) {
+        bd == 8 ? s :
+        bd == 16 ? s >>> 8 :
+        bd == 4 ? s * 17 :
+        bd == 2 ? s * 85 :
+        s * 255
+    }
+
+    // Unpack a single pixel `px` from unfiltered scanline `raw` to `result.ok((r, g, b, a))`.
+    def unpack_pixel(raw, px, ct, bd, plte, num_plte, trns, trns_len) {
+        using gray_sample(raw, px, bd): -> gs
+        using gray_to_u8(gs, bd): -> g8
+        using px * 3 -> o3
+        using px * 6 -> o6
+        using px << 1 -> o2
+        using px << 2 -> o4
+        using px << 3 -> o8
+        ct == 6 ? (
+            bd == 8
+                ? result.ok((bytes.get(raw, o4):, bytes.get(raw, o4 + 1):, bytes.get(raw, o4 + 2):, bytes.get(raw, o4 + 3):))
+                : result.ok((bytes.get(raw, o8):, bytes.get(raw, o8 + 2):, bytes.get(raw, o8 + 4):, bytes.get(raw, o8 + 6):))
+        ) :
+        ct == 2 ? (
+            bd == 8 ? (
+                using_trns_rgb8(
+                    bytes.get(raw, o3):, bytes.get(raw, o3 + 1):, bytes.get(raw, o3 + 2):,
+                    trns, trns_len
+                ):
+            ) : (
+                using_trns_rgb16(
+                    bytes.get_u16_be(raw, o6):, bytes.get_u16_be(raw, o6 + 2):, bytes.get_u16_be(raw, o6 + 4):,
+                    trns, trns_len
+                ):
+            )
+        ) :
+        ct == 3 ? (
+            gs >= num_plte ? result.err("png: palette index {gs} out of bounds (PLTE has {num_plte} entries)") :
+            result.ok((
+                bytes.get(plte, gs * 3):,
+                bytes.get(plte, gs * 3 + 1):,
+                bytes.get(plte, gs * 3 + 2):,
+                gs < trns_len ? bytes.get(trns, gs): : 255
+            ))
+        ) :
+        ct == 0 ? (
+            result.ok((g8, g8, g8, trns_len == 2 && gs == bytes.get_u16_be(trns, 0): ? 0 : 255))
+        ) :
+        // ct == 4 (Grayscale + Alpha)
+        bd == 8
+            ? result.ok((bytes.get(raw, o2):, bytes.get(raw, o2):, bytes.get(raw, o2):, bytes.get(raw, o2 + 1):))
+            : result.ok((bytes.get(raw, o4):, bytes.get(raw, o4):, bytes.get(raw, o4):, bytes.get(raw, o4 + 2):))
+    }
+
+    def using_trns_rgb8(r, g, b, trns, trns_len) {
+        using (trns_len == 6 &&
+            r == bytes.get_u16_be(trns, 0): &&
+            g == bytes.get_u16_be(trns, 2): &&
+            b == bytes.get_u16_be(trns, 4):) ? 0 : 255 -> a
+        result.ok((r, g, b, a))
+    }
+
+    def using_trns_rgb16(r16, g16, b16, trns, trns_len) {
+        using (trns_len == 6 &&
+            r16 == bytes.get_u16_be(trns, 0): &&
+            g16 == bytes.get_u16_be(trns, 2): &&
+            b16 == bytes.get_u16_be(trns, 4):) ? 0 : 255 -> a
+        result.ok((r16 >>> 8, g16 >>> 8, b16 >>> 8, a))
+    }
+
+    // Expand one non-interlaced scanline `raw` (width `w`) to RGBA8 `BytesVal`.
+    def expand_row_loop(raw, px, w, ct, bd, plte, num_plte, trns, trns_len, acc) {
+        using unpack_pixel(raw, px, ct, bd, plte, num_plte, trns, trns_len): -> pr
+        using tuple.get(pr.value, 0): -> r
+        using tuple.get(pr.value, 1): -> g
+        using tuple.get(pr.value, 2): -> b
+        using tuple.get(pr.value, 3): -> a
+        px >= w ? result.ok(acc) :
+        !is(pr, result.ok): ? pr :
+        expand_row_loop(
+            raw, px + 1, w, ct, bd, plte, num_plte, trns, trns_len,
+            bytes.push_byte(bytes.push_byte(bytes.push_byte(bytes.push_byte(acc, r):, g):, b):, a):
+        ):
+    }
+
+    // Fast path for non-interlaced images (`interlace == 0`): streams rows directly into RGBA8 BytesVal!
+    def decode_non_interlaced(zdata, y, h, w, row_bytes, bpp, ct, bd, plte, num_plte, trns, trns_len, prev, has_prev, acc) {
+        using y * (1 + row_bytes) -> line_off
+        using bytes.get(zdata, line_off): -> ftype
+        using unfilter_scanline(ftype, zdata, line_off + 1, row_bytes, prev, has_prev, bpp): -> ur
+        using ur.value -> raw
+        using ct == 6 && bd == 8
+            ? result.ok(raw)
+            : expand_row_loop(raw, 0, w, ct, bd, plte, num_plte, trns, trns_len, bytes.empty:): -> rr
+        y >= h ? result.ok(acc) :
+        !is(ur, result.ok): ? ur :
+        !is(rr, result.ok): ? rr :
+        decode_non_interlaced(
+            zdata, y + 1, h, w, row_bytes, bpp, ct, bd, plte, num_plte, trns, trns_len,
+            raw, true, bytes.concat(acc, rr.value):
+        ):
+    }
+
+    // Expected Zlib uncompressed length for Adam7 interlaced image
+    def adam7_expected_len(pass_i, w, h, ch, bd, acc) {
+        using iarray.get(pngx_const.adam7_r0:, pass_i): -> r0
+        using iarray.get(pngx_const.adam7_c0:, pass_i): -> c0
+        using iarray.get(pngx_const.adam7_dr:, pass_i): -> dr
+        using iarray.get(pngx_const.adam7_dc:, pass_i): -> dc
+        using w > c0 ? (w - c0 + dc - 1) / dc : 0 -> pw
+        using h > r0 ? (h - r0 + dr - 1) / dr : 0 -> ph
+        using (pw * ch * bd + 7) / 8 -> rb
+        pass_i >= 7 ? acc :
+        pw == 0 || ph == 0 ? adam7_expected_len(pass_i + 1, w, h, ch, bd, acc): :
+        adam7_expected_len(pass_i + 1, w, h, ch, bd, acc + ph * (1 + rb)):
+    }
+
+    // Mutual tail-recursive Adam7 scatter loops (zero pinned iarray diff chains!)
+    def adam7_px_loop(zdata, off, pass_i, r0, c0, dr, dc, pw, ph, row_bytes, py, raw, px, w, h, ch, bpp, ct, bd, plte, num_plte, trns, trns_len, rgba) {
+        using unpack_pixel(raw, px, ct, bd, plte, num_plte, trns, trns_len): -> pr
+        using ((r0 + py * dr) * w + (c0 + px * dc)) << 2 -> dst
+        using iarray.set(
+            iarray.set(
+                iarray.set(
+                    iarray.set(rgba, dst, tuple.get(pr.value, 0):):,
+                    dst + 1, tuple.get(pr.value, 1):
+                ):,
+                dst + 2, tuple.get(pr.value, 2):
+            ):,
+            dst + 3, tuple.get(pr.value, 3):
+        ): -> rgba2
+        px >= pw ? adam7_row_loop(zdata, off, pass_i, r0, c0, dr, dc, pw, ph, row_bytes, py + 1, raw, true, w, h, ch, bpp, ct, bd, plte, num_plte, trns, trns_len, rgba): :
+        !is(pr, result.ok): ? pr :
+        adam7_px_loop(zdata, off, pass_i, r0, c0, dr, dc, pw, ph, row_bytes, py, raw, px + 1, w, h, ch, bpp, ct, bd, plte, num_plte, trns, trns_len, rgba2):
+    }
+
+    def adam7_row_loop(zdata, off, pass_i, r0, c0, dr, dc, pw, ph, row_bytes, py, prev, has_prev, w, h, ch, bpp, ct, bd, plte, num_plte, trns, trns_len, rgba) {
+        using bytes.get(zdata, off): -> ftype
+        using unfilter_scanline(ftype, zdata, off + 1, row_bytes, prev, has_prev, bpp): -> ur
+        py >= ph ? adam7_pass_loop(zdata, off, pass_i + 1, w, h, ch, bpp, ct, bd, plte, num_plte, trns, trns_len, rgba): :
+        !is(ur, result.ok): ? ur :
+        adam7_px_loop(zdata, off + 1 + row_bytes, pass_i, r0, c0, dr, dc, pw, ph, row_bytes, py, ur.value, 0, w, h, ch, bpp, ct, bd, plte, num_plte, trns, trns_len, rgba):
+    }
+
+    def adam7_pass_loop(zdata, off, pass_i, w, h, ch, bpp, ct, bd, plte, num_plte, trns, trns_len, rgba) {
+        using iarray.get(pngx_const.adam7_r0:, pass_i): -> r0
+        using iarray.get(pngx_const.adam7_c0:, pass_i): -> c0
+        using iarray.get(pngx_const.adam7_dr:, pass_i): -> dr
+        using iarray.get(pngx_const.adam7_dc:, pass_i): -> dc
+        using w > c0 ? (w - c0 + dc - 1) / dc : 0 -> pw
+        using h > r0 ? (h - r0 + dr - 1) / dr : 0 -> ph
+        using (pw * ch * bd + 7) / 8 -> rb
+        pass_i >= 7 ? result.ok(iarray.to_bytes(rgba):) :
+        pw == 0 || ph == 0 ? adam7_pass_loop(zdata, off, pass_i + 1, w, h, ch, bpp, ct, bd, plte, num_plte, trns, trns_len, rgba): :
+        adam7_row_loop(zdata, off, pass_i, r0, c0, dr, dc, pw, ph, rb, 0, bytes.empty:, false, w, h, ch, bpp, ct, bd, plte, num_plte, trns, trns_len, rgba):
+    }
+
+    // Public API: decode W3C PNG bytes.
+    // Returns result.ok((width, height, bit_depth, color_type, interlace, chunks_list, rgba_bytes)) or result.err(msg).
+    def decode(bs) {
+        using bytes.len(bs): -> n
+        using parse_chunks_loop(bs, n, 8, 0, nil, nil, nil, bytes.empty:, 0, []): -> pr
+        using tuple.get(pr.value, 0): -> ihdr
+        using tuple.get(pr.value, 1): -> plte
+        using tuple.get(pr.value, 2): -> trns
+        using tuple.get(pr.value, 3): -> idat
+        using tuple.get(pr.value, 4): -> chunks
+        using tuple.get(ihdr, 0): -> w
+        using tuple.get(ihdr, 1): -> h
+        using tuple.get(ihdr, 2): -> bd
+        using tuple.get(ihdr, 3): -> ct
+        using tuple.get(ihdr, 4): -> interlace
+        using channels_of(ct): -> ch
+        using (ch * bd + 7) / 8 -> bpp
+        using (w * ch * bd + 7) / 8 -> row_bytes
+        using interlace == 0 ? h * (1 + row_bytes) : adam7_expected_len(0, w, h, ch, bd, 0): -> exp_zlen
+        using deflatex.decompress_zlib(idat, exp_zlen + 1): -> zr
+        using is_nil(plte): ? 0 : bytes.len(plte): / 3 -> num_plte
+        using is_nil(trns): ? 0 : bytes.len(trns): -> trns_len
+        using interlace == 0
+            ? decode_non_interlaced(zr.value, 0, h, w, row_bytes, bpp, ct, bd, plte, num_plte, trns, trns_len, bytes.empty:, false, bytes.empty:):
+            : adam7_pass_loop(zr.value, 0, 0, w, h, ch, bpp, ct, bd, plte, num_plte, trns, trns_len, iarray.make(w * h * 4, 0):): -> rr
+        n < 8 || !check_sig_loop(bs, pngx_const.signature:, 0): ? result.err("png: invalid PNG signature") :
+        !is(pr, result.ok): ? pr :
+        !is(zr, result.ok): ? zr :
+        bytes.len(zr.value): != exp_zlen ? result.err("png: decompressed IDAT size {bytes.len(zr.value):} != expected {exp_zlen}") :
+        !is(rr, result.ok): ? rr :
+        result.ok((w, h, bd, ct, interlace, chunks, rr.value))
+    }
+
+    // =========================================================================
+    // PART 5: LOSSLESS RGBA8 PNG ENCODER (ALL 5 FILTERS + SINGLE-PASS AUTO SAD)
+    // =========================================================================
+
+    def make_chunk(ctype_str, data) {
+        using bytes.from_str(ctype_str): -> tb
+        using bytes.concat(tb, data): -> body
+        bytes.concat(bytes.u32_be(bytes.len(data):):, body, bytes.u32_be(crcx.crc32(body):):):
+    }
+
+    // Zero-allocation single-pass SAD scorer for all 5 filters on RGBA8 scanline (`bpp = 4`).
+    def score_auto_loop(rgba, row_off, prev_off, has_prev, i, row_bytes, s0, s1, s2, s3, s4) {
+        using bytes.get(rgba, row_off + i): -> x
+        using i >= 4 ? bytes.get(rgba, row_off + i - 4): : 0 -> a
+        using has_prev ? bytes.get(rgba, prev_off + i): : 0 -> b
+        using has_prev && i >= 4 ? bytes.get(rgba, prev_off + i - 4): : 0 -> c
+        i >= row_bytes ? (
+            s0 <= s1 && s0 <= s2 && s0 <= s3 && s0 <= s4 ? 0 :
+            s1 <= s2 && s1 <= s3 && s1 <= s4 ? 1 :
+            s2 <= s3 && s2 <= s4 ? 2 :
+            s3 <= s4 ? 3 :
+            4
+        ) :
+        score_auto_loop(
+            rgba, row_off, prev_off, has_prev, i + 1, row_bytes,
+            s0 + abs_s8(x):,
+            s1 + abs_s8((x - a) & 0xFF):,
+            s2 + abs_s8((x - b) & 0xFF):,
+            s3 + abs_s8((x - ((a + b) >>> 1)) & 0xFF):,
+            s4 + abs_s8((x - paeth(a, b, c):) & 0xFF):
+        ):
+    }
+
+    def filter_sub_loop(rgba, row_off, i, row_bytes, out) {
+        using bytes.get(rgba, row_off + i): -> x
+        using i >= 4 ? bytes.get(rgba, row_off + i - 4): : 0 -> a
+        i >= row_bytes ? out :
+        filter_sub_loop(rgba, row_off, i + 1, row_bytes, bytes.push_byte(out, (x - a) & 0xFF):):
+    }
+
+    def filter_up_loop(rgba, row_off, prev_off, has_prev, i, row_bytes, out) {
+        using bytes.get(rgba, row_off + i): -> x
+        using has_prev ? bytes.get(rgba, prev_off + i): : 0 -> b
+        i >= row_bytes ? out :
+        filter_up_loop(rgba, row_off, prev_off, has_prev, i + 1, row_bytes, bytes.push_byte(out, (x - b) & 0xFF):):
+    }
+
+    def filter_avg_loop(rgba, row_off, prev_off, has_prev, i, row_bytes, out) {
+        using bytes.get(rgba, row_off + i): -> x
+        using i >= 4 ? bytes.get(rgba, row_off + i - 4): : 0 -> a
+        using has_prev ? bytes.get(rgba, prev_off + i): : 0 -> b
+        i >= row_bytes ? out :
+        filter_avg_loop(rgba, row_off, prev_off, has_prev, i + 1, row_bytes, bytes.push_byte(out, (x - ((a + b) >>> 1)) & 0xFF):):
+    }
+
+    def filter_paeth_loop(rgba, row_off, prev_off, has_prev, i, row_bytes, out) {
+        using bytes.get(rgba, row_off + i): -> x
+        using i >= 4 ? bytes.get(rgba, row_off + i - 4): : 0 -> a
+        using has_prev ? bytes.get(rgba, prev_off + i): : 0 -> b
+        using has_prev && i >= 4 ? bytes.get(rgba, prev_off + i - 4): : 0 -> c
+        i >= row_bytes ? out :
+        filter_paeth_loop(rgba, row_off, prev_off, has_prev, i + 1, row_bytes, bytes.push_byte(out, (x - paeth(a, b, c):) & 0xFF):):
+    }
+
+    def emit_filtered_row(ftype, rgba, row_off, prev_off, has_prev, row_bytes) {
+        using bytes.push_byte(bytes.empty:, ftype): -> hdr
+        ftype == 0 ? bytes.concat(hdr, bytes.slice(rgba, row_off, row_off + row_bytes):): :
+        ftype == 1 ? filter_sub_loop(rgba, row_off, 0, row_bytes, hdr): :
+        ftype == 2 ? (
+            !has_prev
+                ? bytes.concat(hdr, bytes.slice(rgba, row_off, row_off + row_bytes):):
+                : filter_up_loop(rgba, row_off, prev_off, true, 0, row_bytes, hdr):
+        ) :
+        ftype == 3 ? filter_avg_loop(rgba, row_off, prev_off, has_prev, 0, row_bytes, hdr): :
+        filter_paeth_loop(rgba, row_off, prev_off, has_prev, 0, row_bytes, hdr):
+    }
+
+    // filter_mode: 0=none, 1=sub, 2=up, 3=avg, 4=paeth, 5=auto
+    def filter_all_rows(rgba, y, h, row_bytes, filter_mode, acc) {
+        using y * row_bytes -> row_off
+        using row_off - row_bytes -> prev_off
+        using y > 0 -> has_prev
+        using filter_mode == 5
+            ? score_auto_loop(rgba, row_off, prev_off, has_prev, 0, row_bytes, 0, 0, 0, 0, 0):
+            : filter_mode -> ftype
+        y >= h ? acc :
+        filter_all_rows(
+            rgba, y + 1, h, row_bytes, filter_mode,
+            bytes.concat(acc, emit_filtered_row(ftype, rgba, row_off, prev_off, has_prev, row_bytes):):
+        ):
+    }
+
+    def encode_rgba_checked(w, h, rgba, filter_mode) {
+        using w * h * 4 -> expected_bytes
+        using w << 2 -> row_bytes
+        using bytes.concat(
+            bytes.u32_be(w):,
+            bytes.u32_be(h):,
+            bytes.from_list([8, 6, 0, 0, 0]):
+        ): -> ihdr_data
+        using filter_all_rows(rgba, 0, h, row_bytes, filter_mode, bytes.empty:): -> filtered
+        using deflatex.compress_zlib(filtered, 6): -> zdata
+        bytes.len(rgba): != expected_bytes ? result.err("png: RGBA byte count {bytes.len(rgba):} != {expected_bytes}") :
+        result.ok(bytes.concat(
+            pngx_const.signature:,
+            make_chunk("IHDR", ihdr_data):,
+            make_chunk("IDAT", zdata):,
+            make_chunk("IEND", bytes.empty:):
+        ):)
+    }
+
+    // Public API: encode RGBA8 pixels (W * H * 4 bytes) to a valid W3C PNG.
+    // filter_mode: 0=none, 1=sub, 2=up, 3=avg, 4=paeth, 5=auto.
+    def encode_rgba(w, h, rgba, filter_mode) {
+        w <= 0 || h <= 0 || w > 16777216 / h ? result.err("png: invalid dimensions ({w}x{h})") :
+        encode_rgba_checked(w, h, rgba, filter_mode):
+    }
+
+    // =========================================================================
+    // PART 6: PIXEL TRANSFORMS (flip-h, flip-v, grayscale, crop)
+    // =========================================================================
+
+    def flip_h_px(rgba, row_off, x, acc) {
+        using row_off + (x << 2) -> o
+        x < 0 ? acc :
+        flip_h_px(
+            rgba, row_off, x - 1,
+            bytes.push_byte(
+                bytes.push_byte(
+                    bytes.push_byte(
+                        bytes.push_byte(acc, bytes.get(rgba, o):):,
+                        bytes.get(rgba, o + 1):
+                    ):,
+                    bytes.get(rgba, o + 2):
+                ):,
+                bytes.get(rgba, o + 3):
+            ):
+        ):
+    }
+
+    def flip_h_rows(rgba, y, h, w, row_bytes, acc) {
+        y >= h ? acc :
+        flip_h_rows(rgba, y + 1, h, w, row_bytes, bytes.concat(acc, flip_h_px(rgba, y * row_bytes, w - 1, bytes.empty:):):):
+    }
+
+    def transform_flip_h(w, h, rgba) {
+        flip_h_rows(rgba, 0, h, w, w << 2, bytes.empty:):
+    }
+
+    def flip_v_rows(rgba, y, row_bytes, acc) {
+        y < 0 ? acc :
+        flip_v_rows(rgba, y - 1, row_bytes, bytes.concat(acc, bytes.slice(rgba, y * row_bytes, (y + 1) * row_bytes):):):
+    }
+
+    def transform_flip_v(w, h, rgba) {
+        flip_v_rows(rgba, h - 1, w << 2, bytes.empty:):
+    }
+
+    // Exact integer BT.601 luma: Y = (77*R + 150*G + 29*B + 128) >> 8 -> (Y, Y, Y, A)
+    def grayscale_loop(rgba, pos, n, acc) {
+        using bytes.get(rgba, pos): -> r
+        using bytes.get(rgba, pos + 1): -> g
+        using bytes.get(rgba, pos + 2): -> b
+        using bytes.get(rgba, pos + 3): -> a
+        using (77 * r + 150 * g + 29 * b + 128) >>> 8 -> y
+        pos >= n ? acc :
+        grayscale_loop(
+            rgba, pos + 4, n,
+            bytes.push_byte(bytes.push_byte(bytes.push_byte(bytes.push_byte(acc, y):, y):, y):, a):
+        ):
+    }
+
+    def transform_grayscale(w, h, rgba) {
+        grayscale_loop(rgba, 0, w * h * 4, bytes.empty:):
+    }
+
+    def crop_rows(rgba, ry, end_y, src_rb, x_off, cw_bytes, acc) {
+        using ry * src_rb + x_off -> s
+        ry >= end_y ? acc :
+        crop_rows(rgba, ry + 1, end_y, src_rb, x_off, cw_bytes, bytes.concat(acc, bytes.slice(rgba, s, s + cw_bytes):):):
+    }
+
+    def transform_crop(w, h, rgba, rx, ry, rw, rh) {
+        w <= 0 || h <= 0 || w > 16777216 / h
+            ? result.err("png: invalid dimensions ({w}x{h})")
+            : rx < 0 || ry < 0 || rx >= w || ry >= h || rw <= 0 || rh <= 0 || rw > w - rx || rh > h - ry
+                ? result.err("png: crop rect ({rx},{ry},{rw},{rh}) out of bounds for {w}x{h} image")
+                : result.ok(crop_rows(rgba, ry, ry + rh, w << 2, rx << 2, rw << 2, bytes.empty:):)
+    }
+}

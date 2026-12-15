@@ -1,0 +1,225 @@
+// WYPN #21: bincodec — RFC 4648 Base16/32/64 & Canonical Hexdump
+// 4-keyword Pure Soli + Dialogue I/O, O(1) RAM streaming.
+
+import "../lib/coreio.soli"
+import "../lib/binx.soli"
+
+def bincodec_app {
+    def alg_code(s) {
+        s == "hex" ? 1 :
+        s == "hex-lower" ? 2 :
+        s == "base32" ? 3 :
+        s == "base32hex" ? 4 :
+        s == "base64" ? 5 :
+        s == "base64url" ? 6 :
+        -1
+    }
+
+    def parse_encode_flags(args, i, n, alg, no_pad, file) {
+        using list.get(args, i): -> a
+        i >= n ? (
+            alg < 0 ? result.err("encode: missing required --alg") :
+            result.ok((1, alg, no_pad, false, 16, file))
+        ) :
+        a == "--alg" ? (
+            i + 1 >= n ? result.err("encode: --alg requires value") :
+            alg_code(list.get(args, i + 1):): < 0 ? result.err("encode: unknown --alg '{list.get(args, i + 1):}'") :
+            parse_encode_flags(args, i + 2, n, alg_code(list.get(args, i + 1):):, no_pad, file):
+        ) :
+        a == "--no-pad" ? parse_encode_flags(args, i + 1, n, alg, true, file): :
+        str.starts_with(a, "-"): && a != "-" ? result.err("encode: unknown flag '{a}'") :
+        !is_nil(file): ? result.err("encode: too many positional arguments") :
+        parse_encode_flags(args, i + 1, n, alg, no_pad, a):
+    }
+
+    def parse_decode_flags(args, i, n, alg, no_pad, ign_ws, file) {
+        using list.get(args, i): -> a
+        i >= n ? (
+            alg < 0 ? result.err("decode: missing required --alg") :
+            result.ok((2, alg, no_pad, ign_ws, 16, file))
+        ) :
+        a == "--alg" ? (
+            i + 1 >= n ? result.err("decode: --alg requires value") :
+            alg_code(list.get(args, i + 1):): < 0 ? result.err("decode: unknown --alg '{list.get(args, i + 1):}'") :
+            parse_decode_flags(args, i + 2, n, alg_code(list.get(args, i + 1):):, no_pad, ign_ws, file):
+        ) :
+        a == "--no-pad" ? parse_decode_flags(args, i + 1, n, alg, true, ign_ws, file): :
+        a == "--ignore-ws" ? parse_decode_flags(args, i + 1, n, alg, no_pad, true, file): :
+        str.starts_with(a, "-"): && a != "-" ? result.err("decode: unknown flag '{a}'") :
+        !is_nil(file): ? result.err("decode: too many positional arguments") :
+        parse_decode_flags(args, i + 1, n, alg, no_pad, ign_ws, a):
+    }
+
+    def parse_hexdump_flags(args, i, n, width, file) {
+        using list.get(args, i): -> a
+        i >= n ? result.ok((3, 0, false, false, width, file)) :
+        a == "--width" ? (
+            i + 1 >= n ? result.err("hexdump: --width requires integer value") :
+            coreio.parse_uint_ascii(list.get(args, i + 1):): < 1 || coreio.parse_uint_ascii(list.get(args, i + 1):): > 64
+                ? result.err("hexdump: --width must be integer in 1..64")
+                : parse_hexdump_flags(args, i + 2, n, coreio.parse_uint_ascii(list.get(args, i + 1):):, file):
+        ) :
+        str.starts_with(a, "-"): && a != "-" ? result.err("hexdump: unknown flag '{a}'") :
+        !is_nil(file): ? result.err("hexdump: too many positional arguments") :
+        parse_hexdump_flags(args, i + 1, n, width, a):
+    }
+
+    def parse_cli(args) {
+        using list.len(args): -> n
+        using list.get(args, 0): -> sub
+        n == 0 ? result.err("usage: bincodec <encode|decode|hexdump> [FLAGS] [FILE]") :
+        sub == "encode" ? parse_encode_flags(args, 1, n, -1, false, nil): :
+        sub == "decode" ? parse_decode_flags(args, 1, n, -1, false, false, nil): :
+        sub == "hexdump" ? parse_hexdump_flags(args, 1, n, 16, nil): :
+        result.err("unknown subcommand '{sub}'")
+    }
+
+    // --- Streaming encode ---
+    def enc_quantum(alg) {
+        alg == 1 || alg == 2 ? 1 :
+        alg == 3 || alg == 4 ? 5 :
+        3
+    }
+
+    def encode_piece(alg, no_pad, bs, is_final) {
+        alg == 1 ? binx.hex_encode_upper(bs): :
+        alg == 2 ? binx.hex_encode_lower(bs): :
+        alg == 3 ? binx.b32_encode_chunk(bs, false, no_pad, is_final): :
+        alg == 4 ? binx.b32_encode_chunk(bs, true, no_pad, is_final): :
+        alg == 5 ? binx.b64_encode_chunk(bs, false, no_pad, is_final): :
+        binx.b64_encode_chunk(bs, true, no_pad, is_final):
+    }
+
+    def stream_encode(fd, alg, no_pad, carry) {
+        def on_chunk(chunk) {
+            using bytes.is_empty(chunk): -> eof
+            using bytes.is_empty(carry): ? chunk : bytes.concat(carry, chunk): -> buf
+            using bytes.len(buf): -> bn
+            using enc_quantum(alg): -> q
+            using bn - (bn % q) -> take_n
+            using take_n == bn ? buf : bytes.slice(buf, 0, take_n): -> body
+            using take_n == bn ? bytes.empty: : bytes.slice(buf, take_n, bn): -> next_carry
+            eof ? (
+                bytes.is_empty(carry):
+                    ? host.close_if_open(fd, host.done()):
+                    : host.write_stdout(encode_piece(alg, no_pad, carry, true):, host.close_if_open(fd, host.done()):)
+            ) :
+            take_n == 0 ? stream_encode(fd, alg, no_pad, next_carry): :
+            host.write_stdout(encode_piece(alg, no_pad, body, false):, stream_encode(fd, alg, no_pad, next_carry):)
+        }
+        host.read_source(fd, 61440, on_chunk):
+    }
+
+    // --- Streaming decode ---
+    def dec_hold(alg, no_pad) {
+        alg == 1 || alg == 2 ? 2 :
+        alg == 3 || alg == 4 ? 8 :
+        4
+    }
+
+    def decode_piece(alg, no_pad, bs, is_final) {
+        alg == 1 || alg == 2 ? binx.hex_decode(bs, false): :
+        alg == 3 ? binx.b32_decode_chunk(bs, false, no_pad, is_final): :
+        alg == 4 ? binx.b32_decode_chunk(bs, true, no_pad, is_final): :
+        alg == 5 ? binx.b64_decode_chunk(bs, false, no_pad, is_final): :
+        binx.b64_decode_chunk(bs, true, no_pad, is_final):
+    }
+
+    def stream_decode(fd, alg, no_pad, ign_ws, carry) {
+        def on_chunk(raw) {
+            using bytes.is_empty(raw): -> eof
+            using ign_ws ? binx.strip_ws(raw): : raw -> chunk
+            using bytes.is_empty(carry): ? chunk : bytes.concat(carry, chunk): -> buf
+            using bytes.len(buf): -> bn
+            using dec_hold(alg, no_pad): -> q
+            // Keep at least `q` bytes in `carry` until EOF so padding can only appear at the true final quantum.
+            using bn > q ? ((bn - 1) / q) * q : 0 -> take_n
+            using take_n > 0 ? bytes.slice(buf, 0, take_n): : bytes.empty: -> body
+            using take_n > 0 ? bytes.slice(buf, take_n, bn): : buf -> next_carry
+            eof ? (
+                finish_decode(fd, alg, no_pad, carry):
+            ) :
+            take_n == 0 ? stream_decode(fd, alg, no_pad, ign_ws, next_carry): :
+            emit_decode_body(fd, alg, no_pad, ign_ws, body, next_carry):
+        }
+        host.read_source(fd, 65536, on_chunk):
+    }
+
+    def emit_decode_body(fd, alg, no_pad, ign_ws, body, next_carry) {
+        using decode_piece(alg, no_pad, body, false): -> res
+        !is(res, result.ok):
+            ? host.close_if_open(fd, host.fail(1, "bincodec: {res.error}\n"):):
+            : host.write_stdout(res.value, stream_decode(fd, alg, no_pad, ign_ws, next_carry):)
+    }
+
+    def finish_decode(fd, alg, no_pad, carry) {
+        using decode_piece(alg, no_pad, carry, true): -> res
+        !is(res, result.ok):
+            ? host.close_if_open(fd, host.fail(1, "bincodec: {res.error}\n"):):
+            : (bytes.is_empty(res.value):
+                ? host.close_if_open(fd, host.done()):
+                : host.write_stdout(res.value, host.close_if_open(fd, host.done()):))
+    }
+
+    // --- Streaming hexdump ---
+    def hexdump_lines_loop(buf, pos, limit, width, off, acc) {
+        pos >= limit ? (acc, off) :
+        hexdump_lines_loop(
+            buf, pos + width, limit, width, off + width,
+            bytes.concat(acc, binx.hexdump_line(off, bytes.slice(buf, pos, pos + width):, width):):
+        ):
+    }
+
+    def stream_hexdump(fd, width, off, carry) {
+        def on_chunk(chunk) {
+            using bytes.is_empty(chunk): -> eof
+            using bytes.is_empty(carry): ? chunk : bytes.concat(carry, chunk): -> buf
+            using bytes.len(buf): -> bn
+            using bn - (bn % width) -> full
+            using hexdump_lines_loop(buf, 0, full, width, off, bytes.empty:): -> lr
+            using full == bn ? bytes.empty: : bytes.slice(buf, full, bn): -> next_carry
+            eof ? (
+                bytes.is_empty(carry):
+                    ? host.close_if_open(fd, host.done()):
+                    : host.write_stdout(binx.hexdump_line(off, carry, width):, host.close_if_open(fd, host.done()):)
+            ) :
+            full == 0 ? stream_hexdump(fd, width, off, next_carry): :
+            host.write_stdout(tuple.first(lr):, stream_hexdump(fd, width, tuple.second(lr):, next_carry):)
+        }
+        host.read_source(fd, 32768, on_chunk):
+    }
+
+    def run_with_fd(cmd, fd) {
+        using tuple.get(cmd, 0): -> mode
+        using tuple.get(cmd, 1): -> alg
+        using tuple.get(cmd, 2): -> no_pad
+        using tuple.get(cmd, 3): -> ign_ws
+        using tuple.get(cmd, 4): -> width
+        mode == 1 ? stream_encode(fd, alg, no_pad, bytes.empty:): :
+        mode == 2 ? stream_decode(fd, alg, no_pad, ign_ws, bytes.empty:): :
+        stream_hexdump(fd, width, 0, bytes.empty:):
+    }
+
+    def run_cmd(cmd) {
+        using tuple.get(cmd, 5): -> file
+        def on_open(res) {
+            !is(res, result.ok):
+                ? host.fail(1, "bincodec: cannot open '{file}': {res.error}\n"):
+                : run_with_fd(cmd, res.value):
+        }
+        is_nil(file): || file == "-" ? run_with_fd(cmd, nil): :
+        host.open_read(file, on_open)
+    }
+
+    def main {
+        def on_args(args) {
+            using parse_cli(args): -> parsed
+            !is(parsed, result.ok):
+                ? host.fail(2, "bincodec: {parsed.error}\n"):
+                : run_cmd(parsed.value):
+        }
+        host.args(on_args)
+    }
+}
+
+entry bincodec_app.main:

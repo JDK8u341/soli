@@ -1,0 +1,517 @@
+// bitpackx — Pure Wasm 1.0 LEB128/ZigZag varints, LSB/MSB bit-packer, RFC 1951 canonical codes,
+// and 15-bit length-limited HUF1 Huffman codec (#26). 100% 4-keyword Pure Soli + VM.
+
+import "./binx.soli"
+
+def bitpackx {
+    // --- Varint (ULEB32/SLEB32/ULEB64/SLEB64/ZIGZAG32/ZIGZAG64) ---
+    // Mode codes: 1=uleb32, 2=sleb32, 3=uleb64, 4=sleb64, 5=zigzag32, 6=zigzag64
+
+    def parse_signed_i64(s) {
+        using bytes.from_str(s): -> bs
+        using bytes.len(bs): -> n
+        using bytes.get(bs, 0): == 0x2D -> is_neg
+        using is_neg ? str.slice(s, 1, n): : s -> mag_s
+        using bits.parse_u64(mag_s, 10): -> ur
+        n == 0 ? result.err("empty integer") :
+        is_neg && n == 1 ? result.err("bare '-' is not an integer") :
+        !is_neg && bytes.get(bs, 0): == 0x2B ? result.err("leading '+' not allowed") :
+        !is(ur, result.ok): ? result.err("invalid integer '{s}'") :
+        is_neg ? (
+            mag_s == "9223372036854775808" ? result.ok(1 << 63) :
+            bits.u64_lt(ur.value, 1 << 63): ? result.ok(-ur.value) :
+            result.err("signed 64-bit underflow '{s}'")
+        ) :
+        bits.u64_lt(ur.value, 1 << 63): ? result.ok(ur.value) :
+        result.err("signed 64-bit overflow '{s}'")
+    }
+
+    def uleb_enc_loop(u, acc) {
+        using u & 0x7F -> lo
+        using u >>> 7 -> rest
+        rest == 0 ? bytes.push_byte(acc, lo): :
+        uleb_enc_loop(rest, bytes.push_byte(acc, lo | 0x80):):
+    }
+
+    def sleb_enc_loop(v, acc) {
+        using v & 0x7F -> lo
+        using v >> 7 -> rest
+        (rest == 0 && (lo & 0x40) == 0) || (rest == -1 && (lo & 0x40) != 0)
+            ? bytes.push_byte(acc, lo):
+            : sleb_enc_loop(rest, bytes.push_byte(acc, lo | 0x80):):
+    }
+
+    def zigzag_u64(n) {
+        n >= 0 ? (n << 1) : ((-(n + 1)) << 1) | 1
+    }
+
+    def unzigzag_i64(u) {
+        (u & 1) == 0 ? (u >>> 1) : -(u >>> 1) - 1
+    }
+
+    def encode_varint_token(mode, tok) {
+        using bits.parse_u64(tok, 10): -> ur
+        using parse_signed_i64(tok): -> sr
+        mode == 1 ? (
+            !is(ur, result.ok): || !bits.u64_lte(ur.value, 4294967295): ? result.err("uleb32 out of range: '{tok}'") :
+            result.ok(uleb_enc_loop(ur.value, bytes.empty:):)
+        ) :
+        mode == 3 ? (
+            !is(ur, result.ok): ? result.err("uleb64 out of range: '{tok}'") :
+            result.ok(uleb_enc_loop(ur.value, bytes.empty:):)
+        ) :
+        mode == 2 ? (
+            !is(sr, result.ok): || sr.value < -2147483648 || sr.value > 2147483647 ? result.err("sleb32 out of range: '{tok}'") :
+            result.ok(sleb_enc_loop(sr.value, bytes.empty:):)
+        ) :
+        mode == 4 ? (
+            !is(sr, result.ok): ? result.err("sleb64 out of range: '{tok}'") :
+            result.ok(sleb_enc_loop(sr.value, bytes.empty:):)
+        ) :
+        mode == 5 ? (
+            !is(sr, result.ok): || sr.value < -2147483648 || sr.value > 2147483647 ? result.err("zigzag32 out of range: '{tok}'") :
+            result.ok(uleb_enc_loop(zigzag_u64(sr.value): & 0xFFFFFFFF, bytes.empty:):)
+        ) :
+        // mode == 6: zigzag64
+        !is(sr, result.ok): ? result.err("zigzag64 out of range: '{tok}'") :
+        result.ok(uleb_enc_loop(zigzag_u64(sr.value):, bytes.empty:):)
+    }
+
+    // Strict Wasm 1.0 §5.2.2 single varint decode starting at `pos` in `bs[0..n)`.
+    // Returns result.ok((formatted_str, next_pos)) or result.err(msg).
+    def dec_uleb32_loop(bs, pos, n, shift, acc) {
+        using bytes.get(bs, pos): -> b
+        using acc | ((b & 0x7F) << shift) -> acc2
+        pos >= n ? result.err("truncated uleb32 varint") :
+        shift == 28 ? (
+            (b & 0x80) != 0 || b >= 0x10 ? result.err("uleb32 overflow (>32 bits)") :
+            result.ok((acc2 & 0xFFFFFFFF, pos + 1))
+        ) :
+        (b & 0x80) == 0 ? result.ok((acc2 & 0xFFFFFFFF, pos + 1)) :
+        dec_uleb32_loop(bs, pos + 1, n, shift + 7, acc2):
+    }
+
+    def dec_sleb32_loop(bs, pos, n, shift, acc) {
+        using bytes.get(bs, pos): -> b
+        using acc | ((b & 0x7F) << shift) -> acc2
+        using shift + 7 -> nsh
+        using nsh < 32 && (b & 0x40) != 0 ? (acc2 | (~0 << nsh)) : acc2 -> fin32
+        // Sign-extend bit 31 to 64-bit Int
+        using (fin32 << 32) >> 32 -> signed_val
+        pos >= n ? result.err("truncated sleb32 varint") :
+        shift == 28 ? (
+            (b & 0x80) != 0 ? result.err("sleb32 too many bytes (>5)") :
+            (b <= 0x07 || (b >= 0x78 && b <= 0x7F))
+                ? result.ok((((acc2 & 0xFFFFFFFF) << 32) >> 32, pos + 1))
+                : result.err("sleb32 5th byte out of valid sign-extension range")
+        ) :
+        (b & 0x80) == 0 ? result.ok((signed_val, pos + 1)) :
+        dec_sleb32_loop(bs, pos + 1, n, nsh, acc2):
+    }
+
+    def dec_uleb64_loop(bs, pos, n, shift, acc) {
+        using bytes.get(bs, pos): -> b
+        using acc | ((b & 0x7F) << shift) -> acc2
+        pos >= n ? result.err("truncated uleb64 varint") :
+        shift == 63 ? (
+            (b & 0x80) != 0 || b > 0x01 ? result.err("uleb64 overflow (>64 bits)") :
+            result.ok((acc2, pos + 1))
+        ) :
+        (b & 0x80) == 0 ? result.ok((acc2, pos + 1)) :
+        dec_uleb64_loop(bs, pos + 1, n, shift + 7, acc2):
+    }
+
+    def dec_sleb64_loop(bs, pos, n, shift, acc) {
+        using bytes.get(bs, pos): -> b
+        using acc | ((b & 0x7F) << shift) -> acc2
+        using shift + 7 -> nsh
+        using nsh < 64 && (b & 0x40) != 0 ? (acc2 | (~0 << nsh)) : acc2 -> signed_val
+        pos >= n ? result.err("truncated sleb64 varint") :
+        shift == 63 ? (
+            (b & 0x80) != 0 ? result.err("sleb64 too many bytes (>10)") :
+            b == 0x00 || b == 0x7F ? result.ok((acc2, pos + 1)) :
+            result.err("sleb64 10th byte must be 0x00 or 0x7F")
+        ) :
+        (b & 0x80) == 0 ? result.ok((signed_val, pos + 1)) :
+        dec_sleb64_loop(bs, pos + 1, n, nsh, acc2):
+    }
+
+    def decode_one_varint(mode, bs, pos, n) {
+        mode == 1 ? (
+            wrap_u64_str(dec_uleb32_loop(bs, pos, n, 0, 0):):
+        ) :
+        mode == 2 ? (
+            wrap_i64_str(dec_sleb32_loop(bs, pos, n, 0, 0):):
+        ) :
+        mode == 3 ? (
+            wrap_u64_str(dec_uleb64_loop(bs, pos, n, 0, 0):):
+        ) :
+        mode == 4 ? (
+            wrap_i64_str(dec_sleb64_loop(bs, pos, n, 0, 0):):
+        ) :
+        mode == 5 ? (
+            wrap_zz32_str(dec_uleb32_loop(bs, pos, n, 0, 0):):
+        ) :
+        wrap_zz64_str(dec_uleb64_loop(bs, pos, n, 0, 0):):
+    }
+
+    def wrap_u64_str(r) {
+        !is(r, result.ok): ? r :
+        result.ok((bits.u64_to_str(tuple.first(r.value):):, tuple.second(r.value):))
+    }
+
+    def wrap_i64_str(r) {
+        !is(r, result.ok): ? r :
+        result.ok((to_str(tuple.first(r.value):):, tuple.second(r.value):))
+    }
+
+    def wrap_zz32_str(r) {
+        !is(r, result.ok): ? r :
+        result.ok((to_str(unzigzag_i64(tuple.first(r.value):):):, tuple.second(r.value):))
+    }
+
+    def wrap_zz64_str(r) {
+        !is(r, result.ok): ? r :
+        result.ok((to_str(unzigzag_i64(tuple.first(r.value):):):, tuple.second(r.value):))
+    }
+
+    // --- Bitpack LSB / MSB ---
+    def pack_lsb_drain(buf, nbits, out) {
+        nbits < 8 ? (buf, nbits, out) :
+        pack_lsb_drain(buf >>> 8, nbits - 8, bytes.push_byte(out, buf & 255):):
+    }
+
+    def pack_lsb_loop(pairs, i, n, buf, nbits, out) {
+        using list.get(pairs, i): -> p
+        using tuple.first(p): -> w
+        using tuple.second(p): -> v
+        using pack_lsb_drain(buf | (v << nbits), nbits + w, out): -> dr
+        i >= n ? (nbits > 0 ? bytes.push_byte(out, buf & 255): : out) :
+        pack_lsb_loop(pairs, i + 1, n, tuple.get(dr, 0):, tuple.get(dr, 1):, tuple.get(dr, 2):):
+    }
+
+    def pack_msb_drain(buf, nbits, out) {
+        nbits < 8 ? (buf, nbits, out) :
+        pack_msb_drain(buf & ((1 << (nbits - 8)) - 1), nbits - 8, bytes.push_byte(out, (buf >>> (nbits - 8)) & 255):):
+    }
+
+    def pack_msb_loop(pairs, i, n, buf, nbits, out) {
+        using list.get(pairs, i): -> p
+        using tuple.first(p): -> w
+        using tuple.second(p): -> v
+        using pack_msb_drain((buf << w) | v, nbits + w, out): -> dr
+        i >= n ? (nbits > 0 ? bytes.push_byte(out, (buf << (8 - nbits)) & 255): : out) :
+        pack_msb_loop(pairs, i + 1, n, tuple.get(dr, 0):, tuple.get(dr, 1):, tuple.get(dr, 2):):
+    }
+
+    def unpack_lsb_refill(bs, pos, n, buf, nbits, need) {
+        nbits >= need ? result.ok((pos, buf, nbits)) :
+        pos >= n ? result.err("bitpack unpack: insufficient bits before EOF") :
+        unpack_lsb_refill(bs, pos + 1, n, buf | (bytes.get(bs, pos): << nbits), nbits + 8, need):
+    }
+
+    def unpack_lsb_loop(bs, n, widths, i, wn, pos, buf, nbits, acc) {
+        using list.get(widths, i): -> w
+        using unpack_lsb_refill(bs, pos, n, buf, nbits, w): -> rr
+        using tuple.get(rr.value, 0): -> p1
+        using tuple.get(rr.value, 1): -> b1
+        using tuple.get(rr.value, 2): -> nb1
+        using b1 & ((1 << w) - 1) -> val
+        i >= wn ? result.ok(acc) :
+        !is(rr, result.ok): ? rr :
+        unpack_lsb_loop(bs, n, widths, i + 1, wn, p1, b1 >>> w, nb1 - w, bytes.concat(acc, "{w}:{val}\n"):):
+    }
+
+    def unpack_msb_refill(bs, pos, n, buf, nbits, need) {
+        nbits >= need ? result.ok((pos, buf, nbits)) :
+        pos >= n ? result.err("bitpack unpack: insufficient bits before EOF") :
+        unpack_msb_refill(bs, pos + 1, n, (buf << 8) | bytes.get(bs, pos):, nbits + 8, need):
+    }
+
+    def unpack_msb_loop(bs, n, widths, i, wn, pos, buf, nbits, acc) {
+        using list.get(widths, i): -> w
+        using unpack_msb_refill(bs, pos, n, buf, nbits, w): -> rr
+        using tuple.get(rr.value, 0): -> p1
+        using tuple.get(rr.value, 1): -> b1
+        using tuple.get(rr.value, 2): -> nb1
+        using (b1 >>> (nb1 - w)) & ((1 << w) - 1) -> val
+        using nb1 - w -> rem_b
+        i >= wn ? result.ok(acc) :
+        !is(rr, result.ok): ? rr :
+        unpack_msb_loop(bs, n, widths, i + 1, wn, p1, rem_b == 0 ? 0 : b1 & ((1 << rem_b) - 1), rem_b, bytes.concat(acc, "{w}:{val}\n"):):
+    }
+
+    // --- RFC 1951 §3.2.2 Canonical Huffman Code Assignment ---
+    def count_bl_loop(lens, i, n, max_b, bl) {
+        using iarray.get(lens, i): -> l
+        i >= n ? result.ok(bl) :
+        l < 0 || l > max_b ? result.err("bit length {l} out of range 0..{max_b}") :
+        l == 0 ? count_bl_loop(lens, i + 1, n, max_b, bl): :
+        count_bl_loop(lens, i + 1, n, max_b, iarray.set(bl, l, iarray.get(bl, l): + 1):):
+    }
+
+    def kraft_sum_loop(bl, b, max_b, acc) {
+        b > max_b ? acc :
+        kraft_sum_loop(bl, b + 1, max_b, acc + (iarray.get(bl, b): << (max_b - b))):
+    }
+
+    def next_code_loop(bl, b, max_b, code, nc) {
+        using (code + iarray.get(bl, b - 1):) << 1 -> c2
+        b > max_b ? nc :
+        next_code_loop(bl, b + 1, max_b, c2, iarray.set(nc, b, c2):):
+    }
+
+    def assign_codes_loop(lens, i, n, nc, codes) {
+        using iarray.get(lens, i): -> l
+        using iarray.get(nc, l): -> c
+        i >= n ? codes :
+        l == 0 ? assign_codes_loop(lens, i + 1, n, nc, codes): :
+        assign_codes_loop(lens, i + 1, n, iarray.set(nc, l, c + 1):, iarray.set(codes, i, c):):
+    }
+
+    // Returns result.ok(codes_iarray) or result.err(msg) if invalid/over-subscribed.
+    def canonical_assign(lens, max_b) {
+        using iarray.len(lens): -> n
+        using count_bl_loop(lens, 0, n, max_b, iarray.make(max_b + 1, 0):): -> bl_r
+        using kraft_sum_loop(bl_r.value, 1, max_b, 0): -> ksum
+        using next_code_loop(bl_r.value, 1, max_b, 0, iarray.make(max_b + 1, 0):): -> nc
+        !is(bl_r, result.ok): ? bl_r :
+        ksum > (1 << max_b) ? result.err("over-subscribed Huffman code lengths (Kraft sum {ksum} > {1 << max_b})") :
+        result.ok(assign_codes_loop(lens, 0, n, nc, iarray.make(n, 0):):)
+    }
+
+    def format_bin_bits(code, b, acc) {
+        b <= 0 ? acc :
+        format_bin_bits(code, b - 1, bytes.push_byte(acc, ((code >>> (b - 1)) & 1) == 1 ? 0x31 : 0x30):):
+    }
+
+    def format_canonical_table(lens, codes, i, n, acc) {
+        using iarray.get(lens, i): -> l
+        using iarray.get(codes, i): -> c
+        i >= n ? acc :
+        l == 0 ? format_canonical_table(lens, codes, i + 1, n, acc): :
+        format_canonical_table(lens, codes, i + 1, n, bytes.concat(acc, "{i}\t{l}\t", format_bin_bits(c, l, bytes.empty:):, "\n"):):
+    }
+
+    // --- 15-bit Length-Limited Huffman Builder (Binary Min-Heap + Kraft Clamping) ---
+    // Heap stored as parallel IArrays: h_key[i] = (freq << 16) | node_id, size = h_len
+    def heap_sift_up(hk, i) {
+        using (i - 1) >>> 1 -> p
+        using iarray.get(hk, i): -> vi
+        using iarray.get(hk, p): -> vp
+        i == 0 || vi >= vp ? hk :
+        heap_sift_up(iarray.set(iarray.set(hk, i, vp):, p, vi):, p):
+    }
+
+    def heap_push(hk, hlen, key) {
+        (heap_sift_up(iarray.set(hk, hlen, key):, hlen):, hlen + 1)
+    }
+
+    def heap_sift_down(hk, hlen, i) {
+        using (i << 1) + 1 -> l
+        using l + 1 -> r
+        using l < hlen && iarray.get(hk, l): < iarray.get(hk, i): ? l : i -> s1
+        using r < hlen && iarray.get(hk, r): < iarray.get(hk, s1): ? r : s1 -> sm
+        using iarray.get(hk, i): -> vi
+        using iarray.get(hk, sm): -> vs
+        sm == i ? hk :
+        heap_sift_down(iarray.set(iarray.set(hk, i, vs):, sm, vi):, hlen, sm):
+    }
+
+    def heap_pop(hk, hlen) {
+        using iarray.get(hk, 0): -> top
+        using hlen - 1 -> nlen
+        nlen == 0 ? (top, hk, 0) :
+        (top, heap_sift_down(iarray.set(hk, 0, iarray.get(hk, nlen):):, nlen, 0):, nlen)
+    }
+
+    def fill_freq_loop(bs, i, n, freq) {
+        using bytes.get(bs, i): -> b
+        i >= n ? freq :
+        fill_freq_loop(bs, i + 1, n, iarray.set(freq, b, iarray.get(freq, b): + 1):):
+    }
+
+    def init_heap_loop(freq, i, n, hk, hlen, active_cnt, last_sym) {
+        using iarray.get(freq, i): -> f
+        using heap_push(hk, hlen, (f << 16) | i): -> pr
+        i >= n ? (hk, hlen, active_cnt, last_sym) :
+        f == 0 ? init_heap_loop(freq, i + 1, n, hk, hlen, active_cnt, last_sym): :
+        init_heap_loop(freq, i + 1, n, tuple.first(pr):, tuple.second(pr):, active_cnt + 1, i):
+    }
+
+    // Build Huffman tree using parent[node_id] array; returns (parent_arr, root_id)
+    def build_tree_loop(hk, hlen, next_id, parent) {
+        using heap_pop(hk, hlen): -> p1
+        using tuple.get(p1, 0): -> k1
+        using heap_pop(tuple.get(p1, 1):, tuple.get(p1, 2):): -> p2
+        using tuple.get(p2, 0): -> k2
+        using (k1 >>> 16) + (k2 >>> 16) -> fsum
+        using heap_push(tuple.get(p2, 1):, tuple.get(p2, 2):, (fsum << 16) | next_id): -> pushed
+        using iarray.set(iarray.set(parent, k1 & 0xFFFF, next_id):, k2 & 0xFFFF, next_id): -> par2
+        hlen <= 1 ? (parent, iarray.get(hk, 0): & 0xFFFF) :
+        build_tree_loop(tuple.first(pushed):, tuple.second(pushed):, next_id + 1, par2):
+    }
+
+    def node_depth(parent, cur, root, d) {
+        cur == root ? d : node_depth(parent, iarray.get(parent, cur):, root, d + 1):
+    }
+
+    def compute_clamped_lens(freq, parent, root, i, n, max_b, lens, kraft) {
+        using iarray.get(freq, i): -> f
+        using node_depth(parent, i, root, 0): -> d0
+        using d0 > max_b ? max_b : d0 -> d
+        i >= n ? (lens, kraft) :
+        f == 0 ? compute_clamped_lens(freq, parent, root, i + 1, n, max_b, lens, kraft): :
+        compute_clamped_lens(freq, parent, root, i + 1, n, max_b, iarray.set(lens, i, d):, kraft + (1 << (max_b - d))):
+    }
+
+    // Find active symbol with largest length < max_b (tie-break: lowest freq) to lengthen by 1.
+    def find_lengthen_cand(lens, freq, i, n, max_b, best_s, best_l, best_f) {
+        using iarray.get(lens, i): -> l
+        using iarray.get(freq, i): -> f
+        using l > 0 && l < max_b && (best_s < 0 || l > best_l || (l == best_l && f < best_f)) -> better
+        i >= n ? best_s :
+        better ? find_lengthen_cand(lens, freq, i + 1, n, max_b, i, l, f): :
+        find_lengthen_cand(lens, freq, i + 1, n, max_b, best_s, best_l, best_f):
+    }
+
+    def fix_kraft_overflow(lens, freq, n, max_b, kraft) {
+        using find_lengthen_cand(lens, freq, 0, n, max_b, -1, 0, 0): -> s
+        using iarray.get(lens, s): -> l
+        kraft <= (1 << max_b) || s < 0 ? (lens, kraft) :
+        fix_kraft_overflow(iarray.set(lens, s, l + 1):, freq, n, max_b, kraft - (1 << (max_b - (l + 1)))):
+    }
+
+    // Tighten under-subscribed Kraft budget (optional optimality pass: shorten highest-freq symbol that fits).
+    def find_shorten_cand(lens, freq, i, n, max_b, slack, best_s, best_f) {
+        using iarray.get(lens, i): -> l
+        using iarray.get(freq, i): -> f
+        using l > 1 && (1 << (max_b - l)) <= slack && (best_s < 0 || f > best_f) -> better
+        i >= n ? best_s :
+        better ? find_shorten_cand(lens, freq, i + 1, n, max_b, slack, i, f): :
+        find_shorten_cand(lens, freq, i + 1, n, max_b, slack, best_s, best_f):
+    }
+
+    def tighten_kraft(lens, freq, n, max_b, kraft) {
+        using (1 << max_b) - kraft -> slack
+        using find_shorten_cand(lens, freq, 0, n, max_b, slack, -1, 0): -> s
+        using iarray.get(lens, s): -> l
+        slack <= 0 || s < 0 ? lens :
+        tighten_kraft(iarray.set(lens, s, l - 1):, freq, n, max_b, kraft + (1 << (max_b - l))):
+    }
+
+    // Build length-limited canonical code lengths `lens[0..n-1]` (all in `0..max_b`) from `freq[0..n-1]`.
+    def build_limited_lengths(freq, n, max_b) {
+        using init_heap_loop(freq, 0, n, iarray.make(n * 2, 0):, 0, 0, -1): -> ih
+        using tuple.get(ih, 0): -> hk
+        using tuple.get(ih, 1): -> hlen
+        using tuple.get(ih, 2): -> active
+        using tuple.get(ih, 3): -> last_sym
+        using build_tree_loop(hk, hlen, n, iarray.make(n * 2, -1):): -> tr
+        using compute_clamped_lens(freq, tuple.first(tr):, tuple.second(tr):, 0, n, max_b, iarray.make(n, 0):, 0): -> cl
+        using fix_kraft_overflow(tuple.first(cl):, freq, n, max_b, tuple.second(cl):): -> fx
+        active == 0 ? iarray.make(n, 0): :
+        active == 1 ? iarray.set(iarray.make(n, 0):, last_sym, 1): :
+        tighten_kraft(tuple.first(fx):, freq, n, max_b, tuple.second(fx):):
+    }
+
+    // --- HUF1 Encoder & Fast 15-bit LUT Decoder ---
+    def huf1_enc_drain(buf, nbits, out) {
+        nbits < 8 ? (buf, nbits, out) :
+        huf1_enc_drain(buf & ((1 << (nbits - 8)) - 1), nbits - 8, bytes.push_byte(out, (buf >>> (nbits - 8)) & 255):):
+    }
+
+    def huf1_enc_loop(src, i, n, lens, codes, buf, nbits, out) {
+        using bytes.get(src, i): -> sym
+        using iarray.get(lens, sym): -> l
+        using iarray.get(codes, sym): -> c
+        using huf1_enc_drain((buf << l) | c, nbits + l, out): -> dr
+        i >= n ? (
+            nbits > 0
+                ? bytes.push_byte(out, (buf << (8 - nbits)) & 255):
+                : out
+        ) :
+        huf1_enc_loop(src, i + 1, n, lens, codes, tuple.get(dr, 0):, tuple.get(dr, 1):, tuple.get(dr, 2):):
+    }
+
+    def huf1_encode(src) {
+        using bytes.len(src): -> n
+        using fill_freq_loop(src, 0, n, iarray.make(256, 0):): -> freq
+        using build_limited_lengths(freq, 256, 15): -> lens
+        using canonical_assign(lens, 15):.value -> codes
+        using huf1_enc_loop(src, 0, n, lens, codes, 0, 0, bytes.empty:): -> payload
+        n == 0 ? bytes.concat("HUF1", bytes.u64_le(0):): :
+        bytes.concat("HUF1", bytes.u64_le(n):, iarray.to_bytes(lens, 0, 256):, payload):
+    }
+
+    // Build 32768-entry MSB 15-bit decode LUT: ent = (sym << 5) | len, or -1 if unassigned.
+    def fill_lut_range(lut, idx, end, ent) {
+        idx >= end ? lut :
+        fill_lut_range(iarray.set(lut, idx, ent):, idx + 1, end, ent):
+    }
+
+    def build_msb15_lut(lens, codes, sym, lut) {
+        using iarray.get(lens, sym): -> l
+        using iarray.get(codes, sym): -> c
+        using 15 - l -> sh
+        using c << sh -> start
+        using start + (1 << sh) -> end
+        sym >= 256 ? lut :
+        l == 0 ? build_msb15_lut(lens, codes, sym + 1, lut): :
+        build_msb15_lut(lens, codes, sym + 1, fill_lut_range(lut, start, end, (sym << 5) | l):):
+    }
+
+    def huf1_refill(bs, pos, n, buf, nbits) {
+        nbits >= 15 || pos >= n ? (pos, buf, nbits) :
+        huf1_refill(bs, pos + 1, n, (buf << 8) | bytes.get(bs, pos):, nbits + 8):
+    }
+
+    def huf1_dec_loop(bs, n, pos, buf, nbits, lut, out, o, orig_len) {
+        using huf1_refill(bs, pos, n, buf, nbits): -> rf
+        using tuple.get(rf, 0): -> p1
+        using tuple.get(rf, 1): -> b1
+        using tuple.get(rf, 2): -> nb1
+        using nb1 >= 15 ? (b1 >>> (nb1 - 15)) & 0x7FFF : (b1 << (15 - nb1)) & 0x7FFF -> peek15
+        using iarray.get(lut, peek15): -> ent
+        using ent & 31 -> clen
+        using ent >>> 5 -> sym
+        using nb1 - clen -> nb2
+        o >= orig_len ? (
+            // Reject excess trailing unread bytes or non-zero padding bits!
+            pos != n ? result.err("HUF1: unexpected trailing bytes after encoded stream") :
+            nbits >= 8 ? result.err("HUF1: excess trailing bytes in bitstream") :
+            buf != 0 ? result.err("HUF1: non-zero trailing padding bits") :
+            result.ok(out)
+        ) :
+        nb1 == 0 ? result.err("HUF1: truncated bitstream") :
+        ent < 0 || clen > nb1 ? result.err("HUF1: invalid or truncated Huffman code") :
+        huf1_dec_loop(
+            bs, n, p1, nb2 == 0 ? 0 : b1 & ((1 << nb2) - 1), nb2,
+            lut, bytes.push_byte(out, sym):, o + 1, orig_len
+        ):
+    }
+
+    def count_active_lens(lens, i, acc) {
+        i >= 256 ? acc :
+        count_active_lens(lens, i + 1, iarray.get(lens, i): > 0 ? acc + 1 : acc):
+    }
+
+    def huf1_decode(bs) {
+        using bytes.len(bs): -> n
+        using bytes.get_u64_le(bs, 4): -> orig_len
+        using iarray.from_bytes(bytes.slice(bs, 12, 268):): -> lens
+        using canonical_assign(lens, 15): -> cr
+        using build_msb15_lut(lens, cr.value, 0, iarray.make(32768, -1):): -> lut
+        n < 12 ? result.err("HUF1: input shorter than 12-byte header") :
+        !bytes.starts_with_at(bs, 0, "HUF1"): ? result.err("HUF1: invalid magic header") :
+        orig_len == 0 ? (
+            n != 12 ? result.err("HUF1: trailing bytes after empty payload") :
+            result.ok(bytes.empty:)
+        ) :
+        n < 268 ? result.err("HUF1: input shorter than 268-byte table header") :
+        !is(cr, result.ok): ? cr :
+        count_active_lens(lens, 0, 0): == 0 ? result.err("HUF1: zero active symbols in header") :
+        orig_len < 0 || orig_len > 268435456 ? result.err("HUF1: unreasonable orig_len") :
+        huf1_dec_loop(bs, n, 268, 0, 0, lut, bytes.empty:, 0, orig_len):
+    }
+}

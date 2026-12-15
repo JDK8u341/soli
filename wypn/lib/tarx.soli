@@ -1,0 +1,269 @@
+// tarx — Pure POSIX.1-1988 USTAR header codec, checksum & Zip-Slip path-jail verifier (#25).
+
+def tarx {
+    def zero_block { bytes.repeat(0, 512): }
+    def eof_blocks { bytes.repeat(0, 1024): }
+
+    def is_zero_block_loop(bs, off, i) {
+        i >= 512 ? true :
+        bytes.get(bs, off + i): != 0 ? false :
+        is_zero_block_loop(bs, off, i + 1):
+    }
+
+    def is_zero_block(bs, off) {
+        is_zero_block_loop(bs, off, 0):
+    }
+
+    // Strict octal field parser: skips leading spaces/NULs, parses >=1 octal digit '0'..'7',
+    // then allows ONLY trailing spaces/NULs. Empty/all-NUL field returns 0 if allow_empty else err.
+    def skip_lead_ws_nul(bs, i, end) {
+        using bytes.get(bs, i): -> b
+        i >= end ? end :
+        b == 0x20 || b == 0x00 ? skip_lead_ws_nul(bs, i + 1, end): : i
+    }
+
+    def check_trail_ws_nul(bs, i, end) {
+        using bytes.get(bs, i): -> b
+        i >= end ? true :
+        b == 0x20 || b == 0x00 ? check_trail_ws_nul(bs, i + 1, end): : false
+    }
+
+    def parse_octal_digits(bs, i, end, acc) {
+        using bytes.get(bs, i): -> b
+        i >= end ? result.ok(acc) :
+        b >= 0x30 && b <= 0x37 ? parse_octal_digits(bs, i + 1, end, (acc << 3) | (b - 0x30)): :
+        b == 0x20 || b == 0x00 ? (
+            check_trail_ws_nul(bs, i, end): ? result.ok(acc) : result.err("invalid trailing bytes in octal field")
+        ) :
+        result.err("invalid octal digit in tar header")
+    }
+
+    def parse_octal_field(bs, start, flen, allow_empty) {
+        using start + flen -> end
+        using skip_lead_ws_nul(bs, start, end): -> s
+        s >= end ? (allow_empty ? result.ok(0) : result.err("empty octal field in tar header")) :
+        parse_octal_digits(bs, s, end, 0):
+    }
+
+    def cstr_end(bs, i, end) {
+        i >= end ? end :
+        bytes.get(bs, i): == 0 ? i :
+        cstr_end(bs, i + 1, end):
+    }
+
+    def read_cstr(bs, start, flen) {
+        using cstr_end(bs, start, start + flen): -> e
+        bytes.to_str(bytes.slice(bs, start, e):):
+    }
+
+    def header_checksum_loop(bs, off, i, acc) {
+        using i >= 148 && i < 156 ? 0x20 : bytes.get(bs, off + i): -> b
+        i >= 512 ? acc :
+        header_checksum_loop(bs, off, i + 1, acc + b):
+    }
+
+    def compute_checksum(bs, off) {
+        header_checksum_loop(bs, off, 0, 0):
+    }
+
+    def format_octal_digits(v, width, i, arr) {
+        i < 0 ? arr :
+        format_octal_digits(v >>> 3, width, i - 1, iarray.set(arr, i, 0x30 + (v & 7)):):
+    }
+
+    def format_octal_nul(v, digits) {
+        using format_octal_digits(v, digits, digits - 1, iarray.make(digits + 1, 0):): -> arr
+        iarray.to_bytes(arr, 0, digits + 1):
+    }
+
+    def format_mode4(mode) {
+        using mode & 0o7777 -> m
+        using format_octal_digits(m, 4, 3, iarray.make(4, 0):): -> arr
+        bytes.to_str(iarray.to_bytes(arr, 0, 4):):
+    }
+
+    def pad_bytes(bs, total) {
+        using bytes.len(bs): -> n
+        n >= total ? bytes.slice(bs, 0, total): :
+        bytes.concat(bs, bytes.repeat(0, total - n):):
+    }
+
+    // --- Path safety & USTAR splitting ---
+    def has_drive_prefix(bs) {
+        using bytes.len(bs): -> n
+        using bytes.get(bs, 0): -> b0
+        n >= 2 && ((b0 >= 0x41 && b0 <= 0x5A) || (b0 >= 0x61 && b0 <= 0x7A)) && bytes.get(bs, 1): == 0x3A
+    }
+
+    def replace_bs_loop(bs, i, n, arr) {
+        using bytes.get(bs, i): -> b
+        i >= n ? iarray.to_bytes(arr, 0, n): :
+        replace_bs_loop(bs, i + 1, n, iarray.set(arr, i, b == 0x5C ? 0x2F : b):):
+    }
+
+    def normalize_create_path(p) {
+        using bytes.from_str(p): -> raw
+        using bytes.index_of(raw, 0x5C, 0): >= 0 ? replace_bs_loop(raw, 0, bytes.len(raw):, iarray.make(bytes.len(raw):, 0):): : raw -> bs
+        using bytes.len(bs): -> n
+        n == 0 ? result.err("empty archive path") :
+        bytes.index_of(bs, 0x00, 0): >= 0 ? result.err("NUL byte in archive path") :
+        bytes.get(bs, 0): == 0x2F ? result.err("absolute path not allowed: '{p}'") :
+        has_drive_prefix(bs): ? result.err("drive-prefixed path not allowed: '{p}'") :
+        check_segments_rel(bs, 0, n, 0, false): ? result.ok(bytes.to_str(bs):) :
+        result.err("unsafe '..' traversal in path: '{p}'")
+    }
+
+    // Walk '/' separated segments starting from `depth`, rejecting if depth ever drops < 0
+    // (or if `disallow_dotdot` is true and any segment is "..").
+    def check_segments_rel(bs, pos, n, depth, allow_dotdot_in_bounds) {
+        using bytes.index_of(bs, 0x2F, pos): -> sl
+        using sl < 0 ? n : sl -> end
+        using end - pos -> slen
+        using slen == 2 && bytes.get(bs, pos): == 0x2E && bytes.get(bs, pos + 1): == 0x2E -> is_dd
+        using slen == 1 && bytes.get(bs, pos): == 0x2E -> is_dot
+        pos >= n ? true :
+        slen == 0 || is_dot ? check_segments_rel(bs, end + 1, n, depth, allow_dotdot_in_bounds): :
+        is_dd ? (
+            !allow_dotdot_in_bounds || depth == 0 ? false :
+            check_segments_rel(bs, end + 1, n, depth - 1, allow_dotdot_in_bounds):
+        ) :
+        check_segments_rel(bs, end + 1, n, depth + 1, allow_dotdot_in_bounds):
+    }
+
+    // Count directory depth of parent dir of entry_path (e.g. "a/b/link" -> 2, "link" -> 0).
+    def count_parent_depth(bs, pos, n, cnt) {
+        using bytes.index_of(bs, 0x2F, pos): -> sl
+        using sl < 0 ? n : sl -> end
+        using end - pos -> slen
+        using slen == 1 && bytes.get(bs, pos): == 0x2E -> is_dot
+        sl < 0 ? cnt :
+        slen == 0 || is_dot ? count_parent_depth(bs, sl + 1, n, cnt): :
+        count_parent_depth(bs, sl + 1, n, cnt + 1):
+    }
+
+    // Validate archive entry path + optional link target against Zip-Slip & symlink/hardlink escape.
+    def validate_entry_safety(path_s, type_s, link_s) {
+        using bytes.from_str(path_s): -> pbs
+        using bytes.len(pbs): -> pn
+        using bytes.from_str(link_s): -> lbs
+        using bytes.len(lbs): -> ln
+        pn == 0 ? result.err("empty entry path") :
+        bytes.index_of(pbs, 0x00, 0): >= 0 ? result.err("NUL byte in entry path") :
+        bytes.get(pbs, 0): == 0x2F ? result.err("absolute entry path rejected: '{path_s}'") :
+        bytes.index_of(pbs, 0x5C, 0): >= 0 ? result.err("backslash in entry path rejected: '{path_s}'") :
+        has_drive_prefix(pbs): ? result.err("drive prefix in entry path rejected: '{path_s}'") :
+        !check_segments_rel(pbs, 0, pn, 0, false): ? result.err("path traversal rejected: '{path_s}'") :
+        type_s == "symlink" ? (
+            ln == 0 ? result.err("empty symlink target") :
+            bytes.index_of(lbs, 0x00, 0): >= 0 ? result.err("NUL in symlink target") :
+            bytes.get(lbs, 0): == 0x2F ? result.err("absolute symlink target rejected: '{link_s}'") :
+            bytes.index_of(lbs, 0x5C, 0): >= 0 ? result.err("backslash in symlink target rejected") :
+            has_drive_prefix(lbs): ? result.err("drive prefix in symlink target rejected") :
+            !check_segments_rel(lbs, 0, ln, count_parent_depth(pbs, 0, pn, 0):, true):
+                ? result.err("symlink escapes archive root: '{path_s}' -> '{link_s}'")
+                : result.ok(nil)
+        ) :
+        type_s == "hardlink" ? (
+            ln == 0 ? result.err("empty hardlink target") :
+            bytes.index_of(lbs, 0x00, 0): >= 0 ? result.err("NUL in hardlink target") :
+            bytes.get(lbs, 0): == 0x2F ? result.err("absolute hardlink target rejected: '{link_s}'") :
+            bytes.index_of(lbs, 0x5C, 0): >= 0 ? result.err("backslash in hardlink target rejected") :
+            has_drive_prefix(lbs): ? result.err("drive prefix in hardlink target rejected") :
+            !check_segments_rel(lbs, 0, ln, 0, true):
+                ? result.err("hardlink escapes archive root: '{path_s}' -> '{link_s}'")
+                : result.ok(nil)
+        ) :
+        result.ok(nil)
+    }
+
+    // Find rightmost '/' at i with 1 <= i <= 155 and n - i - 1 <= 100.
+    def find_ustar_split(bs, i, n) {
+        i < 1 ? -1 :
+        bytes.get(bs, i): == 0x2F && n - i - 1 <= 100 && n - i - 1 >= 1 ? i :
+        find_ustar_split(bs, i - 1, n):
+    }
+
+    def split_ustar_path(path_s) {
+        using bytes.from_str(path_s): -> bs
+        using bytes.len(bs): -> n
+        using n > 155 ? 155 : n - 1 -> start_i
+        using find_ustar_split(bs, start_i, n): -> sp
+        n <= 100 ? result.ok((bytes.empty:, bs)) :
+        n > 255 ? result.err("path exceeds 255-byte USTAR limit: '{path_s}'") :
+        sp < 0 ? result.err("cannot split path into USTAR prefix(<=155)/name(<=100): '{path_s}'") :
+        result.ok((bytes.slice(bs, 0, sp):, bytes.slice(bs, sp + 1, n):))
+    }
+
+    // Build deterministic 512-byte POSIX.1-1988 USTAR header for a regular file.
+    def build_header(path_s, size, mtime) {
+        using split_ustar_path(path_s): -> sp_res
+        using tuple.first(sp_res.value): -> prefix_b
+        using tuple.second(sp_res.value): -> name_b
+        using bytes.concat(
+            pad_bytes(name_b, 100):,
+            bytes.from_str("0000644\0"):,
+            bytes.from_str("0000000\0"):,
+            bytes.from_str("0000000\0"):,
+            format_octal_nul(size, 11):,
+            format_octal_nul(mtime, 11):,
+            bytes.from_str("        "):,
+            bytes.from_str("0"):,
+            bytes.repeat(0, 100):,
+            bytes.from_str("ustar\0"):,
+            bytes.from_str("00"):,
+            bytes.repeat(0, 64):,
+            bytes.from_str("0000000\0"):,
+            bytes.from_str("0000000\0"):,
+            pad_bytes(prefix_b, 155):,
+            bytes.repeat(0, 12):
+        ): -> raw_hdr
+        using compute_checksum(raw_hdr, 0): -> csum
+        using bytes.concat(format_octal_nul(csum, 6):, bytes.from_str(" "):): -> csum_b
+        !is(sp_res, result.ok): ? sp_res :
+        size < 0 || size > 8589934591 ? result.err("file size exceeds USTAR octal limit") :
+        result.ok(bytes.concat(bytes.slice(raw_hdr, 0, 148):, csum_b, bytes.slice(raw_hdr, 156, 512):):)
+    }
+
+    def typeflag_name(tf) {
+        tf == 0x30 || tf == 0 ? "file" :
+        tf == 0x35 ? "dir" :
+        tf == 0x32 ? "symlink" :
+        tf == 0x31 ? "hardlink" :
+        "other"
+    }
+
+    // Parse & validate 512-byte header at offset `off` in `bs`.
+    // Returns result.ok((path_s, type_s, size, mode_str, mtime, link_s)) or result.err(msg).
+    def parse_header(bs, off) {
+        using bytes.slice(bs, off, off + 512): -> hdr
+        using parse_octal_field(hdr, 148, 8, false): -> cs_res
+        using compute_checksum(hdr, 0): -> actual_cs
+        using parse_octal_field(hdr, 100, 8, true): -> mode_res
+        using parse_octal_field(hdr, 124, 12, false): -> size_res
+        using parse_octal_field(hdr, 136, 12, true): -> mtime_res
+        using read_cstr(hdr, 0, 100): -> name_s
+        using read_cstr(hdr, 345, 155): -> prefix_s
+        using prefix_s != "" ? "{prefix_s}/{name_s}" : name_s -> full_path
+        using typeflag_name(bytes.get(hdr, 156):): -> type_s
+        using read_cstr(hdr, 157, 100): -> link_s
+        !is(cs_res, result.ok): ? result.err("invalid checksum field: {cs_res.error}") :
+        cs_res.value != actual_cs ? result.err("tar header checksum mismatch") :
+        !is(mode_res, result.ok): ? result.err("invalid mode field: {mode_res.error}") :
+        !is(size_res, result.ok): ? result.err("invalid size field: {size_res.error}") :
+        !is(mtime_res, result.ok): ? result.err("invalid mtime field: {mtime_res.error}") :
+        result.ok((full_path, type_s, size_res.value, format_mode4(mode_res.value):, mtime_res.value, link_s))
+    }
+
+    // Return parent directory of POSIX path (or "" if top-level).
+    def dirname_posix(path_s) {
+        using bytes.from_str(path_s): -> bs
+        using find_last_slash(bs, bytes.len(bs): - 1): -> idx
+        idx <= 0 ? "" : bytes.to_str(bytes.slice(bs, 0, idx):):
+    }
+
+    def find_last_slash(bs, i) {
+        i < 0 ? -1 :
+        bytes.get(bs, i): == 0x2F ? i :
+        find_last_slash(bs, i - 1):
+    }
+}

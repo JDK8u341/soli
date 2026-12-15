@@ -1,0 +1,86 @@
+// crcx — Pure streaming IEEE CRC-32, Castagnoli CRC-32C, and Adler-32 (#22).
+// All tables and loops run in 4-keyword Pure Soli using unboxed iarray LUTs.
+
+import "./binx.soli"
+
+def crcx_tables {
+    def crc_bit_loop(c, k, poly) {
+        k >= 8 ? c :
+        crc_bit_loop((c & 1) != 0 ? (c >>> 1) ^ poly : (c >>> 1), k + 1, poly):
+    }
+
+    def build_crc_table(i, poly, arr) {
+        i >= 256 ? arr :
+        build_crc_table(i + 1, poly, iarray.set(arr, i, crc_bit_loop(i, 0, poly):):):
+    }
+
+    // 0-arg global singletons computed once per runtime.
+    def ieee_table { build_crc_table(0, 0xEDB88320, iarray.make(256, 0):): }
+    def castagnoli_table { build_crc_table(0, 0x82F63B78, iarray.make(256, 0):): }
+}
+
+def crcx {
+    // --- IEEE CRC-32 & Castagnoli CRC-32C ---
+    def crc_init { 0xFFFFFFFF }
+
+    def crc_update_loop(bs, i, n, crc, tab) {
+        i >= n ? crc :
+        crc_update_loop(
+            bs, i + 1, n,
+            ((crc >>> 8) ^ iarray.get(tab, (crc ^ bytes.get(bs, i):) & 0xFF):) & 0xFFFFFFFF,
+            tab
+        ):
+    }
+
+    def crc32_update(crc, bs) {
+        crc_update_loop(bs, 0, bytes.len(bs):, crc, crcx_tables.ieee_table:):
+    }
+
+    def crc32c_update(crc, bs) {
+        crc_update_loop(bs, 0, bytes.len(bs):, crc, crcx_tables.castagnoli_table:):
+    }
+
+    def crc_final(crc) {
+        (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+    }
+
+    def crc32(bs) {
+        crc_final(crc32_update(crc_init:, bs):):
+    }
+
+    def crc32c(bs) {
+        crc_final(crc32c_update(crc_init:, bs):):
+    }
+
+    // --- Adler-32 (MOD = 65521, deferred modulo every NMAX = 5552 bytes) ---
+    def adler_init { (1, 0) }
+
+    def adler_inner(bs, i, limit, s1, s2) {
+        using s1 + bytes.get(bs, i): -> ns1
+        i >= limit ? (s1, s2) :
+        adler_inner(bs, i + 1, limit, ns1, s2 + ns1):
+    }
+
+    def adler_outer(bs, i, n, s1, s2) {
+        using i + 5552 < n ? i + 5552 : n -> limit
+        using adler_inner(bs, i, limit, s1, s2): -> r
+        i >= n ? (s1, s2) :
+        adler_outer(bs, limit, n, tuple.first(r): % 65521, tuple.second(r): % 65521):
+    }
+
+    def adler32_update(st, bs) {
+        adler_outer(bs, 0, bytes.len(bs):, tuple.first(st):, tuple.second(st):):
+    }
+
+    def adler32_final(st) {
+        ((tuple.second(st): & 0xFFFF) << 16) | (tuple.first(st): & 0xFFFF)
+    }
+
+    def adler32(bs) {
+        adler32_final(adler32_update(adler_init:, bs):):
+    }
+
+    def format_u32_hex(v) {
+        binx.hex_u32_lower(v):
+    }
+}
