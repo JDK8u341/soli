@@ -19,14 +19,19 @@ func (e *ExitError) Error() string {
 	return fmt.Sprintf("exit status %d", e.Code)
 }
 
-// BytesVal represents an immutable raw byte Rope (O(1) concat/push_byte,
-// lazy iterative flatten on random access/slice, and zero-copy streaming WriteTo).
+// BytesVal is an immutable sequence with an optional prefix tree and a
+// contiguous tail. Flat values, including slices, need only a descriptor.
 type BytesVal struct {
-	data   []byte
-	left   *BytesVal
-	right  *BytesVal
-	length int
-	tail   *int // non-nil iff data owns the append frontier of a shared append-only backing chunk
+	data  []byte
+	parts *byteParts
+}
+
+// The prefix and its byte count never change. Appending can share a tail
+// buffer only at the frontier, so older snapshots may branch at any time.
+type byteParts struct {
+	left, right *BytesVal
+	prefix      int
+	frontier    int
 }
 
 var (
@@ -41,7 +46,7 @@ func checkBytesWordBounds(bsLen int, off int64, width int64) bool {
 
 func init() {
 	for i := 0; i < 256; i++ {
-		singleByteVals[i] = &BytesVal{data: []byte{byte(i)}, length: 1}
+		singleByteVals[i] = &BytesVal{data: []byte{byte(i)}}
 	}
 }
 
@@ -53,7 +58,7 @@ func NewBytesVal(b []byte) *BytesVal {
 	case 1:
 		return singleByteVals[b[0]]
 	default:
-		return &BytesVal{data: b, length: len(b)}
+		return &BytesVal{data: b}
 	}
 }
 
@@ -62,142 +67,183 @@ func EmptyBytesVal() *BytesVal {
 	return emptyBytesVal
 }
 
-// ConcatBytes joins two immutable BytesVals as a Rope in O(1) time.
+// ConcatBytes appends to a private tail or joins the two input trees. It
+// copies at most one bounded chunk and doesn't flatten either operand.
 func ConcatBytes(a, b *BytesVal) *BytesVal {
-	if a == nil || a.length == 0 {
+	if a.Len() == 0 {
 		if b == nil {
 			return emptyBytesVal
 		}
 		return b
 	}
-	if b == nil || b.length == 0 {
+	if b.Len() == 0 {
 		return a
 	}
-	// O(1) persistent shared-tail append on flat leaf (zero mutation of any prior snapshot).
-	if a.left == nil && b.left == nil {
-		if a.tail != nil && *a.tail == len(a.data) && len(a.data)+len(b.data) <= cap(a.data) {
-			n := len(a.data)
-			ext := a.data[:n+len(b.data)]
-			copy(ext[n:], b.data)
-			*a.tail = len(ext)
-			return &BytesVal{data: ext, length: len(ext), tail: a.tail}
+	const page = 4096
+	if b.flat() {
+		tail := a.data
+		p := a.parts
+		if p != nil && p.frontier == len(tail) && len(b.data) <= cap(tail)-len(tail) {
+			tail = append(tail, b.data...)
+			p.frontier = len(tail)
+			return &BytesVal{data: tail, parts: p}
 		}
-		if a.length+b.length <= 4096 {
-			capSz := 256
-			if a.length+b.length > 256 {
-				capSz = 4096
-			}
-			out := make([]byte, a.length+b.length, capSz)
-			copy(out, a.data)
-			copy(out[a.length:], b.data)
-			mark := len(out)
-			return &BytesVal{data: out, length: mark, tail: &mark}
+		// If a chunk is full, keep it as a prefix. A full incoming
+		// chunk can be linked as a child without being copied.
+		var prefix *BytesVal
+		if len(tail) == 0 || len(tail) > page-len(b.data) {
+			prefix, tail = a, nil
+		} else if p != nil {
+			prefix = p.left
 		}
-	}
-	// O(1) persistent shared-tail append on right-spine flat leaf.
-	if a.left != nil && a.right != nil && a.right.left == nil && b.left == nil {
-		r := a.right
-		if r.tail != nil && *r.tail == len(r.data) && len(r.data)+len(b.data) <= cap(r.data) {
-			rn := len(r.data)
-			ext := r.data[:rn+len(b.data)]
-			copy(ext[rn:], b.data)
-			*r.tail = len(ext)
-			return &BytesVal{
-				left:   a.left,
-				right:  &BytesVal{data: ext, length: len(ext), tail: r.tail},
-				length: a.length + b.length,
+		if len(tail) != 0 || len(b.data) <= 256 {
+			n := len(tail) + len(b.data)
+			size := 64
+			for size < n {
+				size *= 2
 			}
-		}
-		if r.length+b.length <= 4096 {
-			capSz := 256
-			if r.length+b.length > 256 {
-				capSz = 4096
-			}
-			out := make([]byte, r.length+b.length, capSz)
-			copy(out, r.data)
-			copy(out[r.length:], b.data)
-			mark := len(out)
-			return &BytesVal{
-				left:   a.left,
-				right:  &BytesVal{data: out, length: mark, tail: &mark},
-				length: a.length + b.length,
-			}
+			out := make([]byte, n, size)
+			copy(out, tail)
+			copy(out[len(tail):], b.data)
+			return &BytesVal{data: out, parts: &byteParts{left: prefix, prefix: prefix.Len(), frontier: n}}
 		}
 	}
-	return &BytesVal{
-		left:   a,
-		right:  b,
-		length: a.length + b.length,
-	}
+	return &BytesVal{parts: &byteParts{left: a, right: b, prefix: a.Len() + b.Len()}}
 }
+
+func (b *BytesVal) flat() bool { return b.parts == nil || b.parts.left == nil }
 
 // Len returns the byte count in O(1).
 func (b *BytesVal) Len() int {
 	if b == nil {
 		return 0
 	}
-	return b.length
+	if b.parts == nil {
+		return len(b.data)
+	}
+	return b.parts.prefix + len(b.data)
 }
 
-// Bytes returns a flattened byte slice view, caching it on the node.
-// Uses an explicit iterative stack so arbitrarily deep ropes never overflow Go stack.
+// chunks walks the tree iteratively in output order. A branch ends in
+// either its right child or its own nonempty contiguous tail.
+func (b *BytesVal) chunks(visit func([]byte) bool) {
+	// Capture continuations by value. A writer can call Bytes on an
+	// ancestor, which would otherwise invalidate a pending prefix.
+	type continuation struct {
+		right *BytesVal
+		tail  []byte
+	}
+	var buf [8]continuation
+	pending := buf[:0]
+	for {
+		for !b.flat() {
+			pending = append(pending, continuation{b.parts.right, b.data})
+			b = b.parts.left
+		}
+		if !visit(b.data) {
+			return
+		}
+		for {
+			i := len(pending) - 1
+			if i < 0 {
+				return
+			}
+			next := pending[i]
+			pending = pending[:i]
+			if next.right != nil {
+				b = next.right
+				break
+			}
+			if !visit(next.tail) {
+				return
+			}
+		}
+	}
+}
+
+// Bytes returns a read-only view, caching a flattened result on demand.
+// Limit capacity so appending to a returned slice cannot alter a sibling.
 func (b *BytesVal) Bytes() []byte {
-	if b == nil || b.length == 0 {
+	if b == nil {
 		return nil
 	}
-	if b.left == nil {
-		return b.data
+	if !b.flat() {
+		out := make([]byte, 0, b.Len())
+		b.chunks(func(p []byte) bool {
+			out = append(out, p...)
+			return true
+		})
+		b.data, b.parts = out, nil
 	}
-	out := make([]byte, 0, b.length)
-	stack := []*BytesVal{b}
-	for len(stack) > 0 {
-		cur := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if cur == nil || cur.length == 0 {
-			continue
-		}
-		if cur.left == nil {
-			out = append(out, cur.data...)
-			continue
-		}
-		// Push right first so left pops first.
-		stack = append(stack, cur.right, cur.left)
-	}
-	b.data = out
-	b.left = nil
-	b.right = nil
-	b.tail = nil
-	return b.data
+	return b.data[:len(b.data):len(b.data)]
 }
 
-// WriteTo streams the rope directly to w without allocating a flattened buffer.
+// WriteTo streams the rope directly to w without allocating a flat buffer.
 func (b *BytesVal) WriteTo(w io.Writer) (int64, error) {
-	if b == nil || b.length == 0 {
+	if b.Len() == 0 {
 		return 0, nil
 	}
-	if b.left == nil {
-		n, err := w.Write(b.data)
-		return int64(n), err
-	}
 	var total int64
-	stack := []*BytesVal{b}
-	for len(stack) > 0 {
-		cur := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if cur == nil || cur.length == 0 {
-			continue
+	var err error
+	b.chunks(func(p []byte) bool {
+		var n int
+		n, err = w.Write(p[:len(p):len(p)])
+		total += int64(n)
+		if err == nil && n != len(p) {
+			err = io.ErrShortWrite
 		}
-		if cur.left == nil {
-			n, err := w.Write(cur.data)
-			total += int64(n)
-			if err != nil {
-				return total, err
-			}
-			continue
-		}
-		stack = append(stack, cur.right, cur.left)
+		return err == nil
+	})
+	return total, err
+}
+
+// Detach a subrange if the unused storage exceeds a kilobyte and
+// copying the slice would release more than half of the allocation.
+func shouldDetachBytes(capacity, count int) bool {
+	return capacity-count > 1024 && count < capacity-count
+}
+
+// sliceBytes shares whole values and detaches tiny slices in a single
+// allocation. Keeping a parsed key must not retain a large input buffer.
+func sliceBytes(b *BytesVal, start, end int64) *BytesVal {
+	n := b.Len()
+	s, e := clampByteBounds(start, end, int64(n))
+	count := int(e - s)
+	if count == 0 {
+		return emptyBytesVal
 	}
-	return total, nil
+	if count == n && (b.parts != nil || !shouldDetachBytes(cap(b.data), n)) {
+		return b
+	}
+	// Reading a suffix added by concat can skip the entire prefix. When
+	// the range crosses a chunk boundary, cache the full tree as usual.
+	var data []byte
+	if !b.flat() && s >= int64(b.parts.left.Len()) {
+		offset := int64(b.parts.left.Len())
+		if right := b.parts.right; right != nil {
+			b = right
+			data = b.Bytes()[s-offset : e-offset]
+		} else {
+			data = b.data[s-offset : e-offset]
+		}
+	} else {
+		data = b.Bytes()[s:e]
+	}
+	switch {
+	case count == 1:
+		return singleByteVals[data[0]]
+	case count <= 16:
+		cell := new(struct {
+			BytesVal
+			buf [16]byte
+		})
+		cell.data = cell.buf[:count:count]
+		copy(cell.data, data)
+		return &cell.BytesVal
+	case shouldDetachBytes(cap(b.data), count):
+		data = bytes.Clone(data)
+	}
+	return &BytesVal{data: data}
 }
 
 func (*BytesVal) TypeName() string { return "Bytes" }
@@ -346,22 +392,7 @@ func builtinBytesModule() *BuiltinDef {
 				if !ok1 || !ok2 {
 					return nil, fmt.Errorf("bytes.slice(b, start, end): expects Int bounds")
 				}
-				bs := b.Bytes()
-				n := int64(len(bs))
-				s, e := clampByteBounds(sVal.V, eVal.V, n)
-				subLen := int(e - s)
-				if subLen == 0 {
-					return emptyBytesVal, nil
-				}
-				if subLen == 1 {
-					return singleByteVals[bs[s]], nil
-				}
-				if cap(bs)-subLen > 1024 && subLen*2 < cap(bs) {
-					detached := make([]byte, subLen)
-					copy(detached, bs[s:e])
-					return &BytesVal{data: detached, length: subLen}, nil
-				}
-				return &BytesVal{data: bs[s:e], length: subLen}, nil
+				return sliceBytes(b, sVal.V, eVal.V), nil
 			}),
 			"index_of": fastBuiltin("index_of", -1, func(rt *Runtime, args []Value) (Value, error) {
 				if len(args) != 2 && len(args) != 3 {
@@ -449,30 +480,7 @@ func builtinBytesModule() *BuiltinDef {
 					}
 					from = fv.V
 				}
-				if from < 0 {
-					from = 0
-				}
-				bs := b.Bytes()
-				if from >= int64(len(bs)) {
-					return boxInt(-1), nil
-				}
-				if len(chars) == 1 {
-					idx := bytes.IndexByte(bs[from:], chars[0])
-					if idx < 0 {
-						return boxInt(-1), nil
-					}
-					return boxInt(from + int64(idx)), nil
-				}
-				var lut [256]bool
-				for _, c := range chars {
-					lut[c] = true
-				}
-				for i := int(from); i < len(bs); i++ {
-					if lut[bs[i]] {
-						return boxInt(int64(i)), nil
-					}
-				}
-				return boxInt(-1), nil
+				return boxInt(indexByteClass(b.Bytes(), chars, from, false)), nil
 			}),
 			"index_of_not_any": fastBuiltin("index_of_not_any", -1, func(rt *Runtime, args []Value) (Value, error) {
 				if len(args) != 2 && len(args) != 3 {
@@ -494,23 +502,7 @@ func builtinBytesModule() *BuiltinDef {
 					}
 					from = fv.V
 				}
-				if from < 0 {
-					from = 0
-				}
-				bs := b.Bytes()
-				if from >= int64(len(bs)) {
-					return boxInt(-1), nil
-				}
-				var lut [256]bool
-				for _, c := range chars {
-					lut[c] = true
-				}
-				for i := int(from); i < len(bs); i++ {
-					if !lut[bs[i]] {
-						return boxInt(int64(i)), nil
-					}
-				}
-				return boxInt(-1), nil
+				return boxInt(indexByteClass(b.Bytes(), chars, from, true)), nil
 			}),
 			"starts_with_at": fastBuiltin("starts_with_at", 3, func(rt *Runtime, args []Value) (Value, error) {
 				b, err := asBytesArg("starts_with_at", args[0])
@@ -846,7 +838,7 @@ func builtinBytesModule() *BuiltinDef {
 				}
 				var tmp [2]byte
 				binary.BigEndian.PutUint16(tmp[:], uint16(iv.V))
-				return ConcatBytes(b, &BytesVal{data: tmp[:], length: 2}), nil
+				return ConcatBytes(b, &BytesVal{data: tmp[:]}), nil
 			}),
 			"push_u16_le": fastBuiltin("push_u16_le", 2, func(rt *Runtime, args []Value) (Value, error) {
 				b, err := asBytesArg("push_u16_le", args[0])
@@ -859,7 +851,7 @@ func builtinBytesModule() *BuiltinDef {
 				}
 				var tmp [2]byte
 				binary.LittleEndian.PutUint16(tmp[:], uint16(iv.V))
-				return ConcatBytes(b, &BytesVal{data: tmp[:], length: 2}), nil
+				return ConcatBytes(b, &BytesVal{data: tmp[:]}), nil
 			}),
 			"push_u32_be": fastBuiltin("push_u32_be", 2, func(rt *Runtime, args []Value) (Value, error) {
 				b, err := asBytesArg("push_u32_be", args[0])
@@ -872,7 +864,7 @@ func builtinBytesModule() *BuiltinDef {
 				}
 				var tmp [4]byte
 				binary.BigEndian.PutUint32(tmp[:], uint32(iv.V))
-				return ConcatBytes(b, &BytesVal{data: tmp[:], length: 4}), nil
+				return ConcatBytes(b, &BytesVal{data: tmp[:]}), nil
 			}),
 			"push_u32_le": fastBuiltin("push_u32_le", 2, func(rt *Runtime, args []Value) (Value, error) {
 				b, err := asBytesArg("push_u32_le", args[0])
@@ -885,7 +877,7 @@ func builtinBytesModule() *BuiltinDef {
 				}
 				var tmp [4]byte
 				binary.LittleEndian.PutUint32(tmp[:], uint32(iv.V))
-				return ConcatBytes(b, &BytesVal{data: tmp[:], length: 4}), nil
+				return ConcatBytes(b, &BytesVal{data: tmp[:]}), nil
 			}),
 			"push_u64_be": fastBuiltin("push_u64_be", 2, func(rt *Runtime, args []Value) (Value, error) {
 				b, err := asBytesArg("push_u64_be", args[0])
@@ -898,7 +890,7 @@ func builtinBytesModule() *BuiltinDef {
 				}
 				var tmp [8]byte
 				binary.BigEndian.PutUint64(tmp[:], uint64(iv.V))
-				return ConcatBytes(b, &BytesVal{data: tmp[:], length: 8}), nil
+				return ConcatBytes(b, &BytesVal{data: tmp[:]}), nil
 			}),
 			"push_u64_le": fastBuiltin("push_u64_le", 2, func(rt *Runtime, args []Value) (Value, error) {
 				b, err := asBytesArg("push_u64_le", args[0])
@@ -911,7 +903,7 @@ func builtinBytesModule() *BuiltinDef {
 				}
 				var tmp [8]byte
 				binary.LittleEndian.PutUint64(tmp[:], uint64(iv.V))
-				return ConcatBytes(b, &BytesVal{data: tmp[:], length: 8}), nil
+				return ConcatBytes(b, &BytesVal{data: tmp[:]}), nil
 			}),
 			"xor": fastBuiltin("xor", 2, func(rt *Runtime, args []Value) (Value, error) {
 				a, err := asRawBytes(args[0], "bytes.xor")
@@ -965,6 +957,38 @@ func builtinBytesModule() *BuiltinDef {
 			}),
 		},
 	}
+}
+
+// Byte classes are sets of raw octets, including invalid UTF-8. Build the
+// membership table once per search; a single delimiter uses IndexByte.
+func indexByteClass(bs, chars []byte, from int64, invert bool) int64 {
+	from = max(0, from)
+	if from >= int64(len(bs)) {
+		return -1
+	}
+	if len(chars) == 0 {
+		if invert {
+			return from
+		}
+		return -1
+	}
+	if len(chars) == 1 && !invert {
+		idx := bytes.IndexByte(bs[from:], chars[0])
+		if idx < 0 {
+			return -1
+		}
+		return from + int64(idx)
+	}
+	var set [256]bool
+	for _, c := range chars {
+		set[c] = true
+	}
+	for i := int(from); i < len(bs); i++ {
+		if set[bs[i]] != invert {
+			return int64(i)
+		}
+	}
+	return -1
 }
 
 func asRawBytes(v Value, ctx string) ([]byte, error) {

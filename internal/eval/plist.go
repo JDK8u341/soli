@@ -16,8 +16,38 @@ type pvecNode interface {
 	isPvecNode()
 }
 
+// A branch uses two radix-4 hops so path copies allocate 32+64 bytes
+// per level instead of copying all 16 interface cells (256 bytes).
+// Only the group containing the changed child needs copying.
+const groupBits = pvecBits / 2
+const groupWidth = 1 << groupBits
+
+type pvecGroup [groupWidth]pvecNode
 type pvecBranch struct {
-	children [pvecWidth]pvecNode
+	groups [groupWidth]*pvecGroup
+}
+
+func (b *pvecBranch) child(i int) pvecNode {
+	if g := b.groups[i>>groupBits]; g != nil {
+		return g[i&(groupWidth-1)]
+	}
+	return nil
+}
+
+// During construction and ascending append the group must be private.
+// Removing the final member of a group drops the group itself, so the
+// next append can never write into a shared, logically empty group.
+func (b *pvecBranch) put(i int, v pvecNode) {
+	if v == nil && i&(groupWidth-1) == 0 {
+		b.groups[i>>groupBits] = nil
+		return
+	}
+	g := b.groups[i>>groupBits]
+	if g == nil {
+		g = new(pvecGroup)
+		b.groups[i>>groupBits] = g
+	}
+	g[i&(groupWidth-1)] = v
 }
 
 func (*pvecBranch) isPvecNode() {}
@@ -26,9 +56,22 @@ type pvecLeaf [pvecWidth]Value
 
 func (*pvecLeaf) isPvecNode() {}
 
+// Keep the latest overwrite of a scalar cell outside the tree. Repeated
+// writes to that index then cost O(1), even with arbitrary old snapshots.
+// base is never another edit. Keeping a non-scalar old cell here could
+// retain a discarded object graph, so such writes still path-copy.
+type pvecEdit struct {
+	base  pvecNode
+	index int
+	value Value
+}
+
+func (*pvecEdit) isPvecNode() {}
+
 // ListVal is an immutable deque of two 16-way persistent vectors. Its
 // optional front is a plain vector in reverse order (never another deque).
-// cnt counts the forward part only. Most lists need just the forward part.
+// cnt counts the forward part only. An intPages root stores the complete
+// forward part without a boxed tail until the first persistent edit.
 type ListVal struct {
 	cnt   int
 	root  pvecNode
@@ -91,7 +134,7 @@ func NewFilledListVal(n int, v Value) *ListVal {
 		br := &pvecBranch{}
 		prev := canon[k-1]
 		for j := 0; j < pvecWidth; j++ {
-			br.children[j] = prev
+			br.put(j, prev)
 		}
 		canon[k] = br
 	}
@@ -105,10 +148,10 @@ func NewFilledListVal(n int, v Value) *ListVal {
 		childSpan := spanLeaves >> pvecBits
 		full := remLeaves / childSpan
 		for i := 0; i < full; i++ {
-			br.children[i] = canon[lvlIdx-1]
+			br.put(i, canon[lvlIdx-1])
 		}
 		if rem := remLeaves % childSpan; rem > 0 {
-			br.children[full] = buildPartial(lvlIdx-1, childSpan, rem)
+			br.put(full, buildPartial(lvlIdx-1, childSpan, rem))
 		}
 		return br
 	}
@@ -147,11 +190,50 @@ func (l *ListVal) leafFor(i int) *pvecLeaf {
 	if i >= l.tailOffset() {
 		return nil // caller reads l.tail
 	}
-	node := l.root
-	for level := l.shift; level > 0; level -= pvecBits {
-		node = node.(*pvecBranch).children[(i>>level)&pvecMask]
+	leaf, ints := l.blockFor(i)
+	if ints != nil {
+		return copyLeaf(&ints)
 	}
-	return node.(*pvecLeaf)
+	return leaf
+}
+
+// A complete, aligned block can be boxed or packed. Traversals read it
+// directly; only a block moving into a persistent vector tail needs boxing.
+func (l *ListVal) blockFor(i int) (*pvecLeaf, pvecInts) {
+	if p, ok := l.root.(*intPages); ok {
+		base := (i & intPageMask) &^ pvecMask
+		return nil, p.pages[i>>intPageShift][base : base+pvecWidth]
+	}
+	node := l.root
+	if e, ok := node.(*pvecEdit); ok {
+		if (e.index ^ i) < pvecWidth {
+			// Only one aligned block differs from the base tree.
+			leaf, ints := pvecBlock(l.shift, e.base, i)
+			if ints != nil {
+				leaf = copyLeaf(&ints)
+			} else {
+				leaf = copyLeaf(leaf)
+			}
+			leaf[e.index&pvecMask] = e.value
+			return leaf, nil
+		}
+		node = e.base
+	}
+	return pvecBlock(l.shift, node, i)
+}
+
+func pvecBlock(shift uint8, node pvecNode, i int) (*pvecLeaf, pvecInts) {
+	for level := shift; level > 0; level -= pvecBits {
+		if data, ok := node.(*pvecInts); ok {
+			start := i & ((1 << (level + pvecBits)) - 1) &^ pvecMask
+			return nil, (*data)[start : start+pvecWidth]
+		}
+		node = node.(*pvecBranch).child((i >> level) & pvecMask)
+	}
+	if data, ok := node.(*pvecInts); ok {
+		return nil, *data
+	}
+	return node.(*pvecLeaf), nil
 }
 
 // Get returns the element at 0-based index i (must satisfy 0 <= i < l.Len()).
@@ -163,19 +245,37 @@ func (l *ListVal) Get(i int) Value {
 			i -= f.cnt
 		}
 	}
+	if p, ok := l.root.(*intPages); ok {
+		return boxInt(p.get(i))
+	}
 	toff := l.tailOffset()
 	if i >= toff {
 		return l.tail[i-toff]
 	}
 	node := l.root
+	if e, ok := node.(*pvecEdit); ok {
+		if e.index == i {
+			return e.value
+		}
+		node = e.base
+	}
 	for level := l.shift; level > 0; level -= pvecBits {
-		node = node.(*pvecBranch).children[(i>>level)&pvecMask]
+		if data, ok := node.(*pvecInts); ok {
+			return boxInt((*data)[i&((1<<(level+pvecBits))-1)])
+		}
+		node = node.(*pvecBranch).child((i >> level) & pvecMask)
+	}
+	if data, ok := node.(*pvecInts); ok {
+		return boxInt((*data)[i&pvecMask])
 	}
 	return node.(*pvecLeaf)[i&pvecMask]
 }
 
 // Set returns a new ListVal with index i replaced by v (0 <= i < l.Len()).
 func (l *ListVal) Set(i int, v Value) *ListVal {
+	if p, ok := l.root.(*intPages); ok {
+		l = p.vector(l)
+	}
 	if f := l.front; f != nil {
 		if i < f.cnt {
 			return l.withFront(f.Set(f.cnt-1-i, v))
@@ -198,22 +298,45 @@ func (l *ListVal) Set(i int, v Value) *ListVal {
 	return &ListVal{
 		cnt:   l.cnt,
 		shift: l.shift,
-		root:  pvecSet(l.shift, l.root, i, v),
+		root:  l.setRoot(i, v),
 		tail:  l.tail[:len(l.tail):len(l.tail)],
 		front: l.front,
 	}
 }
 
+func (l *ListVal) setRoot(i int, v Value) pvecNode {
+	if e, ok := l.root.(*pvecEdit); ok && e.index == i {
+		return &pvecEdit{base: e.base, index: i, value: v}
+	}
+	root := l.treeRoot()
+	// Small vectors and tails already have a cheap path-copy.
+	if l.shift >= 2*pvecBits {
+		leaf, ints := pvecBlock(l.shift, root, i)
+		if ints != nil || scalarCell(leaf[i&pvecMask]) {
+			return &pvecEdit{base: root, index: i, value: v}
+		}
+	}
+	return pvecSet(l.shift, root, i, v)
+}
+
+// Structural changes to the tree must first integrate the pending edit.
+func (l *ListVal) treeRoot() pvecNode {
+	if e, ok := l.root.(*pvecEdit); ok {
+		return pvecSet(l.shift, e.base, e.index, e.value)
+	}
+	return l.root
+}
+
 func pvecSet(level uint8, node pvecNode, i int, v Value) pvecNode {
 	if level == 0 {
-		leafCopy := *node.(*pvecLeaf)
+		leafCopy := copyLeaf(node)
 		leafCopy[i&pvecMask] = v
-		return &leafCopy
+		return leafCopy
 	}
-	brCopy := *node.(*pvecBranch)
 	subIdx := (i >> level) & pvecMask
-	brCopy.children[subIdx] = pvecSet(level-pvecBits, brCopy.children[subIdx], i, v)
-	return &brCopy
+	brCopy := copyBranch(node, level, subIdx)
+	brCopy.put(subIdx, pvecSet(level-pvecBits, brCopy.child(subIdx), i, v))
+	return brCopy
 }
 
 // A front edit shares the forward tree. A clipped slice cannot obtain an
@@ -263,6 +386,9 @@ func (l *ListVal) Push(v Value) *ListVal {
 	if l == nil || l.Len() == 0 {
 		return &ListVal{cnt: 1, tail: []Value{v}}
 	}
+	if p, ok := l.root.(*intPages); ok {
+		l = p.vector(l)
+	}
 	if len(l.tail) < pvecWidth {
 		return &ListVal{cnt: l.cnt + 1, front: l.front, shift: l.shift, root: l.root, tail: l.extendTail(v)}
 	}
@@ -283,20 +409,21 @@ func (l *ListVal) Push(v Value) *ListVal {
 // ascending inserts can only follow that spine or allocate fresh children.
 func (l *ListVal) promoteTail(privateSpine bool) (pvecNode, uint8) {
 	tailLeaf := (*pvecLeaf)(l.tail)
+	root := l.treeRoot()
 
 	var newRoot pvecNode
 	newShift := l.shift
-	if l.root == nil {
+	if root == nil {
 		newRoot = tailLeaf
 		newShift = 0
 	} else if (l.cnt >> pvecBits) > (1 << l.shift) {
 		br := &pvecBranch{}
-		br.children[0] = l.root
-		br.children[1] = pvecNewPath(l.shift, tailLeaf)
+		br.put(0, root)
+		br.put(1, pvecNewPath(l.shift, tailLeaf))
 		newRoot = br
 		newShift = l.shift + pvecBits
 	} else {
-		newRoot = pvecPushTail(l.shift, l.root, tailLeaf, l.cnt-1, privateSpine)
+		newRoot = pvecPushTail(l.shift, root, tailLeaf, l.cnt-1, privateSpine)
 	}
 
 	return newRoot, newShift
@@ -307,7 +434,7 @@ func pvecNewPath(level uint8, node pvecNode) pvecNode {
 		return node
 	}
 	br := &pvecBranch{}
-	br.children[0] = pvecNewPath(level-pvecBits, node)
+	br.put(0, pvecNewPath(level-pvecBits, node))
 	return br
 }
 
@@ -317,18 +444,17 @@ func pvecPushTail(level uint8, parent pvecNode, tailNode *pvecLeaf, lastIdx int,
 		return tailNode
 	}
 	var br *pvecBranch
-	if parent != nil && privateSpine {
-		br = parent.(*pvecBranch)
-	} else {
+	if parent == nil {
 		br = &pvecBranch{}
-		if parent != nil {
-			*br = *parent.(*pvecBranch)
-		}
+	} else if parentBranch, ok := parent.(*pvecBranch); privateSpine && ok {
+		br = parentBranch
+	} else {
+		br = copyBranch(parent, level, subIdx)
 	}
 	if level == pvecBits {
-		br.children[subIdx] = tailNode
+		br.put(subIdx, tailNode)
 	} else {
-		br.children[subIdx] = pvecPushTail(level-pvecBits, br.children[subIdx], tailNode, lastIdx, privateSpine)
+		br.put(subIdx, pvecPushTail(level-pvecBits, br.child(subIdx), tailNode, lastIdx, privateSpine))
 	}
 	return br
 }
@@ -337,6 +463,9 @@ func pvecPushTail(level uint8, parent pvecNode, tailNode *pvecLeaf, lastIdx int,
 func (l *ListVal) Pop() *ListVal {
 	if l.Len() <= 1 {
 		return emptyListVal
+	}
+	if p, ok := l.root.(*intPages); ok {
+		l = p.vector(l)
 	}
 	if l.cnt == 0 {
 		return l.splitSlice(0, l.Len()-1)
@@ -353,13 +482,13 @@ func (l *ListVal) Pop() *ListVal {
 		return &ListVal{cnt: l.cnt - 1, front: l.front, shift: l.shift, root: l.root, tail: tail}
 	}
 	if l.cnt == pvecWidth+1 {
-		return &ListVal{cnt: pvecWidth, front: l.front, tail: l.root.(*pvecLeaf)[:]}
+		return &ListVal{cnt: pvecWidth, front: l.front, tail: l.leafFor(0)[:]}
 	}
 	newTail := l.leafFor(l.cnt - 2)[:]
-	newRoot := pvecPopTail(l.shift, l.root, l.cnt-2)
+	newRoot := pvecPopTail(l.shift, l.treeRoot(), l.cnt-2)
 	newShift := l.shift
-	if br, ok := newRoot.(*pvecBranch); ok && newShift > 0 && br.children[1] == nil {
-		newRoot = br.children[0]
+	if br, ok := newRoot.(*pvecBranch); ok && newShift > 0 && br.child(1) == nil {
+		newRoot = br.child(0)
 		newShift -= pvecBits
 	}
 
@@ -375,20 +504,20 @@ func (l *ListVal) Pop() *ListVal {
 func pvecPopTail(level uint8, node pvecNode, lastTreeIdx int) pvecNode {
 	subIdx := (lastTreeIdx >> level) & pvecMask
 	if level > pvecBits {
-		newChild := pvecPopTail(level-pvecBits, node.(*pvecBranch).children[subIdx], lastTreeIdx)
+		brCopy := copyBranch(node, level, subIdx)
+		newChild := pvecPopTail(level-pvecBits, brCopy.child(subIdx), lastTreeIdx)
 		if newChild == nil && subIdx == 0 {
 			return nil
 		}
-		brCopy := *node.(*pvecBranch)
-		brCopy.children[subIdx] = newChild
-		return &brCopy
+		brCopy.put(subIdx, newChild)
+		return brCopy
 	}
 	if subIdx == 0 {
 		return nil
 	}
-	brCopy := *node.(*pvecBranch)
-	brCopy.children[subIdx] = nil
-	return &brCopy
+	brCopy := copyBranch(node, level, subIdx)
+	brCopy.put(subIdx, nil)
+	return brCopy
 }
 
 // ForEach visits elements in order, one leaf at a time. Reverse only the
@@ -415,9 +544,29 @@ func (l *ListVal) ForEach(fn func(idx int, v Value) bool) {
 			}
 		}
 	}
+	if p, ok := l.root.(*intPages); ok {
+		for _, page := range p.pages {
+			for _, v := range page {
+				if !fn(idx, boxInt(v)) {
+					return
+				}
+				idx++
+			}
+		}
+		return
+	}
 	end := l.tailOffset()
 	for pos := 0; pos < end; pos += pvecWidth {
-		leaf := l.leafFor(pos)
+		leaf, ints := l.blockFor(pos)
+		if ints != nil {
+			for _, n := range ints {
+				if !fn(idx, boxInt(n)) {
+					return
+				}
+				idx++
+			}
+			continue
+		}
 		for _, v := range leaf[:] {
 			if !fn(idx, v) {
 				return
@@ -469,6 +618,11 @@ func (l *ListVal) Slice(s, e int) *ListVal {
 			return l.withFront(l.front.Pop())
 		}
 		return l.splitSlice(s, e)
+	}
+	if l.packedInts() {
+		b := newIntListBuilder(e - s)
+		b.appendPages(l.root.(*intPages), s, e)
+		return b.finish()
 	}
 	b := newListBuilder(e - s)
 	for i := s; i < e; i++ {
@@ -542,6 +696,9 @@ func (l *ListVal) Equal(o Value) bool {
 	if l.Len() != ov.Len() {
 		return false
 	}
+	if l.packedInts() && ov.packedInts() {
+		return l.root.(*intPages).compare(ov.root.(*intPages)) == 0
+	}
 	for i := 0; i < l.Len(); i++ {
 		a := l.Get(i)
 		b := ov.Get(i)
@@ -559,6 +716,9 @@ func (l *ListVal) Equal(o Value) bool {
 }
 
 func compareList(a, b *ListVal) (int, error) {
+	if a.packedInts() && b.packedInts() {
+		return a.root.(*intPages).compare(b.root.(*intPages)), nil
+	}
 	na := a.Len()
 	nb := b.Len()
 	n := na

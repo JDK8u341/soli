@@ -215,6 +215,9 @@ type slotCandidate struct {
 }
 
 type compiledDef struct {
+	producer      *listProducer
+	stream        *streamShape
+	element       fusedInt
 	qualifiedName string // lexical path, independent of runtime activations
 	memo          memoProfile
 	Decl          *ast.DefDecl

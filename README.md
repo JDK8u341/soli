@@ -54,7 +54,7 @@ soli version
 * `types` shows open templates, demanded instances and entry types. `check --types` performs the same strict analysis without executing the program. A failure stops `run --types` before any program I/O. All root entries are checked, even when `--entry` selects one.
 * Static checking is opt-in in 0.4. Plain `check` checks structure. Plain `run` retains runtime truthiness. `soli FILE` is shorthand for `soli run FILE`. Use `--` to pass arguments to `host.args`.
 * The first entry named `prod` or `default` runs unless selected explicitly. If neither exists, the first entry runs. Returning a pure value does not print it. Use `host.write_stdout(value, host.done())` to print.
-* `--stats` reports time, caches, node creation, lazy evaluation, Dialogue steps, stack peaks, JIT, pipeline fusion and list counters on stderr.
+* `--stats` reports time, caches, node creation, lazy evaluation, Dialogue steps, stack peaks, JIT, cross-definition fusion, eliminated lists, stream iterations, compact records, dynamic callbacks, byte scans and list counters on stderr. See [real workload measurements](docs/runtime-workloads.md).
 * `--no-jit` disables native code generation and keeps bytecode and collection optimizations. Windows x64 tries to compile hot numeric loops by default. Other platforms use the portable interpreter. See [execution and cross-language benchmarks](docs/runtime.md).
 
 ## Migrating older programs

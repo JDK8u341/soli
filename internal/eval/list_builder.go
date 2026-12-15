@@ -67,22 +67,28 @@ func (b *listBuilder) finish() *ListVal {
 	if n == 0 {
 		return emptyListVal
 	}
-	v := &ListVal{cnt: n, tail: tail}
+	root, shift := packListNodes(nodes, 0)
+	return &ListVal{cnt: n, tail: tail, root: root, shift: shift}
+}
+
+func packListNodes(nodes []pvecNode, shift uint8) (pvecNode, uint8) {
 	for len(nodes) > 1 {
 		width := 0
 		for i := 0; i < len(nodes); i += pvecWidth {
 			br := &pvecBranch{}
-			copy(br.children[:], nodes[i:min(i+pvecWidth, len(nodes))])
+			for j, child := range nodes[i:min(i+pvecWidth, len(nodes))] {
+				br.put(j, child)
+			}
 			nodes[width] = br
 			width++
 		}
 		nodes = nodes[:width]
-		v.shift += pvecBits
+		shift += pvecBits
 	}
 	if len(nodes) != 0 {
-		v.root = nodes[0]
+		return nodes[0], shift
 	}
-	return v
+	return nil, 0
 }
 
 // newOwnedList consumes an unaliased, filled slice. Only the caller that
@@ -104,6 +110,7 @@ func newOwnedList(elems []Value) *ListVal {
 // only the new front path, instead of walking every suffix of the stream.
 func concatLists(args []Value, module bool) (Value, error) {
 	total, largest, at := 0, 0, -1
+	packed := true
 	for i, arg := range args {
 		l, ok := arg.(*ListVal)
 		if !ok {
@@ -113,6 +120,9 @@ func concatLists(args []Value, module bool) (Value, error) {
 			return nil, fmt.Errorf("concat: expected List, got %s", arg.TypeName())
 		}
 		n := l.Len()
+		if n > 0 && !l.packedInts() {
+			packed = false
+		}
 		if n > int(^uint(0)>>1)-total {
 			return nil, newRuntimeErr(ErrInvalidArg, token.Pos{}, "concat: list length overflow")
 		}
@@ -139,6 +149,16 @@ func concatLists(args []Value, module bool) (Value, error) {
 			})
 		}
 		return out, nil
+	}
+	if packed {
+		b := newIntListBuilder(total)
+		for _, arg := range args {
+			part := arg.(*ListVal)
+			if part.Len() > 0 {
+				b.appendPages(part.root.(*intPages), 0, part.Len())
+			}
+		}
+		return b.finish(), nil
 	}
 	b := newListBuilder(total)
 	for _, arg := range args {

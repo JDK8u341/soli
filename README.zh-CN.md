@@ -54,7 +54,7 @@ soli version
 * `types` 显示开放模板、实际请求的实例和入口类型。`check --types` 执行同样的严格检查，不运行程序。`run --types` 会在程序发生任何 I/O 之前拦截类型错误。即使用 `--entry` 指定入口，也会检查根文件中的全部入口。
 * 0.4 需要显式开启静态检查。普通 `check` 检查结构，普通 `run` 保留运行时真值规则。`soli FILE` 等价于 `soli run FILE`。用 `--` 把后面的参数传给 `host.args`。
 * 未指定入口时，按声明顺序选择首个名为 `prod` 或 `default` 的入口。两者都没有就用第一个入口。返回纯值不会自动打印，可用 `host.write_stdout(value, host.done())` 输出。
-* `--stats` 向标准错误输出耗时、缓存、节点创建、惰性求值、Dialogue、执行栈峰值、JIT、管道融合和列表优化计数。
+* `--stats` 向标准错误输出耗时、缓存、节点创建、惰性求值、Dialogue、执行栈峰值、JIT、跨定义融合、省下的中间列表数、流迭代、紧凑记录、动态回调、字节扫描和列表优化计数。详见[实际程序对测](docs/runtime-workloads.zh-CN.md)。
 * `--no-jit` 关闭原生代码生成，保留字节码和列表优化。Windows x64 默认尝试编译热点数值循环。其他平台使用可移植解释器。详见[执行机制和跨语言基准](docs/runtime.zh-CN.md)。
 
 ## 旧代码迁移

@@ -1054,6 +1054,8 @@ func (rt *Runtime) callCallbackIR(cb Value, args []Value, pos token.Pos, frame *
 
 func (rt *Runtime) evalIR(expr fastExpr, node *NodeInstance, frame *outputFrame) (Value, error) {
 	switch e := expr.(type) {
+	case *irConsume:
+		return e.run(rt, node, frame)
 	case *irLit:
 		return e.val, nil
 

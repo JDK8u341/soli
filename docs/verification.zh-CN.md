@@ -16,6 +16,10 @@
 
 [解释器与性能](runtime.zh-CN.md)记录深递归、错误恢复、不可变快照和 JIT 差分验证，以及[跨语言基准](../bench/cross/README.zh-CN.md)的环境、耗时和限制。
 
+[融合回归测试](../internal/eval/deforest_test.go)逐一比较 VM、IR 和 AST 的值或错误，覆盖共享前缀、字段改名、空前缀、尾部求值错误、形参求值顺序、48 组随机递推，以及 100 万项归约的栈深和分配次数。[列表测试](../internal/eval/packed_list_test.go)验证跨页读取、持久化修改和历史快照。[原生循环测试](../internal/eval/fusion_jit_test.go)覆盖辅助定义、槽引用、回退和追踪。
+
+[回调测试](../internal/eval/vm_callback_test.go)检查 15 万次动态尾调用的栈深、闭包捕获和构造后保留的节点。[记录测试](../internal/eval/vm_record_test.go)覆盖别名、类型变化和字节操作的回退。[字节串](../internal/eval/byte_views_test.go)和[列表](../internal/eval/list_set_test.go)测试在分叉后重新读取多份旧快照。用 [Node.js 回归检查](../bench/runtime/README.zh-CN.md)交替运行新旧两版，并核对每次输出。详见[本次实测](runtime-workloads.zh-CN.md)。
+
 ## 构建与测试
 
 在仓库根目录运行以下 PowerShell 命令。竞态检测需要 cgo 和兼容的 C 工具链。本次 Windows 环境使用 Clang。链接器针对 `_errno` 给出 `LNK4217` 警告，竞态测试通过。
@@ -23,6 +27,7 @@
 ```powershell
 go build -o bin/soli.exe ./cmd/soli
 go vet ./...
+node --test bench/runtime/run.test.mjs
 go test -count=1 -timeout 300s ./...
 go test -count=1 -run '^TestWYPN$' -v ./internal/infer
 $env:CGO_ENABLED = '1'

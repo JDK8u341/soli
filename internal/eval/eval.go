@@ -14,13 +14,16 @@ import (
 
 // Stats records runtime graph & memoization telemetry.
 type Stats struct {
-	ListScanSteps                            int64
-	Specialized, InlineCalls, FastBranches   uint64
-	ListBuildSteps                           int64
-	PeakFrames, PeakRegisters, PeakHostDepth int
-	VMCalls, IRCalls                         uint64
-	JITCompiles, JITIterations               int64
-	FusedPipelines                           uint64
+	DirectCallbacks                                                       uint64
+	SmallRecords, TypeTests, FastPrimitives, ByteScanSteps, InlinedGuards uint64
+	ScalarSteps, CrossDefFusions, StreamLoops, StreamSteps, ElidedLists   uint64
+	ListScanSteps                                                         int64
+	Specialized, InlineCalls, FastBranches                                uint64
+	ListBuildSteps                                                        int64
+	PeakFrames, PeakRegisters, PeakHostDepth                              int
+	VMCalls, IRCalls                                                      uint64
+	JITCompiles, JITIterations                                            int64
+	FusedPipelines                                                        uint64
 	// Memo counters include singletons and automatic result reuse.
 	MemoHits      int64
 	MemoMisses    int64
@@ -561,6 +564,9 @@ func hasLazySlot(v Value) bool {
 			}
 		}
 	case *ListVal:
+		if x.packedInts() {
+			return false
+		}
 		found := false
 		x.ForEach(func(_ int, el Value) bool {
 			if hasLazySlot(el) {
@@ -1252,6 +1258,11 @@ func (rt *Runtime) computeOutput(node *NodeInstance) (Value, error) {
 	rt.Stats.PeakHostDepth = max(rt.Stats.PeakHostDepth, rt.hostDepth)
 	if node.Compiled != nil && node.Compiled.vm != nil && node.Compiled.OutputIR != nil {
 		return rt.runVM(node.Compiled.vm, node)
+	}
+	if p := node.Compiled.producer; p != nil {
+		if result := p.run(rt, node.ArgList, nil); result != nil {
+			return result, nil
+		}
 	}
 	scope := rt.acquireOutputFrame()
 	for {

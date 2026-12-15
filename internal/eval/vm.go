@@ -18,6 +18,7 @@ const (
 	vmInt        uint8 = 4
 	vmFloat      uint8 = 5
 	vmObj        uint8 = 6
+	vmData       uint8 = 7
 )
 
 const (
@@ -64,6 +65,8 @@ func fromVMVal(v vmVal) Value {
 		return FloatVal{V: math.Float64frombits(uint64(v.i))}
 	case vmNil:
 		return nilVal
+	case vmData:
+		return v.obj.(*vmRecord).publish()
 	default:
 		return v.obj
 	}
@@ -166,6 +169,12 @@ const (
 	opCondRet
 	opRuleRet
 	opBranchImm
+	opProduce
+	opConsume
+	opTestType
+	opFastBuiltin
+	opTryInvoke
+	opTryTailInvoke
 )
 
 // Bits sub-opcodes for opBitsOp.
@@ -222,6 +231,10 @@ type vmInterpPart struct {
 }
 
 type vmFunc struct {
+	guard          *vmGuard
+	primitives     []vmPrimitive
+	projections    []vmProjection
+	consumers      []*fusionPlan
 	scan           *listScan
 	warm           uint8
 	inline         bool
@@ -374,6 +387,10 @@ func (rt *Runtime) compileDefToVM(cd *compiledDef) string {
 	fn.needsOwner = cd.UsesSelf || len(cd.NestedDefs) > 0
 	resReg := c.allocReg()
 	if cd.OutputIR != nil {
+		if cd.producer != nil {
+			c.emit(vmInst{op: opProduce, a: uint16(resReg)}, cd.Decl.Pos)
+			c.emit(vmInst{op: opRet, a: uint16(resReg)}, cd.Decl.Pos)
+		}
 		c.compileExpr(cd.OutputIR, resReg, true)
 		if !c.failed {
 			c.emit(vmInst{op: opRet, a: uint16(resReg)}, cd.Decl.Pos)
@@ -645,6 +662,9 @@ func (c *vmCompiler) compileExpr(expr fastExpr, dst int, tail bool) {
 		}
 
 	case *irBinary:
+		if c.compileTypeTest(e, dst) {
+			return
+		}
 		if lit := foldConstants(e); lit != nil {
 			c.compileExpr(lit, dst, tail)
 			return
@@ -816,9 +836,16 @@ func (c *vmCompiler) compileExpr(expr fastExpr, dst int, tail bool) {
 
 	case *irField:
 		objReg := c.compileToReg(e.object)
-		si := c.addStr(e.field)
+		si := uint16(len(c.fn.projections))
+		c.fn.projections = append(c.fn.projections, vmProjection{name: e.field})
+		if len(c.fn.projections) > 65535 {
+			c.failed = true
+			return
+		}
 		c.emit(vmInst{op: opField, a: uint16(dst), b: uint16(objReg), c: si}, e.pos)
 
+	case *irConsume:
+		c.compileConsume(e, dst)
 	case *irDirectBuiltinCall:
 		c.compileBuiltinCall(e, dst)
 
@@ -836,9 +863,9 @@ func (c *vmCompiler) compileExpr(expr fastExpr, dst int, tail bool) {
 		c.compileTrigger(e, dst, tail)
 
 	case *irCall:
-		c.compileDynamic(nil, e.callee, e.args, e.namedArgs, e.pos, dst)
+		c.compileDynamic(nil, e.callee, e.args, e.namedArgs, e.pos, dst, opCallDyn)
 	case *irPipe:
-		c.compileDynamic(e.left, e.right, e.restArgs, e.namedArgs, e.pos, dst)
+		c.compileDynamic(e.left, e.right, e.restArgs, e.namedArgs, e.pos, dst, invokeMode(tail))
 		c.emit(vmInst{op: opTrigger, a: uint16(dst), b: uint16(dst)}, e.pos)
 	case *irUnresolved:
 		c.emit(vmInst{op: opMissing, a: uint16(dst), b: c.addStr(e.name)}, e.pos)
@@ -849,7 +876,7 @@ func (c *vmCompiler) compileExpr(expr fastExpr, dst int, tail bool) {
 }
 
 // Pipelines evaluate their first argument before looking up the callee.
-func (c *vmCompiler) compileDynamic(first, callee fastExpr, args []fastExpr, named []irNamedArg, pos token.Pos, dst int) {
+func (c *vmCompiler) compileDynamic(first, callee fastExpr, args []fastExpr, named []irNamedArg, pos token.Pos, dst int, mode vmOp) {
 	n := len(args)
 	if first != nil {
 		n++
@@ -879,7 +906,36 @@ func (c *vmCompiler) compileDynamic(first, callee fastExpr, args []fastExpr, nam
 		in.op = opCallNamed
 		in.imm |= int32(len(c.fn.namedSites)-1) << 16
 	}
+	// Guard only a fresh call immediately under a trigger. The next two
+	// instructions are its original constructor and trigger. Failure
+	// executes both with the registers we just filled, without replaying
+	// any argument, callee expression or side effect.
+	if mode != opCallDyn && in.op == opCallDyn && n > 0 {
+		c.emit(vmInst{op: mode, a: uint16(dst), b: uint16(base), c: uint16(n), imm: int32(calleeReg)}, pos)
+	}
 	c.emit(in, pos)
+}
+
+func invokeMode(tail bool) vmOp {
+	if tail {
+		return opTryTailInvoke
+	}
+	return opTryInvoke
+}
+
+// A data constructor, callable instance, unbound default, singleton or
+// self reference needs the full node path. Preserve the actual closure's
+// parent even if a previous call used another instance of the same def.
+func directCallback(v vmVal, n int) *DefRefVal {
+	ref, ok := v.obj.(*DefRefVal)
+	if !ok || ref.Compiled == nil {
+		return nil
+	}
+	d := ref.Compiled
+	if d.vm == nil || d.OutputIR == nil || d.UsesSelf || len(d.Params) != n {
+		return nil
+	}
+	return ref
 }
 
 func (c *vmCompiler) compileBuiltinCall(e *irDirectBuiltinCall, dst int) {
@@ -979,6 +1035,14 @@ func (c *vmCompiler) compileBuiltinCall(e *irDirectBuiltinCall, dst int) {
 		c.compileExpr(a, base+i, false)
 	}
 	bi := c.addBuiltin(b)
+	if kind := c.fastPrimitive(b, n); kind != 0 {
+		c.emit(vmInst{op: opFastBuiltin, a: uint16(dst), b: uint16(base), c: uint16(n), imm: int32(bi)}, e.pos)
+		for len(c.fn.primitives) <= int(bi) {
+			c.fn.primitives = append(c.fn.primitives, 0)
+		}
+		c.fn.primitives[bi] = kind
+		return
+	}
 	c.emit(vmInst{op: opCallBuiltin, a: uint16(dst), b: uint16(base), c: uint16(n), imm: int32(bi)}, e.pos)
 }
 
@@ -1007,6 +1071,11 @@ func (c *vmCompiler) compileTrigger(e *irTrigger, dst int, tail bool) {
 		c.emit(vmInst{op: opCallVM, a: uint16(dst), b: uint16(base), c: uint16(n), imm: csIdx}, e.pos)
 		return
 	}
+	if call, ok := e.target.(*irCall); ok && len(call.args) > 0 && len(call.namedArgs) == 0 {
+		c.compileDynamic(nil, call.callee, call.args, nil, call.pos, dst, invokeMode(tail))
+		c.emit(vmInst{op: opTrigger, a: uint16(dst), b: uint16(dst)}, e.pos)
+		return
+	}
 	// General trigger `target:`
 	tr := c.compileToReg(e.target)
 	c.emit(vmInst{op: opTrigger, a: uint16(dst), b: uint16(tr)}, e.pos)
@@ -1024,8 +1093,11 @@ func makeResultKeyVM(cd *compiledDef, parent *NodeInstance, args []vmVal) (resul
 			return resultKey{}, false
 		}
 	}
-	if len(args) == 1 && args[0].tag == vmObj {
-		if r, ok := args[0].obj.(*NodeInstance); ok {
+	if len(args) == 1 && (args[0].tag == vmObj || args[0].tag == vmData) {
+		if r, ok := args[0].obj.(*vmRecord); ok && r.parent != nil {
+			return resultKey{}, false
+		}
+		if r, ok := fromVMVal(args[0]).(*NodeInstance); ok {
 			if r.Compiled == nil || r.Parent != nil || !r.Compiled.IsDataDef || r.Compiled.SlotCount != 0 {
 				return resultKey{}, false
 			}
@@ -1863,8 +1935,19 @@ func (rt *Runtime) dispatch(entryFrameTop, entrySlotTop int) (Value, error) {
 			}
 			regs[base+int(inst.a)] = vmVal{tag: vmObj, obj: StrVal{V: sb.String()}}
 
+		case opTestType:
+			x := regs[base+int(inst.b)]
+			eq := x.typeName() == curFn.strs[inst.c]
+			regs[base+int(inst.a)] = vmBoolVal(eq != (inst.imm != 0))
+			rt.Stats.TypeTests++
 		case opField:
-			v, err := rt.evalFieldAccess(fromVMVal(regs[base+int(inst.b)]), curFn.strs[inst.c], curFn.positions[pc-1])
+			x := regs[base+int(inst.b)]
+			site := &curFn.projections[inst.c]
+			if v, ok := site.read(x); ok {
+				regs[base+int(inst.a)] = v
+				continue
+			}
+			v, err := rt.evalFieldAccess(fromVMVal(x), site.name, curFn.positions[pc-1])
 			if err != nil {
 				return nil, err
 			}
@@ -1935,6 +2018,13 @@ func (rt *Runtime) dispatch(entryFrameTop, entrySlotTop int) (Value, error) {
 			}
 			regs = rt.vmRegs
 			n := int(inst.c)
+			if d := cs.subCD; n > 0 && n <= 3 && d.IsDataDef && d.SlotCount == 0 {
+				start := base + int(inst.b)
+				if r := rt.smallRecord(d, p, regs[start:start+n]); r != nil {
+					regs[base+int(inst.a)] = vmVal{tag: vmData, obj: r}
+					continue
+				}
+			}
 			argBase := len(rt.argStack)
 			for i := 0; i < n; i++ {
 				rt.argStack = append(rt.argStack, fromVMVal(regs[base+int(inst.b)+i]))
@@ -1947,6 +2037,32 @@ func (rt *Runtime) dispatch(entryFrameTop, entrySlotTop int) (Value, error) {
 			regs = rt.vmRegs
 			regs[base+int(inst.a)] = vmVal{tag: vmObj, obj: instNode}
 
+		case opProduce:
+			var buf [3]Value
+			for i := range curFn.numParams {
+				buf[i] = fromVMVal(regs[base+i])
+			}
+			if out := curFn.cd.producer.run(rt, buf[:curFn.numParams], nil); out != nil {
+				regs[base+int(inst.a)] = toVMVal(out)
+			} else {
+				pc++
+			} // Skip the fast return and execute the original body.
+		case opConsume:
+			n := regs[base+int(inst.b)].obj.(*NodeInstance)
+			if out := n.Compiled.producer.run(rt, n.ArgList, curFn.consumers[inst.c]); out != nil {
+				regs[base+int(inst.a)] = toVMVal(out)
+				pc = int(inst.imm)
+			}
+		case opFastBuiltin:
+			start := base + int(inst.b)
+			if v, ok := runPrimitive(curFn.primitives[inst.imm], regs[start:start+int(inst.c)]); ok {
+				regs[base+int(inst.a)] = v
+				rt.Stats.FastPrimitives++
+				continue
+			}
+			// Delegate all invalid arguments to the original builtin. Its
+			// arity, error message and the evaluation order stay identical.
+			fallthrough
 		case opCallBuiltin:
 			b := curFn.builtins[inst.imm]
 			n := int(inst.c)
@@ -2020,7 +2136,7 @@ func (rt *Runtime) dispatch(entryFrameTop, entrySlotTop int) (Value, error) {
 			if !ok || rb.tag != vmObj {
 				return nil, newRuntimeErr(ErrType, token.Pos{}, "bytes.len: expected Bytes, got %s", fromVMVal(rb).TypeName())
 			}
-			regs[base+int(inst.a)] = vmVal{tag: vmInt, i: int64(bv.length)}
+			regs[base+int(inst.a)] = vmVal{tag: vmInt, i: int64(bv.Len())}
 
 		case opBytesPushByte:
 			rb := regs[base+int(inst.b)]
@@ -2181,7 +2297,11 @@ func (rt *Runtime) dispatch(entryFrameTop, entrySlotTop int) (Value, error) {
 			if idx < 0 || idx >= n {
 				return nil, newRuntimeErr(ErrOutOfRange, token.Pos{}, "list.get(%d) out of range for list of length %d", iv.i, n)
 			}
-			regs[base+int(inst.a)] = toVMVal(lv.Get(int(idx)))
+			if lv.packedInts() {
+				regs[base+int(inst.a)] = vmVal{tag: vmInt, i: lv.root.(*intPages).get(int(idx))}
+			} else {
+				regs[base+int(inst.a)] = toVMVal(lv.Get(int(idx)))
+			}
 
 		case opListLen:
 			rl := regs[base+int(inst.b)]
@@ -2343,7 +2463,11 @@ func (rt *Runtime) dispatch(entryFrameTop, entrySlotTop int) (Value, error) {
 			} else if p := curFn.scan; p != nil {
 				n := p.run(regs[base : base+curFn.numParams])
 				rt.Stats.VMCalls += uint64(n)
-				rt.Stats.ListScanSteps += int64(n)
+				if p.bytes {
+					rt.Stats.ByteScanSteps += uint64(n)
+				} else {
+					rt.Stats.ListScanSteps += int64(n)
+				}
 				if p.slot {
 					rt.Stats.ThunksForced += int64(n)
 				}
@@ -2351,13 +2475,27 @@ func (rt *Runtime) dispatch(entryFrameTop, entrySlotTop int) (Value, error) {
 				rt.runJIT(curFn, regs[base:base+curFn.numParams])
 			}
 
-		case opTailCallVM:
-			cs := &curFn.callSites[inst.imm]
-			calleeVM := cs.subCD.vm
-			p, err := rt.resolveCallSiteParent(cs, curParent)
-			if err != nil {
-				return nil, err
+		case opTailCallVM, opTryTailInvoke:
+			var cd *compiledDef
+			var p *NodeInstance
+			if inst.op == opTryTailInvoke {
+				ref := directCallback(regs[base+int(inst.imm)], int(inst.c))
+				if ref == nil {
+					continue
+				}
+				rt.Stats.DirectCallbacks++
+				cd, p = ref.Compiled, ref.Parent
+				pc += 2
+			} else {
+				cs := &curFn.callSites[inst.imm]
+				cd = cs.subCD
+				var err error
+				p, err = rt.resolveCallSiteParent(cs, curParent)
+				if err != nil {
+					return nil, err
+				}
 			}
+			calleeVM := cd.vm
 			regs = rt.vmRegs
 			n := int(inst.c)
 			srcBase := base + int(inst.b)
@@ -2366,7 +2504,7 @@ func (rt *Runtime) dispatch(entryFrameTop, entrySlotTop int) (Value, error) {
 				for i := 0; i < n; i++ {
 					rt.argStack = append(rt.argStack, fromVMVal(regs[srcBase+i]))
 				}
-				instNode := rt.acquireNode(cs.subCD, p, rt.argStack[argBase:], true)
+				instNode := rt.acquireNode(cd, p, rt.argStack[argBase:], true)
 				rt.popArgStack(argBase)
 				val, err := rt.evalOutput(instNode)
 				if instNode.Escaped {
@@ -2428,14 +2566,27 @@ func (rt *Runtime) dispatch(entryFrameTop, entrySlotTop int) (Value, error) {
 				rt.recordExec(curFn.cd, 0)
 			}
 
-		case opCallVM:
-			cs := &curFn.callSites[inst.imm]
-			calleeCD := cs.subCD
-			calleeVM := calleeCD.vm
-			p, err := rt.resolveCallSiteParent(cs, curParent)
-			if err != nil {
-				return nil, err
+		case opCallVM, opTryInvoke:
+			var calleeCD *compiledDef
+			var p *NodeInstance
+			if inst.op == opTryInvoke {
+				ref := directCallback(regs[base+int(inst.imm)], int(inst.c))
+				if ref == nil {
+					continue
+				}
+				rt.Stats.DirectCallbacks++
+				calleeCD, p = ref.Compiled, ref.Parent
+				pc += 2
+			} else {
+				cs := &curFn.callSites[inst.imm]
+				calleeCD = cs.subCD
+				var err error
+				p, err = rt.resolveCallSiteParent(cs, curParent)
+				if err != nil {
+					return nil, err
+				}
 			}
+			calleeVM := calleeCD.vm
 			regs = rt.vmRegs
 			n := int(inst.c)
 			if calleeVM == nil {
@@ -2478,8 +2629,18 @@ func (rt *Runtime) dispatch(entryFrameTop, entrySlotTop int) (Value, error) {
 					}
 				}
 			}
-			if calleeVM.inline && rt.TraceDefs == nil {
-				if val, ok := inlineInt(calleeVM.code[0], argSlice); ok {
+			if (calleeVM.inline || calleeVM.guard != nil) && rt.TraceDefs == nil {
+				var val vmVal
+				var ok bool
+				if calleeVM.guard != nil {
+					val, ok = calleeVM.guard.eval(argSlice[0])
+					if ok {
+						rt.Stats.InlinedGuards++
+					}
+				} else {
+					val, ok = inlineInt(calleeVM.code[0], argSlice)
+				}
+				if ok {
 					rt.Stats.InlineCalls++
 					rt.Stats.VMCalls++
 					if fr.memoPending {
@@ -2662,6 +2823,7 @@ func (rt *Runtime) DisableIR() {
 		}
 		cd.vm = nil
 		cd.OutputIR = nil
+		cd.producer = nil
 		cd.FastSlotIR = nil
 		cd.RuleExprIRs = nil
 		cd.CondExprIRs = nil

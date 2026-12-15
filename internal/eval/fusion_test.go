@@ -16,6 +16,16 @@ def plus(a,x) { a+x }
 
 func TestFusedPipelines(t *testing.T) {
 	for _, tc := range []struct{ name, src, want string }{
+		{"callback param", `def via(xs,f) { xs |> map(f) |> sum }
+entry via([1,2],twice):`, "6"},
+		{"upstream expression", `def foo(x) { square(x): + 1 }
+entry [1,2] |> map(foo) |> sum`, "7"},
+		{"negated call", `def neg(x) { -square(x): }
+entry [1,2] |> map(neg) |> sum`, "-5"},
+		{"predicate call", `def test(x) { int.is_even(square(x):): }
+entry [1,2] |> filter(test) |> sum`, "2"},
+		{"predicate compare", `def test(x) { square(x): > 1 }
+entry [1,2] |> filter(test) |> sum`, "2"},
 		{"range", `entry range(10): |> map(square) |> filter(even) |> map(twice) |> sum`, "240"},
 		{"nested", `entry sum(map(filter(range(1,5):, int.is_odd):, twice):):`, "8"},
 		{"fold", `def step(a,v) { a*10 + v }
@@ -68,8 +78,6 @@ entry run:`, ""},
  range(7): |> map(square)
 }
 entry run:`, ""},
-		{"callback param", `def via(xs,f) { xs |> map(f) |> sum }
-entry via([1,2],twice):`, ""},
 		{"closure", `def via(k) {
  def add(x) { x+k }
  [1,2,3] |> map(add) |> sum
@@ -93,14 +101,6 @@ entry [1,2] |> map(early) |> map(later) |> sum`, "first-stage"},
 entry [1,0] |> map(bad) |> sum`, "division by zero"},
 		{"dynamic predicate", `def pred(x) { x>1 || is_nil(x): }
 entry [1,2] |> filter(pred) |> sum`, ""},
-		{"upstream expression", `def foo(x) { square(x): + 1 }
-entry [1,2] |> map(foo) |> sum`, ""},
-		{"negated call", `def neg(x) { -square(x): }
-entry [1,2] |> map(neg) |> sum`, ""},
-		{"predicate call", `def test(x) { int.is_even(square(x):): }
-entry [1,2] |> filter(test) |> sum`, ""},
-		{"predicate compare", `def test(x) { square(x): > 1 }
-entry [1,2] |> filter(test) |> sum`, ""},
 		{"seed", `entry [1,2] |> fold(panic("bad seed"):,plus)`, "bad seed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

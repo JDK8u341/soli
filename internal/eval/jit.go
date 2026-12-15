@@ -45,7 +45,7 @@ func (rt *Runtime) runJIT(fn *vmFunc, args []vmVal) {
 			return
 		}
 	}
-	if len(args) > jitMaxArgs || len(args) == 0 || fn.numSlots != 0 || fn.needsOwner {
+	if len(args) > jitMaxArgs || len(args) == 0 || fn.needsOwner {
 		loop.rejected = true
 		return
 	}
@@ -77,8 +77,20 @@ func (rt *Runtime) runJIT(fn *vmFunc, args []vmVal) {
 			return
 		}
 		loop.floats = floats
-		loop.entry = installNativeLoop(fn)
+		candidate := fn
+		expandable := fn.numSlots != 0 || len(fn.callSites) != 0
+		if expandable && floats == 0 {
+			if shadow := rt.fusedNumericLoop(fn); shadow != nil {
+				candidate = shadow
+			}
+		}
+		loop.entry = installNativeLoop(candidate)
 		if loop.entry == 0 {
+			// Integer expansion may still succeed on a later invocation.
+			if expandable && floats != 0 {
+				loop.warm = 0
+				return
+			}
 			loop.rejected = true
 			return
 		}

@@ -1,0 +1,22 @@
+{
+  "type": "array",
+  "items": {
+    "allOf": [
+      {
+        "type": "object",
+        "required": ["id", "role", "score"],
+        "properties": {
+          "id": {"type": "integer", "minimum": 0},
+          "role": {"enum": ["admin", "user", "guest"]},
+          "score": {"type": "number", "minimum": 0, "maximum": 100},
+          "level": {"type": "integer", "minimum": 1}
+        },
+        "additionalProperties": false
+      },
+      {
+        "if": {"properties": {"role": {"const": "admin"}}},
+        "then": {"required": ["level"]}
+      }
+    ]
+  }
+}

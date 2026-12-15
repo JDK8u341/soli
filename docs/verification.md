@@ -16,6 +16,10 @@ Snapshot on 2026-12-15 with Soli 0.4.0-pure, Go 1.27.0 on Windows amd64 and What
 
 [Interpreter and benchmarks](runtime.md) covers deep recursion, error recovery, immutable snapshots, JIT comparisons, and the environment, timings and limitations of the [cross-language suite](../bench/cross/README.md).
 
+[Fusion tests](../internal/eval/deforest_test.go) compare VM, IR and AST results or errors for shared prefixes, renamed fields, empty prefixes, errors on tail demand, argument order and 48 randomized recurrences. A million-element reduction checks frame depth and allocations. [List tests](../internal/eval/packed_list_test.go) verify cross-page reads, persistent edits and snapshots. [Native loop tests](../internal/eval/fusion_jit_test.go) cover helpers, slot references, fallback and tracing.
+
+[Callback tests](../internal/eval/vm_callback_test.go) check stack depth for 150,000 dynamic tail calls, captured variables and retained nodes. [Record tests](../internal/eval/vm_record_test.go) cover aliases, type changes and byte primitive fallback. [Byte](../internal/eval/byte_views_test.go) and [list](../internal/eval/list_set_test.go) tests read older snapshots after branching. The [Node.js regression check](../bench/runtime/README.md) alternates two builds and verifies every output. See [workload results](runtime-workloads.md).
+
 ## Build and test
 
 Run from the repository root. The examples use PowerShell. The race detector needs cgo and a compatible C toolchain. The Windows run used Clang. The linker emitted `LNK4217` for `_errno` and the race tests passed.
@@ -23,6 +27,7 @@ Run from the repository root. The examples use PowerShell. The race detector nee
 ```powershell
 go build -o bin/soli.exe ./cmd/soli
 go vet ./...
+node --test bench/runtime/run.test.mjs
 go test -count=1 -timeout 300s ./...
 go test -count=1 -run '^TestWYPN$' -v ./internal/infer
 $env:CGO_ENABLED = '1'

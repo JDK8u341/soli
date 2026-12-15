@@ -34,10 +34,20 @@ func checkJITReleased(t *testing.T, rt *Runtime) {
 	}
 }
 
+// A non-inlined iteration replaces exactly one VM call.
+func compareJIT(t *testing.T, src string, eligible bool, wantErr ErrCode) *Runtime {
+	t.Helper()
+	rt, control := compareJITExecution(t, src, eligible, wantErr)
+	if rt.Stats.VMCalls+uint64(rt.Stats.JITIterations) != control.Stats.VMCalls {
+		t.Fatalf("%s: VM and native iteration counts diverged: %+v vs %+v", src, rt.Stats, control.Stats)
+	}
+	return rt
+}
+
 // Compare complete tuple displays as well as value equality, to catch even
 // an incorrect result kind in a polymorphic def. TraceDefs is kept off here:
 // recording a precise VM trace intentionally bypasses the native tier.
-func compareJIT(t *testing.T, src string, eligible bool, wantErr ErrCode) *Runtime {
+func compareJITExecution(t *testing.T, src string, eligible bool, wantErr ErrCode) (*Runtime, *Runtime) {
 	t.Helper()
 	rt := jitProgram(t, src)
 	control := New(rt.Program)
@@ -57,10 +67,7 @@ func compareJIT(t *testing.T, src string, eligible bool, wantErr ErrCode) *Runti
 	if (rt.Stats.JITIterations > 0) != (eligible && jitSupported) {
 		t.Fatalf("%s: unexpected native coverage %+v", src, rt.Stats)
 	}
-	if rt.Stats.VMCalls+uint64(rt.Stats.JITIterations) != control.Stats.VMCalls {
-		t.Fatalf("%s: VM and native iteration counts diverged: %+v vs %+v", src, rt.Stats, control.Stats)
-	}
-	return rt
+	return rt, control
 }
 
 func TestJITDifferential(t *testing.T) {
@@ -95,7 +102,7 @@ func TestJITGuardAndFallback(t *testing.T) {
 		{"variable shift", "def f(n,x){n==0 ? x : f(n-1,x>>(n-2)):}\nentry f(5100,-1):", ErrNegShift, false},
 		{"divisor", "def f(n,x){n==0 ? x : f(n-1,x/(n-1)):}\nentry f(2000,0):", ErrDivZero, false},
 		{"return error", "def f(n,x){n==0 ? x/n : f(n-1,x+n):}\nentry f(8021,100):", ErrDivZero, true},
-		{"slot", "def f(n,x){using n+1 -> d\n n<=0 ? x : f(n-1,x+d):}\nentry f(7000,1):", ErrNone, false},
+		{"slot", "def f(n,x){using n+1 -> d\n n<=0 ? x : f(n-1,x+d):}\nentry f(7000,1):", ErrNone, true},
 		{"activation", "def f(n,x){n<=0 ? self.x : f(n-1,x+n):}\nentry f(3000,1):", ErrNone, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) { compareJIT(t, tc.source, tc.native, tc.code) })
@@ -217,12 +224,15 @@ func TestJITRandomIntLoops(t *testing.T) {
 }
 
 func BenchmarkJIT(b *testing.B) {
-	for _, tc := range []struct{ name, expr string }{
-		{"sum", "x+n"},
-		{"mix", "((x^(x>>>13))*1664525+1013904223)&2147483647"},
-		{"damp", "(x+(n&255))*0.9999997"},
+	for _, tc := range []struct{ name, defs, slots, expr string }{
+		{"sum", "", "", "x+n"},
+		{"mix", "", "", "((x^(x>>>13))*1664525+1013904223)&2147483647"},
+		{"damp", "", "", "(x+(n&255))*0.9999997"},
+		{"helper", "def add(a,b){a+b}\n", "", "add(x,n):"},
+		{"slot", "", "using x+n -> next\n", "next"},
+		{"chain", "def scramble(x){x^(x>>>13)}\ndef step(x){scramble(x):*1664525+1013904223}\n", "using step(x): -> mixed\n", "mixed&2147483647"},
 	} {
-		p := jitProgram(b, "def f(n,x){n<=0 ? x : f(n-1,"+tc.expr+") :}\nentry f(1000000,123456789):").Program
+		p := jitProgram(b, tc.defs+"def f(n,x){"+tc.slots+"n<=0 ? x : f(n-1,"+tc.expr+") :}\nentry f(1000000,123456789):").Program
 		for _, jit := range []bool{false, true} {
 			mode := "VM"
 			if jit {

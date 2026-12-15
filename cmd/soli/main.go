@@ -150,14 +150,14 @@ func cmdRun(args []string) int {
 	}
 
 	if showStats {
-		fmt.Fprintf(os.Stderr, "\n[soli stats] elapsed=%s memo_hits=%d memo_misses=%d auto_hits=%d auto_misses=%d auto_evictions=%d local_new=%d thunks_forced=%d dialogue_steps=%d vm_calls=%d ir_calls=%d peak_frames=%d peak_regs=%d peak_host_depth=%d jit_compiles=%d jit_iterations=%d fused_pipelines=%d list_build_steps=%d list_scan_steps=%d specialized=%d inline_calls=%d fast_branches=%d\n",
+		fmt.Fprintf(os.Stderr, "\n[soli stats] elapsed=%s memo_hits=%d memo_misses=%d auto_hits=%d auto_misses=%d auto_evictions=%d local_new=%d thunks_forced=%d dialogue_steps=%d vm_calls=%d ir_calls=%d peak_frames=%d peak_regs=%d peak_host_depth=%d jit_compiles=%d jit_iterations=%d fused_pipelines=%d list_build_steps=%d list_scan_steps=%d specialized=%d inline_calls=%d fast_branches=%d scalar_steps=%d cross_def_fusions=%d stream_loops=%d stream_steps=%d elided_lists=%d small_records=%d type_tests=%d fast_primitives=%d byte_scan_steps=%d inlined_guards=%d direct_callbacks=%d\n",
 			elapsed.Round(time.Microsecond),
 			rt.Stats.MemoHits,
 			rt.Stats.MemoMisses,
 			rt.Stats.AutoHits, rt.Stats.AutoMisses, rt.Stats.AutoEvictions,
 			rt.Stats.LocalNewNodes,
 			rt.Stats.ThunksForced,
-			rt.Stats.DialogueSteps, rt.Stats.VMCalls, rt.Stats.IRCalls, rt.Stats.PeakFrames, rt.Stats.PeakRegisters, rt.Stats.PeakHostDepth, rt.Stats.JITCompiles, rt.Stats.JITIterations, rt.Stats.FusedPipelines, rt.Stats.ListBuildSteps, rt.Stats.ListScanSteps, rt.Stats.Specialized, rt.Stats.InlineCalls, rt.Stats.FastBranches,
+			rt.Stats.DialogueSteps, rt.Stats.VMCalls, rt.Stats.IRCalls, rt.Stats.PeakFrames, rt.Stats.PeakRegisters, rt.Stats.PeakHostDepth, rt.Stats.JITCompiles, rt.Stats.JITIterations, rt.Stats.FusedPipelines, rt.Stats.ListBuildSteps, rt.Stats.ListScanSteps, rt.Stats.Specialized, rt.Stats.InlineCalls, rt.Stats.FastBranches, rt.Stats.ScalarSteps, rt.Stats.CrossDefFusions, rt.Stats.StreamLoops, rt.Stats.StreamSteps, rt.Stats.ElidedLists, rt.Stats.SmallRecords, rt.Stats.TypeTests, rt.Stats.FastPrimitives, rt.Stats.ByteScanSteps, rt.Stats.InlinedGuards, rt.Stats.DirectCallbacks,
 		)
 	}
 	return 0

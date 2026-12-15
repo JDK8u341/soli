@@ -33,6 +33,9 @@ func (rt *Runtime) promote(fn *vmFunc) {
 		return
 	}
 	fn.hot = fn.code
+	if fn.guard = rt.compileGuard(fn); fn.guard != nil {
+		rt.Stats.Specialized++
+	}
 	// One unboxed arithmetic instruction followed by return. Called after
 	// argument evaluation and memo lookup, with ordinary publication on success.
 	if len(fn.code) == 2 && !fn.needsOwner && fn.numSlots == 0 && !fn.entry {

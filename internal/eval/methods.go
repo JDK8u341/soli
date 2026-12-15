@@ -523,6 +523,68 @@ func builtinListPrimitives() map[string]*BuiltinDef {
 	}
 }
 
+// A string slice is indexed by rune. Positive positions count from the
+// left, negative ones from the right. Stay in the original UTF-8 bytes
+// until both bounds have been found, even for a very small suffix.
+func runeOffset(s string, index int64) int {
+	if index < 0 {
+		i := len(s)
+		for index < 0 && i > 0 {
+			_, n := utf8.DecodeLastRuneInString(s[:i])
+			i -= n
+			index++
+		}
+		return i
+	}
+	for i := range s {
+		if index == 0 {
+			return i
+		}
+		index--
+	}
+	return len(s)
+}
+
+func sliceString(s string, start, end int64) string {
+	var lo, hi int
+	switch {
+	case start >= 0 && end >= 0:
+		if end <= start {
+			return ""
+		}
+		lo = runeOffset(s, start)
+		hi = lo + runeOffset(s[lo:], end-start)
+	case start < 0 && end < 0:
+		if end <= start {
+			return ""
+		}
+		hi = runeOffset(s, end)
+		lo = runeOffset(s[:hi], start-end)
+	default:
+		lo, hi = runeOffset(s, start), runeOffset(s, end)
+	}
+	if lo >= hi {
+		return ""
+	}
+	part := s[lo:hi]
+	// bytes.to_str can supply arbitrary bytes. Preserve one replacement
+	// character per malformed byte as in string([]rune(s)[start:end]).
+	if !utf8.ValidString(part) {
+		return string([]rune(part))
+	}
+	if len(part) == len(s) {
+		return s
+	}
+	return strings.Clone(part)
+}
+
+var asciiStrings = func() (items [utf8.RuneSelf]Value) {
+	for i := range items {
+		items[i] = StrVal{V: string(rune(i))}
+	}
+	return
+}()
+
 // builtinStrPrimitives returns the Go-implemented built-in nested defs merged onto `str`.
 func builtinStrPrimitives() map[string]*BuiltinDef {
 	asStr := func(name string, v Value) (string, error) {
@@ -640,17 +702,15 @@ func builtinStrPrimitives() map[string]*BuiltinDef {
 			if err != nil {
 				return nil, err
 			}
-			var parts []string
+			parts := strings.SplitSeq(s, sep)
 			if sep == "" {
-				parts = strings.Fields(s)
-			} else {
-				parts = strings.Split(s, sep)
+				parts = strings.FieldsSeq(s)
 			}
-			elems := make([]Value, len(parts))
-			for i, p := range parts {
-				elems[i] = StrVal{V: p}
+			out := newListBuilder(1)
+			for p := range parts {
+				out.append(StrVal{V: p})
 			}
-			return NewListVal(elems), nil
+			return out.finish(), nil
 		}),
 		"replace": fastBuiltin("replace", 3, func(rt *Runtime, args []Value) (Value, error) {
 			s, err := asStr("replace", args[0])
@@ -677,21 +737,22 @@ func builtinStrPrimitives() map[string]*BuiltinDef {
 			if !ok1 || !ok2 {
 				return nil, fmt.Errorf("str.slice(s, start, end): expects Int bounds")
 			}
-			runes := []rune(s)
-			lo, hi := clampSliceBounds(len(runes), start.V, end.V)
-			return StrVal{V: string(runes[lo:hi])}, nil
+			return StrVal{V: sliceString(s, start.V, end.V)}, nil
 		}),
 		"chars": fastBuiltin("chars", 1, func(rt *Runtime, args []Value) (Value, error) {
 			s, err := asStr("chars", args[0])
 			if err != nil {
 				return nil, err
 			}
-			runes := []rune(s)
-			elems := make([]Value, len(runes))
-			for i, r := range runes {
-				elems[i] = StrVal{V: string(r)}
+			out := newListBuilder(len(s))
+			for _, r := range s {
+				if r < utf8.RuneSelf {
+					out.append(asciiStrings[r])
+				} else {
+					out.append(StrVal{V: string(r)})
+				}
 			}
-			return NewListVal(elems), nil
+			return out.finish(), nil
 		}),
 		"index_of": fastBuiltin("index_of", 2, func(rt *Runtime, args []Value) (Value, error) {
 			s, err := asStr("index_of", args[0])

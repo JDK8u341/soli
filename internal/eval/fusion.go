@@ -16,6 +16,7 @@ type fusedInt func(int64, int64) int64
 type fusedPred func(int64) bool
 
 type fusedStage struct {
+	body      fastExpr
 	op        *BuiltinDef
 	args      []Value // remaining static arguments for ordinary execution
 	transform fusedInt
@@ -23,6 +24,8 @@ type fusedStage struct {
 }
 
 type fusionPlan struct {
+	scalar    *scalarPipeline
+	cross     bool
 	fromRange bool
 	stages    []fusedStage
 	reduce    fusedInt
@@ -32,18 +35,11 @@ type fusionPlan struct {
 // Runs once after resolving all user definitions, including forward refs.
 // Only the runtime's private IR is rewritten. The AST remains the oracle.
 func (rt *Runtime) prepareFusion() {
+	var defs []*compiledDef
 	var visit func(*compiledDef)
 	visit = func(cd *compiledDef) {
-		rt.fuse(&cd.OutputIR)
-		for i := range cd.RuleExprIRs {
-			rt.fuse(&cd.RuleExprIRs[i])
-		}
-		// The simple-slot shortcut aliases the expression of its rule.
-		for i, ir := range cd.FastSlotIR {
-			if ir != nil {
-				cd.FastSlotIR[i] = cd.RuleExprIRs[cd.SlotRules[i][0].ruleIdx]
-			}
-		}
+		defs = append(defs, cd)
+		cd.producer = rt.recognizeProducer(cd)
 		for _, sub := range cd.NestedDefs {
 			visit(sub)
 		}
@@ -51,15 +47,47 @@ func (rt *Runtime) prepareFusion() {
 	for _, cd := range rt.TopDefs {
 		visit(cd)
 	}
-	for _, e := range rt.Entries {
-		expr := rt.compileExprIR(e.Expr, nil, false, -1)
-		if rt.fuse(&expr) {
-			if rt.fusedEntries == nil {
-				rt.fusedEntries = make(map[*ast.EntryDecl]fastExpr)
-			}
-			rt.fusedEntries[e] = expr
+
+	// Discover all plans before committing any rewrite. A caller must see
+	// the original producer body even when that def was visited first.
+	var pending []fusionEdit
+	for _, cd := range defs {
+		rt.fuse(&cd.OutputIR, &pending)
+		for i := range cd.RuleExprIRs {
+			rt.fuse(&cd.RuleExprIRs[i], &pending)
 		}
 	}
+	entries := make([]fastExpr, len(rt.Entries))
+	for i, e := range rt.Entries {
+		entries[i] = rt.compileExprIR(e.Expr, nil, false, -1)
+		if !rt.fuse(&entries[i], &pending) {
+			entries[i] = nil
+		}
+	}
+	for _, edit := range pending {
+		*edit.slot = edit.plan
+	}
+	for _, cd := range defs {
+		for i, ir := range cd.FastSlotIR {
+			if ir != nil {
+				cd.FastSlotIR[i] = cd.RuleExprIRs[cd.SlotRules[i][0].ruleIdx]
+			}
+		}
+	}
+	for i, ir := range entries {
+		if ir == nil {
+			continue
+		}
+		if rt.fusedEntries == nil {
+			rt.fusedEntries = make(map[*ast.EntryDecl]fastExpr)
+		}
+		rt.fusedEntries[rt.Entries[i]] = ir
+	}
+}
+
+type fusionEdit struct {
+	slot *fastExpr
+	plan fastExpr
 }
 
 func (rt *Runtime) evalEntryFused(e *ast.EntryDecl) (Value, error) {
@@ -71,14 +99,14 @@ func (rt *Runtime) evalEntryFused(e *ast.EntryDecl) (Value, error) {
 
 // Look for maximal pipelines first. Only descend into value positions.
 // Do not look through an alias or rewrite the constructor of a shared node.
-func (rt *Runtime) fuse(slot *fastExpr) bool {
+func (rt *Runtime) fuse(slot *fastExpr, pending *[]fusionEdit) bool {
 	if plan := rt.fusionCandidate(*slot); plan != nil {
-		*slot = plan
+		*pending = append(*pending, fusionEdit{slot, plan})
 		return true
 	}
 	changed := false
 	child := func(p *fastExpr) {
-		if rt.fuse(p) {
+		if rt.fuse(p, pending) {
 			changed = true
 		}
 	}
@@ -147,13 +175,28 @@ func fusionCall(expr fastExpr) (b *BuiltinDef, src fastExpr, rest []fastExpr, po
 	return nil, nil, nil, token.Pos{}
 }
 
-func (rt *Runtime) fusionCandidate(expr fastExpr) *irDirectBuiltinCall {
-	b, source, rest, pos := fusionCall(expr)
-	if b == nil {
+func (rt *Runtime) fusionCandidate(expr fastExpr) fastExpr {
+	switch expr.(type) {
+	case *irPipe, *irTrigger, *irDirectBuiltinCall:
+	default:
 		return nil
 	}
-	builtins := rt.Builtins
+	exprRoot := expr
+	in := fusionInline{remaining: inlineBudget}
+	candidate := in.peel(expr)
+	b, source, rest, pos := fusionCall(candidate)
 	var p fusionPlan
+	if b == nil {
+		dc, ok := rt.recursiveFold(candidate, &p)
+		if !ok {
+			return nil
+		}
+		expr, pos = dc.args[0], dc.pos
+		candidate = in.peel(expr)
+		b, source, rest, _ = fusionCall(candidate)
+	}
+	builtins := rt.Builtins
+	list := rt.TopDefs["list"]
 	var args []fastExpr
 	for b != nil {
 		if b == builtins["range"] && len(rest) <= 2 {
@@ -167,7 +210,9 @@ func (rt *Runtime) fusionCandidate(expr fastExpr) *irDirectBuiltinCall {
 		stage := fusedStage{op: b}
 		switch {
 		case b == builtins["map"] || b == builtins["filter"]:
-			fn, body := fusionCallback(rest[0], 1)
+			fn, body, cross := fusionCallback(rest[0], 1)
+			stage.body = body
+			p.cross = p.cross || cross
 			if fn != nil {
 				stage.args = []Value{fn}
 				if b == builtins["map"] {
@@ -176,6 +221,22 @@ func (rt *Runtime) fusionCandidate(expr fastExpr) *irDirectBuiltinCall {
 					stage.keep = rt.predicateExpr(body)
 				}
 			}
+		case len(p.stages) == 0 && (b == builtins["len"] || list != nil && b == list.BuiltinNested["len"]):
+			p.reduce = func(a, x int64) int64 { return a + 1 }
+		case len(p.stages) == 0 && b == builtins["count"]:
+			fn, body, cross := fusionCallback(rest[0], 1)
+			pred := rt.predicateExpr(body)
+			if fn == nil || pred == nil {
+				return nil
+			}
+			p.cross = p.cross || cross
+			stage.args = []Value{fn}
+			p.reduce = func(a, x int64) int64 {
+				if pred(x) {
+					return a + 1
+				}
+				return a
+			}
 		case len(p.stages) == 0 && b == builtins["sum"]:
 			p.reduce = func(a, x int64) int64 { return a + x }
 		case len(p.stages) == 0 && b == builtins["product"]:
@@ -183,7 +244,9 @@ func (rt *Runtime) fusionCandidate(expr fastExpr) *irDirectBuiltinCall {
 			p.seed = 1
 		case len(p.stages) == 0 && b == builtins["fold"]:
 			seed, ok := literalInt(rest[0])
-			fn, body := fusionCallback(rest[1], 2)
+			fn, body, cross := fusionCallback(rest[1], 2)
+			stage.body = body
+			p.cross = p.cross || cross
 			if !ok || fn == nil {
 				return nil
 			}
@@ -196,33 +259,61 @@ func (rt *Runtime) fusionCandidate(expr fastExpr) *irDirectBuiltinCall {
 		}
 		p.stages = append(p.stages, stage)
 		expr = source
-		b, source, rest, _ = fusionCall(expr)
+		candidate = in.peel(expr)
+		b, source, rest, _ = fusionCall(candidate)
 	}
-	if len(p.stages) == 0 || len(p.stages) == 1 && !p.fromRange {
+	if len(p.stages) == 0 {
 		return nil
 	}
-	if !p.fromRange {
-		args = []fastExpr{expr}
-	}
 	slices.Reverse(p.stages)
+	// Keep an already self-contained pipeline in its original unary
+	// caller. Removing only that call would lose its trace and caching
+	// boundary without eliminating a single intermediate list.
+	if tr, ok := exprRoot.(*irTrigger); ok && in.calls == 1 && !p.fromRange {
+		if dc, ok := tr.target.(*irDirectDefCall); ok && len(dc.args) == 1 && expr == dc.args[0] && candidate == expr {
+			if inner, ok := expr.(*irTrigger); !ok || !isProducerCall(inner.target) {
+				return nil
+			}
+		}
+	}
+	p.cross = p.cross || in.calls > 0
+	if !p.fromRange {
+		if tr, ok := candidate.(*irTrigger); ok {
+			if dc, ok := tr.target.(*irDirectDefCall); ok && dc.subCD.producer != nil && dc.subCD.producer.list {
+				p.cross = true
+				p.scalar = rt.compileScalar(p.stages)
+				return &irConsume{target: dc, plan: &p, pos: pos}
+			}
+		}
+		if len(p.stages) < 2 {
+			return nil
+		}
+		args = []fastExpr{expr}
+	} else {
+		p.scalar = rt.compileScalar(p.stages)
+	}
 	// Reuse the ordinary FastCall ABI for both IR and VM. The synthetic
 	// builtin is local to this call site and never visible to Soli code.
 	return &irDirectBuiltinCall{pos: pos, b: &BuiltinDef{Name: "$fused", ParamCount: len(args), FastCall: p.run}, args: args}
 }
 
-func fusionCallback(expr fastExpr, arity int) (Value, fastExpr) {
+func isProducerCall(expr fastExpr) bool {
+	dc, ok := expr.(*irDirectDefCall)
+	return ok && dc.subCD.producer != nil && dc.subCD.producer.list
+}
+
+func fusionCallback(expr fastExpr, arity int) (Value, fastExpr, bool) {
 	switch f := expr.(type) {
 	case *irTopDef:
-		d := f.cd
-		if len(d.Params) == arity && d.OutputIR != nil && !d.UsesSelf && !d.HasDefaults && d.SlotCount == 0 {
-			return &DefRefVal{Name: d.Decl.Name, Compiled: d}, d.OutputIR
+		if body, cross := scalarBody(f.cd, arity); body != nil {
+			return &DefRefVal{Name: f.cd.Decl.Name, Compiled: f.cd}, body, cross
 		}
 	case *irBuiltinDef:
 		if arity == 1 && f.b.ParamCount == 1 {
-			return f.ref, &irDirectBuiltinCall{b: f.b, args: []fastExpr{&irDefParam{}}}
+			return f.ref, &irDirectBuiltinCall{b: f.b, args: []fastExpr{&irDefParam{}}}, false
 		}
 	}
-	return nil, nil
+	return nil, nil, false
 }
 
 // Non-integer input invalidates specialization. The original stages run
@@ -240,63 +331,105 @@ func (p *fusionPlan) ordinary(rt *Runtime, v Value) (Value, error) {
 }
 
 func (p *fusionPlan) run(rt *Runtime, args []Value) (Value, error) {
-	stages, acc := p.stages, p.seed
-	if p.reduce != nil {
-		stages = stages[:len(stages)-1]
-	}
-	var out listBuilder
-	step := func(x int64) {
-		for i := range stages {
-			s := &stages[i]
-			if s.keep != nil {
-				if !s.keep(x) {
-					return
-				}
-			} else {
-				x = s.transform(x, 0)
-			}
-		}
-		if p.reduce != nil {
-			acc = p.reduce(acc, x)
-		} else {
-			out.append(boxInt(x))
-		}
-	}
 	if p.fromRange {
 		r, err := rangeArgs(args)
 		if err != nil {
 			return nil, err
 		}
-		out = newListBuilder(r.count)
-		x := r.start
-		for range r.count {
-			step(x)
-			x += r.step
+		return p.collect(rt, intSource{intRange: r}), nil
+	}
+	src, ok := args[0].(*ListVal)
+	if !ok {
+		return p.ordinary(rt, args[0])
+	}
+	v := p.collect(rt, intSource{intRange: intRange{count: src.Len()}, xs: src})
+	if v == nil {
+		return p.ordinary(rt, src)
+	}
+	return v, nil
+}
+
+// collect is shared by eager ranges, integer lists and recursive producers.
+// The only value published is the requested final list or scalar.
+func (p *fusionPlan) collect(rt *Runtime, src intSource) Value {
+	if src.xs == nil && src.next == nil && len(src.maps) == 0 && p.scalar != nil {
+		p.account(rt)
+		rt.Stats.ScalarSteps += uint64(src.count)
+		return p.scalar.run(rt, src.intRange, p.seed)
+	}
+	stages, acc := p.stages, p.seed
+	if p.reduce != nil {
+		stages = stages[:len(stages)-1]
+	}
+	out := newIntListBuilder(src.count)
+	if src.xs == nil && src.next == nil && len(src.maps) == 0 && len(stages) == 0 {
+		x := src.start
+		switch {
+		case p.reduce == nil:
+			for range src.count {
+				out.append(x)
+				x += src.step
+			}
+		case p.stages[0].op == rt.Builtins["len"] || rt.TopDefs["list"] != nil && p.stages[0].op == rt.TopDefs["list"].BuiltinNested["len"]:
+			acc = int64(src.count)
+		case p.stages[0].op == rt.Builtins["sum"]:
+			for range src.count {
+				acc += x
+				x += src.step
+			}
+		case p.stages[0].op == rt.Builtins["product"]:
+			for range src.count {
+				acc *= x
+				x += src.step
+			}
+		default:
+			for range src.count {
+				acc = p.reduce(acc, x)
+				x += src.step
+			}
 		}
 	} else {
-		src, ok := args[0].(*ListVal)
-		if !ok {
-			return p.ordinary(rt, args[0])
-		}
-		out = newListBuilder(src.Len())
-		src.ForEach(func(_ int, v Value) bool {
-			el, integer := v.(IntVal)
-			if !integer {
-				ok = false
-				return false
+		step := func(x int64) {
+			for i := range stages {
+				s := &stages[i]
+				if s.keep != nil {
+					if !s.keep(x) {
+						return
+					}
+				} else {
+					x = s.transform(x, 0)
+				}
 			}
-			step(el.V)
-			return true
-		})
-		if !ok {
-			return p.ordinary(rt, src)
+			if p.reduce != nil {
+				acc = p.reduce(acc, x)
+			} else {
+				out.append(x)
+			}
+		}
+		if !src.each(step) {
+			return nil
 		}
 	}
-	rt.Stats.FusedPipelines++
-	if p.reduce != nil {
-		return boxInt(acc), nil
+	if len(p.stages) > 0 {
+		p.account(rt)
 	}
-	return out.finish(), nil
+	if p.reduce != nil {
+		return boxInt(acc)
+	}
+	return out.finish()
+}
+
+func (p *fusionPlan) account(rt *Runtime) {
+	rt.Stats.FusedPipelines++
+	if p.cross {
+		rt.Stats.CrossDefFusions++
+	}
+	// Each gap between two stages, plus an initial range if present,
+	// would otherwise contain a separate List.
+	rt.Stats.ElidedLists += uint64(len(p.stages) - 1)
+	if p.fromRange {
+		rt.Stats.ElidedLists++
+	}
 }
 
 func literalInt(e fastExpr) (int64, bool) {

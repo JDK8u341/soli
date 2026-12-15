@@ -455,10 +455,10 @@ func builtinRange() *BuiltinDef {
 			if err != nil {
 				return nil, err
 			}
-			out := newListBuilder(r.count)
+			out := newIntListBuilder(r.count)
 			x := r.start
 			for range r.count {
-				out.append(boxInt(x))
+				out.append(x)
 				x += r.step
 			}
 			return out.finish(), nil
@@ -1129,6 +1129,9 @@ func builtinSum() *BuiltinDef {
 				return nil, fmt.Errorf("sum: expected List, got %s", v.TypeName())
 			}
 			var intAcc int64
+			if lv.forEachInt(func(x int64) { intAcc += x }) {
+				return boxInt(intAcc), nil
+			}
 			var floatAcc float64
 			isFloat := false
 			var typeErr error
@@ -1174,6 +1177,9 @@ func builtinProduct() *BuiltinDef {
 				return nil, fmt.Errorf("product: expected List, got %s", v.TypeName())
 			}
 			var intAcc int64 = 1
+			if lv.forEachInt(func(x int64) { intAcc *= x }) {
+				return boxInt(intAcc), nil
+			}
 			var floatAcc float64 = 1
 			isFloat := false
 			var typeErr error

@@ -7,7 +7,7 @@
 ```sh
 go run ./cmd/soli run --stats examples/nats.soli
 go run ./cmd/soli run --stats --types --no-jit examples/nats.soli
-go test ./internal/eval -run '^$' -bench 'Benchmark(Nats|RangeMapFilterSum|ListConstruction|ListPushLoop|JIT)' -benchmem -benchtime=200ms -count=3
+go test ./internal/eval -run '^$' -bench 'Benchmark(Deforestation|ScalarReductions|IntegerMaterializeAndRead|Nats|RangeMapFilterSum|ListConstruction|ListPushLoop|JIT)' -benchmem -benchtime=200ms -count=3
 ```
 
 `--stats` 写入标准错误。`elapsed` 从创建运行时前开始，包含执行与清理，不含读取源码、检查和类型推导。`--no-jit` 只关闭原生编译，仍然保留虚拟机特化、列表优化和管道融合。
@@ -19,6 +19,9 @@ go test ./internal/eval -run '^$' -bench 'Benchmark(Nats|RangeMapFilterSum|ListC
 | `specialized`、`inline_calls`、`fast_branches` | 特化次数、内联调用次数和走快速路径的分支次数 |
 | `jit_compiles`、`jit_iterations` | 已安装的原生循环数、原生执行并提交的迭代次数 |
 | `fused_pipelines`、`list_build_steps`、`list_scan_steps` | 融合执行次数，以及批量构造或扫描的元素数 |
+| `cross_def_fusions`、`elided_lists` | 跨定义的融合执行次数，以及省下的中间列表个数。后者按阶段之间的列表计数 |
+| `stream_loops`、`stream_steps` | 识别到的递归生产循环的执行次数和迭代总步数 |
+| `scalar_steps` | 使用有限差分的流水线处理的输入项数 |
 
 ## 求值和内存
 
@@ -30,11 +33,53 @@ go test ./internal/eval -run '^$' -bench 'Benchmark(Nats|RangeMapFilterSum|ListC
 
 [List](../internal/eval/plist.go) 以两个分支因子为 16 的持久化向量表示，前半部分倒序存放。`concat([head], tail)` 可以共享已有的尾部。私有构造器填满叶块再发布，已发布的快照不会被覆盖。只有符合条件的计数循环才会批量追加或读取整数。遇到不支持的值或下标，会从当前迭代回到普通指令。`IArray` 迭代切换历史版本，使用常数额外工作空间。
 
-[管道融合](../internal/eval/fusion.go)只合并能够证明会终止且不会报错的整数运算。例如 `range`、`map`、`filter` 接 `sum`、`product` 或受支持的 `fold`。遇到混合输入时复用已求值的源，按原顺序执行各阶段。单次 `range` 限制为 16,777,216 项，避免极端输入造成溢出或巨额分配，融合路径也遵守该限制。
+由 `range` 和融合循环生成的整数列表可以使用[紧凑存储](../internal/eval/packed_list.go)。每页最多 4,096 个 64 位整数，读取时直接定位到页和页内偏移。修改快照只复制受影响的路径或尾块，共享的页保持只读。来自外部的列表、混合类型列表和用户可见的快照仍遵守原来的 `List` 语义。
+
+## 记录、回调与字节处理
+
+可以用 [`bench/runtime`](../bench/runtime/README.zh-CN.md) 里的实际程序观察优化。测试时请保留 `--stats`。下列计数器反映实际经过的路径，不能直接相加当作节省的分配次数。
+
+| 计数器 | 含义 |
+|---|---|
+| `small_records` | 以紧凑形式创建的小记录数。没有输出、槽或嵌套定义，且提供了全部 1 至 3 个参数时可用 |
+| `direct_callbacks` | 已知实参的动态调用直接进入虚拟机的次数，包括可复用当前帧的尾调用 |
+| `type_tests` | `type_of(x):` 和字符串常量比较时直接检查运行时类型的次数 |
+| `inlined_guards` | 在调用处计算的热谓词次数，包括类型判断和 0 至 255 的整数分类 |
+| `fast_primitives` | 从寄存器直接执行的 `is`、`is_nil` 及部分字节操作次数 |
+| `byte_scan_steps` | 字节归约循环中批量执行的步数，普通指令执行的迭代另计 |
+
+[记录](../internal/eval/vm_record.go)经过函数调用或返回时可以只携带定义、父节点、身份和字段。读取字段时，虚拟机按该读点上次遇到的定义验证布局。切换到不同定义后重新查找。记录交给常规内建、写入集合或从入口返回时，所有别名共享同一个完整节点。零参单例和有惰性槽的节点仍走原来的路径。
+
+[动态回调](../internal/eval/vm.go)在求值被调对象和参数之后才决定能否直接执行。只有构造后立即取值的调用才会省掉临时节点。闭包保留实际捕获的父节点。命名参数、需要补默认值、依赖 `self` 及其他无法直接执行的调用，使用已求出的实参继续常规求值。只构造后保留的节点仍然惰性求值。
+
+[字节串](../internal/eval/handles.go)使用不可变前缀和连续尾块。旧快照分叉时保留原数据。极小的切片可以把描述信息与数据放进同一块内存。[`str.slice`](../internal/eval/methods.go)按 Unicode 码点定位，负索引从末尾向前扫描。[索引归约](../internal/eval/list_scan.go)在每次读之前检查下标，遇到负索引或越界就退回当前步的原始指令，结束表达式始终由程序原样执行。
+
+[持久化列表](../internal/eval/plist.go)可暂存一次对大向量中标量位置的更新。连续写相同位置时共享原树，换位置或调整树结构时再合入，避免构成更新链。每层的 16 个分支分成 4 组。复制路径时仅复制组索引和命中的子组。这样可以减少随机写入复制的字节数，代价是多分配小对象，读取时多一次间接寻址。
+
+[实际程序的对测结果](runtime-workloads.zh-CN.md)列出了七个用例的耗时、分配和测试限制。
+
+## 让生产和消费在一个循环里完成
+
+```soli
+def square(x) { x*x }
+def prefix(n) { stream.take(n, stream.nats(1)): }
+def total(xs) { list.is_empty(xs): ? 0 : list.head(xs): + total(list.tail(xs):): }
+entry host.write_stdout("{prefix(4): |> map(square) |> total}\n", host.done())
+```
+
+结果为 `30`。可以在 `--stats` 里看到一次跨定义融合、四步流迭代和两个省下的列表。把插值内容改成 `{prefix(4):}` 时，调用者需要完整的 `[1, 2, 3, 4]`，运行时直接填入最后那份列表。
+
+1. [展开定义](../internal/eval/fusion_inline.go)时只查看静态可解析的调用。编译器限制展开量，保留严格实参的求值次序，拒绝会丢失或重复计算的替换。只对单条无守卫的简单 `using` 做替换。
+2. [识别递归](../internal/eval/producer.go)时匹配倒计数、空列表和递归拼接，或整数加法、乘法归约。[流](../internal/eval/stream_fusion.go)可以携带一个或两个整数状态，也可以使用受支持的惰性映射。字段名来自调用点。每步先用旧状态求出结果和全部新状态，再继续迭代。仅在执行时确认参数和流形状后才跳过中间节点。
+3. [管道融合](../internal/eval/fusion.go)支持整数 `range`、`map`、`filter`，以及 `sum`、`product`、`len`、`count`、部分 `fold` 和[递归消费列表的定义](../internal/eval/recursive_fold.go)。带累加器的归约按原次序更新。等差输入上的部分二次及以下多项式可以用[有限差分](../internal/eval/fusion_scalar.go)逐项更新，保留 64 位整数回绕语义。
+
+不能证明运算会终止且不会报错时，按原顺序执行。混合输入回退时复用已经求值的源。共享前缀仍然发布并缓存其结果。浮点递归、任意闭包、可能报错的回调和依赖 I/O 的计算都不能依赖这项优化。单次 `range` 的上限仍为 16,777,216 项。递归前缀超过这个长度时先按原程序执行，仍受调用帧预算约束。
+
+设计参考了 GHC 的 [foldr/build 规则](https://ghc.gitlab.haskell.org/ghc/doc/users_guide/exts/rewrite_rules.html)和 [worker/wrapper 变换](https://ghc.gitlab.haskell.org/ghc/doc/users_guide/using-optimisation.html#ghc-flag-fworker-wrapper)，以及 SBCL 对[专用数组](https://www.sbcl.org/manual/#Efficiency)和[模运算](https://www.sbcl.org/manual/index.html#Modular-Arithmetic)的处理。Soli 在私有中间表示中匹配递归结构，运行时检查数值标签。用户不需要写重写规则或类型标注。
 
 ## 热点数值循环
 
-虚拟机会根据严格类型推导的提示或运行中的调用情况，尝试内联短整数表达式和合并比较分支。实际参数仍需通过类型检查。Windows x64 还提供[原生 JIT](../internal/eval/jit.go)。一个定义累计走过 1,024 次自尾调用后，若满足条件，会编译为 x64 机器码。它支持 1 至 4 个类型稳定的整数或双精度参数、整数循环条件、部分加减乘和位运算。浮点路径用 SSE2 分步舍入。除法、任意调用、惰性槽和需要捕获节点的循环不进入这一层。
+虚拟机会根据严格类型推导的提示或运行中的调用情况，尝试内联短整数表达式和合并比较分支。实际参数仍需通过类型检查。Windows x64 还提供[原生 JIT](../internal/eval/jit.go)。一个定义累计走过 1,024 次自尾调用后，若满足条件，会编译为 x64 机器码。它支持 1 至 4 个类型稳定的整数或双精度参数、整数循环条件、部分加减乘和位运算。浮点路径用 SSE2 分步舍入。[整数循环](../internal/eval/fusion_jit.go)可展开纯整数辅助定义和仅使用一次的简单槽。JIT 为展开结果单独生成字节码，保留原程序处理退出、追踪和报错。除法、动态调用、共享槽和需要捕获节点的循环仍由解释器执行。
 
 每批最多运行 4,096 步，入口执行期间同时最多保留 32 段原生循环。代码页先可写，发布前改成只读可执行。原生代码只接触独立的数值副本。类型不匹配或平台不支持时走虚拟机。批次产生非有限浮点结果时丢弃这批结果，交由虚拟机重算。
 
@@ -42,7 +87,58 @@ go test ./internal/eval -run '^$' -bench 'Benchmark(Nats|RangeMapFilterSum|ListC
 
 [差分用例](../internal/eval/vm_diff_test.go)把同一程序交给字节码、中间表示和语法树求值器，比较返回值或错误，包含 300 个固定种子的随机程序。[深递归测试](../internal/eval/activation_test.go)覆盖 10,000 层的非尾调用、互递归、守卫、闭包、解构和跨节点取值，并验证超过预算后仍能执行其他入口。[JIT 测试](../internal/eval/jit_test.go)核对整型回绕、浮点逐位结果、批次边界、类型变化、回退与资源释放。
 
-## 2026 年 12 月 15 日的测量
+## 融合实测 · 2026 年 12 月 15 日
+
+用提交 `4bf4905` 的源码归档构建对照版本。Windows x64、Ryzen 7 8745H、Go 1.27.0、Clang 22.1.8、Node.js 24.11.1、GHC 9.6.7 和 SBCL 2.5.11。[测试程序](../bench/cross/kernels.soli)两版相同。运行[跨语言测试](../bench/cross/README.zh-CN.md)时指定 `--functional --baseline <旧版路径> --runs 5`，校验了 648 个答案。另在 WSL 中用 GHC 重算 49 组输入，不混用两边的计时。
+
+### 常驻进程的耗时中位数（毫秒）
+
+每轮更换种子，预热两次后测五次。数据包含管道往返、解析、计算和输出，未扣除通信成本。`Soli VM` 只关闭 JIT，类型检查在计时外。
+
+| 任务 · 项数 | 4bf4905 | Soli | Soli VM | Haskell | SBCL | Go | C | Node |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| ipc · 1 | 0.035 | 0.134 | 0.071 | 0.074 | 0.048 | 0.053 | 0.060 | 0.139 |
+| sum · 15,000,000 | 7.049 | 7.509 | 422.682 | 7.247 | 4.564 | 3.682 | 0.046 | 10.038 |
+| mix · 10,000,000 | 16.793 | 16.012 | 454.159 | 15.504 | 16.924 | 14.832 | 15.039 | 15.588 |
+| pipeline · 500,000 | 7.847 | 0.414 | 0.404 | 0.392 | 0.527 | 0.488 | 0.370 | 0.910 |
+| damp · 2,000,000 | 5.853 | 6.360 | 81.938 | 3.498 | 3.014 | 2.698 | 2.783 | 3.501 |
+| list · 131,072 | 8.524 | 1.176 | 1.089 | 0.458 | 0.585 | 0.316 | 0.355 | 1.018 |
+| nats · 16 × 4,000 | 74.543 | 0.088 | 0.109 | 0.081 | 2.195 | — | — | — |
+
+流水线用时约为原来的 1/18.9，列表构造和乱序读取约为 1/7.2。流水线单次省下三个列表。列表任务保留结果，仍比 GHC 和 SBCL 的专用数组慢。Clang 可将求和化为公式，保留循环时为 3.264 ms。
+
+`nats` 每次对 16 个长度 4,000 的前缀求和。含预热一共执行了 448,000 步、消除了 112 个列表，关闭 JIT 也一样。Soli 与 GHC 在这项测试中接近通信开销，不能用两者的比值估计计算速度。SBCL 的实现仍创建惰性节点并收集前缀。
+
+另用两个常驻 Soli 进程交替先后次序，预热各四轮，再对每个任务测 21 对新种子。流水线、列表和流每次都是新版耗时更低。普通求和的中位数从 7.41 到 7.02 ms，和上表变化方向相反。浮点循环新版与旧版耗时比的配对中位数为 1.006。这两项看不出稳定收益。
+
+### 进程内的时间和分配
+
+将[生产与归约基准](../internal/eval/deforest_bench_test.go)和[列表读写基准](../internal/eval/packed_list_bench_test.go)复制到对照源码的 `internal/eval`。在两个源码目录执行以下命令，取三轮中位数。每次重新执行入口，解析和编译在计时外。字节数为每次操作的累计分配量，次数为堆分配次数。
+
+```sh
+go test ./internal/eval -run '^$' -bench '^Benchmark(Deforestation|IntegerMaterializeAndRead)$' -benchmem -benchtime=200ms -count=3
+```
+
+| 基准 | 原耗时 µs | 现耗时 µs | 原分配 B | 现分配 B | 原次数 | 现次数 |
+|---|---:|---:|---:|---:|---:|---:|
+| nats/list/4000 | 6,606.35 | 18.76 | 11,110,948 | 33,553 | 52,777 | 12 |
+| nats/sum/4000 | 6,892.12 | 2.63 | 11,143,715 | 640 | 52,781 | 9 |
+| nats/list/100000 | 116,553.4 | 579.62 | 349,035,332 | 804,203 | 1,614,670 | 71 |
+| nats/sum/100000 | 179,541.1 | 46.15 | 350,591,988 | 649 | 1,614,673 | 10 |
+| std/nats/4000 | 10,161.16 | 2.97 | 11,143,725 | 640 | 52,781 | 9 |
+| std/fib-pair/4000 | 8,897.25 | 59.95 | 11,336,110 | 658 | 64,727 | 9 |
+| std/map/4000 | 15,015.91 | 49.95 | 13,294,989 | 954 | 100,529 | 14 |
+| recursive/walk/4000 | 5,514.08 | 4.47 | 5,953,404 | 624 | 16,032 | 9 |
+| recursive/fold/4000 | 9,635.64 | 35.86 | 9,156,739 | 401 | 39,395 | 5 |
+| pipeline/list/100000 | 50,007.8 | 515.14 | 7,817,198 | 334,777 | 407,683 | 32 |
+| pipeline/sum/100000 | 50,795.08 | 112.56 | 7,817,566 | 204 | 407,689 | 4 |
+| IntegerMaterializeAndRead | 11,279.79 | 1,583.56 | 3,729,174 | 1,052,912 | 139,827 | 87 |
+
+10 万项流求和只保留累加器和当前状态。返回列表时仍需约 804 KB。`pipeline/sum` 把生成、变换、筛选和求和分成四个定义，覆盖跨定义融合。
+
+在同一版的 `BenchmarkJIT` 中，100 万步的辅助定义调用、局部槽、组合调用分别从关闭 JIT 时的 147.58、68.54、365.38 ms 降到 1.73、1.49、3.77 ms。这里包含创建运行时的成本。
+
+## 历史基线 · 73292f7 到 4bf4905
 
 在 Windows x64、Ryzen 7 8745H 上运行，使用 Go 1.27.0、Clang 22.1.8 和 Node.js 24.11.1。从提交 `73292f7` 的源码归档构建旧版。运行[基准驱动](../bench/cross/run.mjs)时指定 `--baseline`、`--runs 5` 和 `--out`。常驻进程先预热两次，各实现收到相同的输入序列，每次更换种子。37 组组合中共校验了 444 个答案，包括预热结果。
 
@@ -73,7 +169,7 @@ Clang 可以把求和折叠成公式。强制保留循环时，C 的 `sum` 为 3
 | list | 8.655 / 100.79 | 9.616 / 116.99 | 0.401 / 123.05 | 0.952 / 106.62 |
 | nats | 75.635 / 184.86 | 77.600 / 176.42 | 0.101 / 132.60 | 2.244 / 115.20 |
 
-`mix` 中 Soli 和 GHC 的时间样本有重叠。`list` 比较的是持久化列表与无装箱数组。`nats` 每次请求对 16 个不同起点分别取 4,000 项并求和，包含构造与消费。用 `ghc -O2 -ddump-simpl -dsuppress-all` 检查优化后的 Core，可以看到 GHC 将 `iterate → take → foldl'` 合并成只更新整数的循环。Soli 仍构造流节点和前缀列表，SBCL 按需创建后继并收集前缀。GHC 的测量接近 `ipc`，不能用比值估算纯计算的加速倍数。
+`mix` 中 Soli 和 GHC 的时间样本有重叠。`list` 比较的是持久化列表与无装箱数组。`nats` 每次请求对 16 个不同起点分别取 4,000 项并求和，包含构造与消费。用 `ghc -O2 -ddump-simpl -dsuppress-all` 检查优化后的 Core，可以看到 GHC 将 `iterate → take → foldl'` 合并成只更新整数的循环。当时的 Soli 仍构造流节点和前缀列表，SBCL 按需创建后继并收集前缀。GHC 的测量接近 `ipc`，不能用比值估算纯计算的加速倍数。
 
 ### 惰性流与其他对照
 

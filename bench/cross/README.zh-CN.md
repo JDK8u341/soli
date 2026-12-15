@@ -29,7 +29,7 @@ node bench/cross/run.mjs --functional --runs 5 --out functional.json
 
 - [Haskell](Kernels.hs) 采用 GHC `-O2`。数值循环使用严格累加器，管道使用 `map`、`filter` 和 `foldl'`，随机访问使用 `UArray Int Int`。
 - [Common Lisp](kernels.lisp) 使用 SBCL 的原生编译器，声明数值类型和 `(speed 3) (safety 1)`。测试前用 `save-lisp-and-die` 保存可执行映像。管道使用单次循环，随机访问使用 64 位有符号整数数组。新建进程耗时包含映像加载。
-- 额外的第 6 号任务 `nats` 只比较 Soli、Haskell 和 SBCL。一次请求从 16 个连续种子分别构造无限自然数流，每个取前 4,000 项（`--quick` 取 400 项），返回所有前缀元素之和。Soli 复用 [nats 示例](../../examples/nats.soli)的 `using` 和递归 `concat` 写法。Haskell 用 `iterate`、`take`、`foldl'`，允许编译器融合。SBCL 用按需缓存后继的结构体、`collect` 和 `reduce`。按等差数列公式校验结果。耗时是整批 16 个前缀的总时间。各实现创建的中间节点数量可能不同。
+- 额外的第 6 号任务 `nats` 只比较 Soli、Haskell 和 SBCL。一次请求从 16 个连续种子分别构造无限自然数流，每个取前 4,000 项（`--quick` 取 400 项），返回所有前缀元素之和。Soli 复用 [nats 示例](../../examples/nats.soli)的 `using` 和递归 `concat` 写法。Haskell 用 `iterate`、`take`、`foldl'`，允许编译器融合。SBCL 用按需缓存后继的结构体、`collect` 和 `reduce`。按等差数列公式校验结果。耗时是整批 16 个前缀的总时间。各实现创建的中间节点数量可能不同。Soli 的每次请求应显示 16 次流循环、16 个省下的列表和 16 × 前缀长度的流迭代。常驻进程的统计合计包含预热请求。若耗时接近 ipc，请同时参考 [Go 进程内基准](../../docs/runtime.zh-CN.md)。
 
 ## 两列时间的含义
 
