@@ -3,6 +3,7 @@
 import "../lib/coreio.soli"
 import "../lib/jsonx.soli"
 import "../lib/jsonptr.soli"
+import "../lib/bigintx.soli"
 
 def SchemaErr(msg)
 def ValErr(inst_loc, kw_loc, kw, msg)
@@ -20,6 +21,7 @@ def jschema {
     }
 
     def matches_single_type(inst, t) {
+        !jsonx.is_str(t): ? false :
         t == "null" ? jsonx.is_null(inst): :
         t == "boolean" ? jsonx.is_bool(inst): :
         t == "string" ? jsonx.is_str(inst): :
@@ -102,7 +104,7 @@ def jschema {
     def check_required_loop(req_arr, i, n, inst, sptr, iptr, errs) {
         using list.get(req_arr, i): -> rk
         i >= n ? errs :
-        !jsonx.obj_has(inst, rk): ? check_required_loop(req_arr, i + 1, n, inst, sptr, iptr, list.push(errs, ValErr(iptr, "{sptr}/required", "required", "missing required property '{rk}'")):): :
+        !jsonx.is_str(rk): || !jsonx.obj_has(inst, rk): ? check_required_loop(req_arr, i + 1, n, inst, sptr, iptr, list.push(errs, ValErr(iptr, "{sptr}/required", "required", "missing required property '{rk}'")):): :
         check_required_loop(req_arr, i + 1, n, inst, sptr, iptr, errs):
     }
 
@@ -110,7 +112,7 @@ def jschema {
         using list.get(deps, i): -> dk
         using jsonptr.escape_token(owner_k): -> ek
         i >= n ? errs :
-        !jsonx.obj_has(inst, dk): ? check_dep_list(deps, i + 1, n, owner_k, inst, sptr, iptr, list.push(errs, ValErr(iptr, "{sptr}/dependentRequired/{ek}", "dependentRequired", "property '{owner_k}' requires '{dk}'")):): :
+        !jsonx.is_str(dk): || !jsonx.obj_has(inst, dk): ? check_dep_list(deps, i + 1, n, owner_k, inst, sptr, iptr, list.push(errs, ValErr(iptr, "{sptr}/dependentRequired/{ek}", "dependentRequired", "property '{owner_k}' requires '{dk}'")):): :
         check_dep_list(deps, i + 1, n, owner_k, inst, sptr, iptr, errs):
     }
 
@@ -184,34 +186,52 @@ def jschema {
     }
 
     // Evaluate all local scalar/string/array/object/combinator keywords of an object schema.
+    // Decimal order is the position of the leading significant digit.
+    // Read the exponent independently, so even a very long exponent cannot
+    // overflow when adjusting for the point or comparing two magnitudes.
+    def decimal_parts(v) {
+        using jsonx.num_bytes(v): -> raw
+        using bytes.index_of_any(raw, "eE"): -> pos
+        using pos < 0 ? raw : bytes.slice(raw, 0, pos): -> mant
+        using jsonx.norm_num(mant): -> parts
+        using tuple.second(parts): -> digits
+        using pos < 0 ? "0" : bytes.to_str(bytes.slice(raw, pos + 1, bytes.len(raw):):): -> exp
+        using result.unwrap(bigintx.parse_int_str(str.trim_prefix(exp, "+"):):): -> power
+        using result.unwrap(bigintx.parse_int_str(to_str(bytes.len(digits): + tuple.get(parts, 2):):):): -> offset
+        (tuple.first(parts):, digits, bigintx.add(power, offset):)
+    }
+
+    def compare_decimal(left, right) {
+        using decimal_parts(left): -> (ls, ld, lp)
+        using decimal_parts(right): -> (rs, rd, rp)
+        using tuple.first(bigintx.sub(lp, rp):): -> order
+        ls != rs ? ls - rs :
+        ls == 0 ? 0 :
+        order != 0 ? ls * order : ls * bytes.cmp(ld, rd):
+    }
+
     def eval_num_keywords(schema, inst, sptr, iptr, errs) {
-        using jsonx.num_to_float(inst): -> fi
-        using fi.value -> iv
         using jsonx.obj_get(schema, "minimum"): -> min_v
-        using jsonx.num_to_float(min_v): -> fmin
-        using !is_nil(min_v): && jsonx.is_num(min_v): && is(fmin, result.ok): && iv < fmin.value
+        using jsonx.is_num(min_v): && compare_decimal(inst, min_v): < 0
             ? list.push(errs, ValErr(iptr, "{sptr}/minimum", "minimum", "value less than minimum")):
             : errs -> e1
         using jsonx.obj_get(schema, "maximum"): -> max_v
-        using jsonx.num_to_float(max_v): -> fmax
-        using !is_nil(max_v): && jsonx.is_num(max_v): && is(fmax, result.ok): && iv > fmax.value
+        using jsonx.is_num(max_v): && compare_decimal(inst, max_v): > 0
             ? list.push(e1, ValErr(iptr, "{sptr}/maximum", "maximum", "value greater than maximum")):
             : e1 -> e2
         using jsonx.obj_get(schema, "exclusiveMinimum"): -> emin_v
-        using jsonx.num_to_float(emin_v): -> femin
-        using !is_nil(emin_v): && jsonx.is_num(emin_v): && is(femin, result.ok): && iv <= femin.value
+        using jsonx.is_num(emin_v): && compare_decimal(inst, emin_v): <= 0
             ? list.push(e2, ValErr(iptr, "{sptr}/exclusiveMinimum", "exclusiveMinimum", "value <= exclusiveMinimum")):
             : e2 -> e3
         using jsonx.obj_get(schema, "exclusiveMaximum"): -> emax_v
-        using jsonx.num_to_float(emax_v): -> femax
-        using !is_nil(emax_v): && jsonx.is_num(emax_v): && is(femax, result.ok): && iv >= femax.value
+        using jsonx.is_num(emax_v): && compare_decimal(inst, emax_v): >= 0
             ? list.push(e3, ValErr(iptr, "{sptr}/exclusiveMaximum", "exclusiveMaximum", "value >= exclusiveMaximum")):
             : e3 -> e4
         using jsonx.obj_get(schema, "multipleOf"): -> mult_v
         using !is_nil(mult_v): && jsonx.is_num(mult_v): && !check_multiple_of(inst, mult_v):
             ? list.push(e4, ValErr(iptr, "{sptr}/multipleOf", "multipleOf", "value not a multipleOf constraint")):
             : e4 -> e5
-        jsonx.is_num(inst): && is(fi, result.ok): ? e5 : errs
+        jsonx.is_num(inst): ? e5 : errs
     }
 
     def eval_str_keywords(schema, inst, sptr, iptr, errs) {

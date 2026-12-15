@@ -551,6 +551,7 @@ def xmlx {
     // cmp_mode: 0 = pair first Str ASC, 1 = attr (ns_s ASC, local_s ASC)
     def item_less(a, b, cmp_mode) {
         cmp_mode == 0 ? tuple.first(a): < tuple.first(b): :
+        tuple.len(a): != 4 || tuple.len(b): != 4 ? panic("mismatched attribute records"): :
         tuple.get(a, 1): != tuple.get(b, 1):
             ? tuple.get(a, 1): < tuple.get(b, 1):
             : tuple.get(a, 2): < tuple.get(b, 2):
@@ -666,7 +667,7 @@ def xmlx {
         using col >= 0 ? bytes.to_str(bytes.slice(raw_b, col + 1, bytes.len(raw_b):):): : bytes.to_str(raw_b): -> loc
         using col >= 0 ? ns_lookup(ns_frame, pfx): : "" -> uri
         i >= n ? result.ok(out) :
-        col >= 0 && is_nil(uri): ? result.err("unbound namespace prefix on attribute: {pfx}") :
+        is_nil(uri): ? result.err("unbound namespace prefix on attribute: {pfx}") :
         resolved_has_expanded(out, 0, list.len(out):, uri, loc): ? result.err("duplicate expanded attribute ({uri}, {loc})") :
         resolve_reg_attrs(raw_reg, i + 1, n, ns_frame, list.push(out, (bytes.to_str(raw_b):, uri, loc, val_b)):):
     }
@@ -871,7 +872,7 @@ def xmlx {
             : (mode == 2 ? bytes.concat(out, "</", top_qb, ">"): : out)) -> out1
         using match_d >= depth ? depth - 1 : match_d -> next_md
         using emit_q ? bytes.empty: : q_buf -> next_qb
-        depth == 0 ? ChunkErr("unexpected closing tag outside root") :
+        depth == 0 || is_nil(elem_stack): ? ChunkErr("unexpected closing tag outside root") :
         fast_match ? parse_buf(buf, n, next_p, is_eof, cfg, next_lt, next_amp, has_rbrack, true, seen_doctype, seen_root, depth - 1, prev_stack, prev_ns, dtd_ents, exp_c, exp_b, elem_count, max_d_seen, seen_ns, next_md, next_qb, out1): :
         gt < 0 ? (
             is_eof
@@ -977,7 +978,7 @@ def xmlx {
         using col_abs >= 0 ? bytes.to_str(bytes.slice(buf, qstart, col_abs):): : "" -> elem_pfx
         using col_abs >= 0 ? ns_lookup(child_ns, elem_pfx): : tuple.first(child_ns): -> elem_ns
         using mode == 1 || mode == 2 || has_prefixed -> need_resolve
-        using resolve_reg_attrs(raw_reg, 0, list.len(raw_reg):, child_ns, []): -> r_attrs
+        using need_resolve ? resolve_reg_attrs(raw_reg, 0, list.len(raw_reg):, child_ns, []): : result.ok([]) -> r_attrs
         using depth + 1 -> new_d
         using new_d > max_d_seen ? new_d : max_d_seen -> new_max_d
         using mode == 3 && match_d == depth && new_d <= qlen && local_b == list.get(qparts, depth): -> step_match
@@ -991,8 +992,8 @@ def xmlx {
                 : (mode == 2 ? bytes.concat(out1, "</", qname_b, ">"):
                 : (entered_target ? bytes.push_byte(out1, 0x0A): : out1)))
             : out1 -> out2
-        col_abs >= 0 && is_nil(elem_ns): ? ChunkErr("unbound namespace prefix on element: {elem_pfx}") :
-        need_resolve && !is(r_attrs, result.ok): ? ChunkErr(r_attrs.error) :
+        is_nil(elem_ns): ? ChunkErr("unbound namespace prefix on element: {elem_pfx}") :
+        !is(r_attrs, result.ok): ? ChunkErr(r_attrs.error) :
         is_empty ? (
             parse_buf(
                 buf, n, next_p, is_eof, cfg, cur_lt, cur_amp, has_rbrack,

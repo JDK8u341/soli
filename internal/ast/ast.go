@@ -5,6 +5,8 @@ import "github.com/JDK8u341/soli/internal/token"
 // Program is the root AST node of a Soli source file.
 type Program struct {
 	Decls []Decl
+	// Sources maps loaded top-level declarations to their files. It is nil for Parse.
+	Sources map[Decl]string
 }
 
 // Decl is a top-level declaration (ImportDecl, DefDecl, or EntryDecl).

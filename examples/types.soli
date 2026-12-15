@@ -1,0 +1,34 @@
+// No type annotations. Inspect the specializations with "soli types examples/types.soli".
+def add(a, b) { a + b }
+
+def offset(k) {
+    def apply(x) { add(x, k): }
+    apply
+}
+
+// f may change the type of its input at each call.
+def twice(f, x) { f(f(x):): }
+def wrap(x) { [x] }
+
+def repeat_step(f, x, n) {
+    n <= 0 ? x : repeat_step(f, f(x):, n - 1):
+}
+
+def parse_count(text) {
+    using parse_int(text): -> r
+    is(r, result.ok): ? (true, r.value) : (false, r.error)
+}
+
+def next_count(text) {
+    using parse_count(text): -> (ok, value)
+    ok ? value + 1 : 0
+}
+
+def demo {
+    using offset(2): -> inc
+    using offset("!"): -> shout
+    (repeat_step(inc, 1, 3):, twice(shout, "hi"):,
+     twice(wrap, 7):, ["9", "bad"] |> map(next_count))
+}
+
+entry prod host.write_stdout("{demo:}\n", host.done())

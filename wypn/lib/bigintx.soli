@@ -360,7 +360,7 @@ def bigintx {
         tuple.first(m): <= 0 ? result.err("modinv: modulus must be > 0") :
         is_one(m): ? result.ok(zero:) :
         !is_one(g): ? result.err("modinv: modular inverse does not exist (gcd != 1)") :
-        result.ok(tuple.second(dm.value):)
+        !is(dm, result.ok): ? dm : result.ok(tuple.second(dm.value):)
     }
 
     // --- 4-bit Windowed Montgomery Multiplication for fast odd-modulus powmod ---
@@ -463,7 +463,7 @@ def bigintx {
         using tuple.second(m): -> ml
         using iarray.len(el): -> ne
         using 32 - bits.clz32(iarray.get(el, ne - 1):): -> top_bits
-        using tuple.second(divmod(a, m):.value): -> base_bi
+        using tuple.second(result.unwrap(divmod(a, m):):): -> base_bi
         using (iarray.get(ml, 0): & 1) == 1 -> is_odd_m
         se < 0 ? result.err("powmod: exponent must be >= 0") :
         sm <= 0 ? result.err("powmod: modulus must be > 0") :
@@ -577,7 +577,7 @@ def bigintx {
         sd == 0 ? result.err("rational denominator cannot be zero") :
         is_zero(n1): ? result.ok((zero:, one:)) :
         is_one(g): ? result.ok((n1, d1)) :
-        result.ok((tuple.first(tdivmod(n1, g):.value):, tuple.first(tdivmod(d1, g):.value):))
+        result.ok((tuple.first(result.unwrap(tdivmod(n1, g):):):, tuple.first(result.unwrap(tdivmod(d1, g):):):))
     }
 
     def parse_rat(s) {

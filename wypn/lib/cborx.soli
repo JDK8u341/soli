@@ -657,6 +657,7 @@ def cborx {
         ) :
         pe == -1 || ee < 0 ? result.err("unterminated JSON string") :
         !is(jr, result.ok): ? jr :
+        !jsonx.is_str(jr.value): ? result.err("expected JSON string") :
         result.ok((jr.value, ee + 1))
     }
 

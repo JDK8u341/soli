@@ -9,6 +9,7 @@ import (
 
 	"github.com/JDK8u341/soli/internal/checker"
 	"github.com/JDK8u341/soli/internal/eval"
+	"github.com/JDK8u341/soli/internal/infer"
 	"github.com/JDK8u341/soli/internal/loader"
 )
 
@@ -28,7 +29,9 @@ func main() {
 	case "run":
 		os.Exit(cmdRun(os.Args[2:]))
 	case "check":
-		os.Exit(cmdCheck(os.Args[2:]))
+		os.Exit(cmdCheck(os.Args[2:], false))
+	case "types":
+		os.Exit(cmdCheck(os.Args[2:], true))
 	case "version", "-v", "--version":
 		fmt.Printf("soli %s\n", version)
 	case "help", "-h", "--help":
@@ -43,8 +46,9 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, `Soli %s — A Lazy Parameterized Singleton Graph Language
 
 Usage:
-  soli run [--entry <name>] [--stats] <file.soli> [-- <args>...]
-  soli check <file.soli>
+  soli run [--entry <name>] [--stats] [--types] <file.soli> [-- <args>...]
+  soli check [--types] <file.soli>
+  soli types <file.soli>
   soli version
 
 Examples:
@@ -59,6 +63,7 @@ func cmdRun(args []string) int {
 	var (
 		entryName  string
 		showStats  bool
+		typed      bool
 		filePath   string
 		scriptArgs []string
 	)
@@ -69,6 +74,8 @@ func cmdRun(args []string) int {
 			break
 		}
 		switch {
+		case a == "--types":
+			typed = true
 		case a == "--stats" || a == "-stats":
 			showStats = true
 		case a == "--entry" || a == "-entry":
@@ -113,6 +120,12 @@ func cmdRun(args []string) int {
 		return 1
 	}
 
+	if typed {
+		if _, err := infer.Infer(prog); err != nil {
+			fmt.Fprintf(os.Stderr, "type error in %s:\n%v\n", path, err)
+			return 1
+		}
+	}
 	start := time.Now()
 	rt := eval.New(prog)
 	rt.Args = scriptArgs
@@ -141,9 +154,14 @@ func cmdRun(args []string) int {
 	return 0
 }
 
-func cmdCheck(args []string) int {
+func cmdCheck(args []string, show bool) int {
+	typed := show
+	if len(args) > 0 && args[0] == "--types" {
+		typed = true
+		args = args[1:]
+	}
 	if len(args) != 1 {
-		fmt.Fprintln(os.Stderr, "usage: soli check <file.soli>")
+		fmt.Fprintln(os.Stderr, "usage: soli check [--types] <file.soli> | soli types <file.soli>")
 		return 2
 	}
 	path := args[0]
@@ -155,6 +173,19 @@ func cmdCheck(args []string) int {
 	if err := checker.Check(prog); err != nil {
 		fmt.Fprintf(os.Stderr, "check error in %s:\n%v\n", path, err)
 		return 1
+	}
+	if typed {
+		report, err := infer.Infer(prog)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "type error in %s:\n%v\n", path, err)
+			return 1
+		}
+		if show {
+			for _, line := range report {
+				fmt.Println(line)
+			}
+			return 0
+		}
 	}
 	fmt.Printf("ok: %s\n", path)
 	return 0

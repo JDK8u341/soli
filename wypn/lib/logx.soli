@@ -4,9 +4,9 @@ import "./jsonx.soli"
 
 def logx_const {
     (
-        int.parse_u64_hex("9E3779B97F4A7C15"): .value, // 0: SplitMix64 gamma
-        int.parse_u64_hex("BF58476D1CE4E5B9"): .value, // 1: SplitMix64 mul1
-        int.parse_u64_hex("94D049BB133111EB"): .value, // 2: SplitMix64 mul2
+        0x9E3779B97F4A7C15, // 0: SplitMix64 gamma
+        0xBF58476D1CE4E5B9, // 1: SplitMix64 mul1
+        0x94D049BB133111EB, // 2: SplitMix64 mul2
         281474976710655                                 // 3: max 48-bit unsigned ms
     )
 }

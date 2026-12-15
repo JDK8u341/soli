@@ -1,6 +1,8 @@
 # Soli
 
-Soli is a pure lazy graph language implemented in Go with **4 keywords** (`import`, `def`, `using`, `entry`), zero methods, and Dialogue I/O. Define nodes with `def`, wire lazy dependencies with `using`, navigate members with `.`, branch with right-associative `? :`, and trigger a node's lazy trailing expression with `:`.
+[简体中文](README.zh-CN.md) · [Language specification](SPEC.md) · [Type inference](docs/type-system.md) · [Standard library](docs/library.md) · [Testing and WYPN](docs/verification.md)
+
+Soli is a pure, lazy graph language implemented in Go. Its four keywords are `import`, `def`, `using` and `entry`. A program builds immutable nodes. A colon asks a node for its output. The host performs I/O by following commands returned from an entry.
 
 ```soli
 def Fib(n) {
@@ -12,55 +14,50 @@ def Fib(n) {
 entry prod host.write_stdout("{Fib(40):}\n", host.done())
 ```
 
-Every `def`'s optional final expression acts as an anonymous lazy `using` output that preserves its exact returned value (never auto-triggering returned nodes):
+This prints `102334155`. The two `using` bindings are lazy, so the base case never requests either predecessor. Soli shares results automatically. See [result sharing](SPEC.md#sharing) for cache limits.
 
-```soli
-def A(x) { x + 1 }
-def B(x) { A(x) }
-def C(x) { A(x): }
-// B(1):  -> A(1) node
-// B(1):: -> 2
-// C(1):  -> 2
-```
+## Try it
 
-See [examples/outputs.soli](examples/outputs.soli) and [the language specification](SPEC.md).
-
-## Unified Syntax
-
-| Form | Meaning |
-|---|---|
-| `def scale(k) { width * k }` | Nested definition with lazy trailing output |
-| `rect.scale(2):` | Access nested definition with `.` and trigger `:` |
-| `B(1):` / `B(1)::` | Preserve returned node / chained trigger |
-| `list.len(xs):` / `xs \|> list.len` | Pure built-in primitive module `def` |
-| `is(r, result.ok):` | Constructor identity check |
-| `bytes.empty:` / `bytes.slice(b, 0, n):` | Persistent `Bytes` rope operations |
-| `using a -> cond ? b` | Guarded lazy binding with exclusive Hit Checker |
-
-## Automatic result sharing
-
-Write `def Fib(n)` as above. To migrate older code, replace `memo def` with `def`. The name `memo` is now an ordinary identifier.
-
-For a given node, `g:` evaluates its output once on demand. Across separate calls the Go runtime can also reuse a completed scalar result. It keeps one recent eligible result per definition. If the definition is entered again while still evaluating an eligible call, it switches to a shared FIFO cache of up to 4,096 results per runtime. A tail call inside the same evaluation loop takes no extra cache entry.
-
-Keys include the definition, the lexical parent instance and up to 64 bytes of tagged scalar arguments. A single flat top-level data record with scalar fields also qualifies. The runtime skips complex graphs and NaN, preserves numeric types and signed zero, and stores only successful scalar results with strings limited to 64 bytes. Cache eviction can cause recomputation.
-
-Dialogue programs build command values. The host executes each command it encounters, including repeated reads and writes. The automatic cache never stores commands or their execution.
-
-Use `--stats` to see `auto_hits`, `auto_misses` and `auto_evictions`. A miss counts an eligible lookup even if the eventual result cannot be stored. The aggregate `memo_hits` and `memo_misses` also count singleton lookups.
-
-## Build and run
-
-Use Go 1.27 or later. The standard library is embedded at build time.
+Use Go 1.27 or newer. The standard library is embedded during the build. On Windows use `go build -o bin/soli.exe ./cmd/soli` for the executable expected by the WYPN configuration.
 
 ```sh
 go build -o bin/soli ./cmd/soli
-go run ./cmd/soli run examples/outputs.soli --entry prod
-go run ./cmd/soli run examples/fib.soli --stats
-go run ./cmd/soli check examples/std_showcase.soli
-go test -race ./...
+go run ./cmd/soli check --types examples/types.soli
+go run ./cmd/soli types examples/types.soli
+go run ./cmd/soli run --types examples/types.soli
 ```
 
-Other examples cover [infinite streams](examples/nats.soli), [quicksort](examples/qsort.soli), and [the standard library](examples/std_showcase.soli). Dialogue programs return commands built with [host](std/host.soli) and [io](std/io.soli).
+The last command prints `(7, "hi!!", [[7]], [10, 0])`. Try [lazy outputs](examples/outputs.soli), [Fibonacci](examples/fib.soli), [infinite streams](examples/nats.soli), [quicksort](examples/qsort.soli) and [library operations](examples/std_showcase.soli).
 
-Licensed under [Apache 2.0](LICENSE).
+## Types without annotations
+
+```soli
+def add(x, y) { x + y }
+def wrap(x) { [x] }
+def twice(f, x) { f(f(x):): }
+def choose(n) { n > 0 ? 42 : "negative" }
+
+entry (add(2, 3):, add("so", "li"):, twice(wrap, 7):, choose(0):)
+```
+
+`soli types` infers `(Int, Str, List<List<Int>>, Int | Str)` for this entry. A different type in each branch is valid. Adding `1` to the last component would require narrowing it to a number first. In the [complete example](examples/types.soli), a nested `def` captures its parent and a tagged tuple keeps a parse error separate from the numeric payload.
+
+## Command line
+
+```text
+soli run [--entry NAME] [--stats] [--types] FILE [-- ARG...]
+soli check [--types] FILE
+soli types FILE
+soli version
+```
+
+* `types` shows open templates, demanded instances and entry types. `check --types` performs the same strict analysis without executing the program. A failure stops `run --types` before any program I/O. All root entries are checked, even when `--entry` selects one.
+* Static checking is opt-in in 0.4. Plain `check` checks structure. Plain `run` retains runtime truthiness. `soli FILE` is shorthand for `soli run FILE`. Use `--` to pass arguments to `host.args`.
+* The first entry named `prod` or `default` runs unless selected explicitly. If neither exists, the first entry runs. Returning a pure value does not print it. Use `host.write_stdout(value, host.done())` to print.
+* `--stats` writes elapsed time, cache counters, local node creation, forced thunks and Dialogue steps to stderr. `soli help` prints usage.
+
+## Migrating older programs
+
+Replace `memo def` with `def`. Use nested definitions and `obj.child(x):` for named computations, `cond ? a : b` for branching, and a final expression in place of an output block. `fn`, `new`, `if`, `else` and `memo` are ordinary names. Use `list.len(xs):` or `xs |> list.len` for list length.
+
+[Apache License 2.0](LICENSE)

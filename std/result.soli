@@ -7,6 +7,7 @@ def result {
 
     def is_ok(r) { is(r, ok): }
     def is_err(r) { is(r, err): }
+    def unwrap(r) { is(r, ok): ? r.value : panic(r.error): }
     def unwrap_or(r, fallback) { is(r, ok): ? r.value : fallback }
     def map(r, f) { is(r, ok): ? ok(f(r.value):) : r }
     def map_err(r, f) { is(r, err): ? err(f(r.error):) : r }

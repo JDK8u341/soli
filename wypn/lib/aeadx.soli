@@ -368,6 +368,6 @@ def aeadx {
     // Derive 32B BOX1 subkey via HKDF-SHA256(ikm=UTF8(secret), salt=salt16, info="wypn-aead-box-v1", len=32)
     def box_subkey(secret_s, salt16) {
         using cryptox.hkdf_sha256(salt16, bytes.from_str(secret_s):, bytes.from_str("wypn-aead-box-v1"):, 32): -> r
-        tuple.second(r.value):
+        tuple.second(result.unwrap(r):):
     }
 }

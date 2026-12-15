@@ -120,7 +120,7 @@ def pngx {
         clen > n - pos - 12 ? result.err("png: truncated chunk '{ctype}' payload") :
         !check_chunk_type_letters(bs, type_pos): ? result.err("png: non-ASCII-letter chunk type") :
         got_crc != want_crc ? result.err("png: chunk '{ctype}' CRC-32 mismatch") :
-        idx == 0 ? (
+        is_nil(ihdr): ? (
             ctype != "IHDR" || clen != 13 ? result.err("png: first chunk must be 13-byte IHDR") :
             !is(ihdr_res, result.ok): ? ihdr_res :
             parse_chunks_loop(bs, n, next_pos, 1, ihdr_res.value, nil, nil, idat_acc, 0, chunks2):
@@ -383,8 +383,10 @@ def pngx {
         using bytes.len(bs): -> n
         using parse_chunks_loop(bs, n, 8, 0, nil, nil, nil, bytes.empty:, 0, []): -> pr
         using tuple.get(pr.value, 0): -> ihdr
-        using tuple.get(pr.value, 1): -> plte
-        using tuple.get(pr.value, 2): -> trns
+        using tuple.get(pr.value, 1): -> raw_plte
+        using is_nil(raw_plte): ? bytes.empty: : raw_plte -> plte
+        using tuple.get(pr.value, 2): -> raw_trns
+        using is_nil(raw_trns): ? bytes.empty: : raw_trns -> trns
         using tuple.get(pr.value, 3): -> idat
         using tuple.get(pr.value, 4): -> chunks
         using tuple.get(ihdr, 0): -> w

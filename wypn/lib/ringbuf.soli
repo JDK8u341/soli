@@ -5,7 +5,7 @@ def ringbuf {
     // --- Persistent Item Ring ---
     def ItemRing(cap, slots = cap > 0 ? list.filled(cap, nil): : [], head = 0, count = 0)
 
-    def new_item_ring(k) { ItemRing(k) }
+    def new_item_ring(k, fill = nil) { ItemRing(k, k > 0 ? list.filled(k, fill): : []) }
 
     def item_push(r, item) {
         r.cap <= 0 ? r :

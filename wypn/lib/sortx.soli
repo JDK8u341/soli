@@ -2,32 +2,41 @@
 // Uses sequential `list.push` on persistent 16-way Vector Trie (amortized O(1) per write, zero mutation).
 
 def sortx {
+    // Every row uses the same column specification. Compare only keys
+    // from the same domain, even when the list carries several columns.
+    def cmp_key(a, b) {
+        type_of(a): == "Int" && type_of(b): == "Int" ? (a < b ? -1 : (a > b ? 1 : 0)) :
+        type_of(a): == "Bytes" && type_of(b): == "Bytes" ? bytes.cmp(a, b): :
+        panic("inconsistent sort keys"):
+    }
+
+    def same_row(a, b) {
+        type_of(a): == "Tuple" && type_of(b): == "Tuple" ? a == b :
+        type_of(a): == "List" && type_of(b): == "List" ? a == b :
+        cmp_key(a, b): == 0
+    }
+
     def cmp_multi(a, b, dirs, nkeys, d) {
         using list.get(a, d): -> av
         using list.get(b, d): -> bv
+        using cmp_key(av, bv): -> cmp
         d >= nkeys ? 0 :
-        av != bv ? (
-            list.get(dirs, d): ? (av > bv ? -1 : 1) : (av < bv ? -1 : 1)
-        ) :
+        type_of(a): != "List" || type_of(b): != "List" ? panic("expected key vectors"): :
+        cmp != 0 ? (list.get(dirs, d): ? -cmp : cmp) :
         cmp_multi(a, b, dirs, nkeys, d + 1):
     }
 
     def pair_ordered2(prev, cur, rev0, rev1, strict_unique) {
-        using tuple.first(prev): -> a0
-        using tuple.first(cur): -> b0
-        using tuple.second(prev): -> a1
-        using tuple.second(cur): -> b1
-        a0 != b0 ? (
-            rev0 ? a0 > b0 : a0 < b0
-        ) :
-        strict_unique ? (rev1 ? a1 > b1 : a1 < b1) : (rev1 ? a1 >= b1 : a1 <= b1)
+        using cmp_key(tuple.first(prev):, tuple.first(cur):): -> c0
+        using cmp_key(tuple.second(prev):, tuple.second(cur):): -> c1
+        type_of(prev): != "Tuple" || type_of(cur): != "Tuple" ? panic("expected key pairs"): :
+        c0 != 0 ? (rev0 ? c0 > 0 : c0 < 0) :
+        c1 == 0 ? !strict_unique : (rev1 ? c1 > 0 : c1 < 0)
     }
 
-    // Compare two keys for streaming online disorder check (`pair_ordered(prev, cur, ...)`).
     def pair_ordered(prev, cur, dirs, nkeys, single, rev0, strict_unique) {
-        single ? (
-            strict_unique ? (rev0 ? prev > cur : prev < cur) : (rev0 ? prev >= cur : prev <= cur)
-        ) :
+        using cmp_key(prev, cur): -> cmp
+        single ? (cmp == 0 ? !strict_unique : (rev0 ? cmp > 0 : cmp < 0)) :
         nkeys == 2 ? pair_ordered2(prev, cur, rev0, list.get(dirs, 1):, strict_unique): :
         strict_unique
             ? cmp_multi(prev, cur, dirs, nkeys, 0): < 0
@@ -67,7 +76,7 @@ def sortx {
             using list.get(sk, i): -> ak
             using list.get(sk, j): -> bk
             i < mid && j < right ? (
-                ak <= bk
+                sortx.cmp_key(ak, bk): <= 0
                     ? merge1_asc(sk, sv, list.push(dk, ak):, list.push(dv, list.get(sv, i):):, i + 1, mid, j, right):
                     : merge1_asc(sk, sv, list.push(dk, bk):, list.push(dv, list.get(sv, j):):, i, mid, j + 1, right):
             ) :
@@ -78,7 +87,7 @@ def sortx {
             using list.get(sk, i): -> ak
             using list.get(sk, j): -> bk
             i < mid && j < right ? (
-                ak >= bk
+                sortx.cmp_key(ak, bk): >= 0
                     ? merge1_desc(sk, sv, list.push(dk, ak):, list.push(dv, list.get(sv, i):):, i + 1, mid, j, right):
                     : merge1_desc(sk, sv, list.push(dk, bk):, list.push(dv, list.get(sv, j):):, i, mid, j + 1, right):
             ) :
@@ -88,11 +97,7 @@ def sortx {
         def merge2(sk, sv, dk, dv, i, mid, j, right) {
             using list.get(sk, i): -> ak
             using list.get(sk, j): -> bk
-            using tuple.first(ak): -> a0
-            using tuple.first(bk): -> b0
-            using a0 != b0
-                ? (rev0 ? a0 > b0 : a0 < b0)
-                : (rev1 ? tuple.second(ak): >= tuple.second(bk): : tuple.second(ak): <= tuple.second(bk):) -> take_left
+            using sortx.pair_ordered2(ak, bk, rev0, rev1, false): -> take_left
             i < mid && j < right ? (
                 take_left
                     ? merge2(sk, sv, list.push(dk, ak):, list.push(dv, list.get(sv, i):):, i + 1, mid, j, right):

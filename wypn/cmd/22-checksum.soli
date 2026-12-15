@@ -57,13 +57,12 @@ def checksum_app {
     }
 
     def update_state(alg, st, chunk) {
-        alg == 1 ? crcx.crc32_update(st, chunk): :
-        alg == 2 ? crcx.crc32c_update(st, chunk): :
-        crcx.adler32_update(st, chunk):
+        type_of(st): == "Tuple" ? crcx.adler32_update(st, chunk): :
+        alg == 1 ? crcx.crc32_update(st, chunk): : crcx.crc32c_update(st, chunk):
     }
 
     def final_hex(alg, st) {
-        alg == 3 ? crcx.format_u32_hex(crcx.adler32_final(st):): :
+        type_of(st): == "Tuple" ? crcx.format_u32_hex(crcx.adler32_final(st):): :
         crcx.format_u32_hex(crcx.crc_final(st):):
     }
 

@@ -388,7 +388,7 @@ def structlog_cli {
                 is(wres, result.ok): ? then_fn: : on_err(wres.error):
             }
             bytes.is_empty(data): ? then_fn: :
-            !has_out ? host.write_stdout(data, then_fn) :
+            is_nil(out_fd): ? host.write_stdout(data, then_fn) :
             host.write_fd(out_fd, data, on_w)
         }
 
@@ -396,7 +396,7 @@ def structlog_cli {
         // Calls `on_done(new_out_fd, new_cur_size, new_batch):`.
         def emit_encoded_line(out_fd, cur_size, batch, line_b, on_err, on_done) {
             using bytes.len(line_b): -> llen
-            using has_out && max_bytes > 0 && cur_size > 0 && cur_size + llen > max_bytes -> need_rot
+            using !is_nil(out_fd): && max_bytes > 0 && cur_size > 0 && cur_size + llen > max_bytes -> need_rot
 
             def after_reopen(new_fd) {
                 on_done(new_fd, llen, line_b):
@@ -431,7 +431,7 @@ def structlog_cli {
                 using logx.redact_val(flds, redact_keys, rkn): -> red_flds
                 using logx.encode_log_record(tuple.first(nr):, ts_ms, lvl_s, tgt_s, msg_s, red_flds): -> rec_b
                 using bytes.len(rec_b): -> rlen
-                using has_out && max_bytes > 0 && cur_size > 0 && cur_size + rlen > max_bytes -> need_rot
+                using !is_nil(out_fd): && max_bytes > 0 && cur_size > 0 && cur_size + rlen > max_bytes -> need_rot
                 using has_now ? cur_ms + step_ms : cur_ms -> next_ms
 
                 def after_emit(new_fd, new_sz, new_batch) {
@@ -482,7 +482,7 @@ def structlog_cli {
                     def after_out_close {
                         io.close_if_open(in_fd, has_out ? host.done() : host.flush(host.done())):
                     }
-                    has_out ? host.close_fd(eof_fd, after_out_close) : after_out_close:
+                    !is_nil(eof_fd): ? host.close_fd(eof_fd, after_out_close) : after_out_close:
                 }
                 write_sink(eof_fd, eof_batch, fail_all, after_write):
             }

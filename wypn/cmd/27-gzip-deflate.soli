@@ -61,12 +61,13 @@ def gzip_deflate_app {
             using bytes.is_empty(chunk): -> eof
             using bytes.len(pend): -> plen
             using bytes.len(chunk): -> clen
-            using fmt == 2 ? crcx.crc32_update(csum, chunk): : (fmt == 3 ? crcx.adler32_update(csum, chunk): : csum) -> csum2
+            using type_of(csum): == "Tuple" ? crcx.adler32_update(csum, chunk): : (fmt == 2 ? crcx.crc32_update(csum, chunk): : csum) -> csum2
             using deflatex.compress_block(pend, level, 1, buf, cnt): -> fin_blk
             using deflatex.bw_flush_byte(tuple.get(fin_blk, 0):, tuple.get(fin_blk, 1):, tuple.get(fin_blk, 2):): -> fin_bytes
-            using fmt == 2
-                ? bytes.concat(fin_bytes, bytes.u32_le(crcx.crc_final(csum):):, bytes.u32_le(total_in & 0xFFFFFFFF):):
-                : (fmt == 3 ? bytes.concat(fin_bytes, bytes.u32_be(crcx.adler32_final(csum):):): : fin_bytes) -> fin_all
+            using type_of(csum): == "Tuple"
+                ? bytes.concat(fin_bytes, bytes.u32_be(crcx.adler32_final(csum):):):
+                : fmt == 2 ? bytes.concat(fin_bytes, bytes.u32_le(crcx.crc_final(csum):):, bytes.u32_le(total_in & 0xFFFFFFFF):):
+                : fin_bytes -> fin_all
             using deflatex.compress_block(pend, level, 0, buf, cnt): -> mid_blk
             eof ? host.write_stdout(fin_all, host.close_if_open(fd, host.done()):) :
             plen == 0 ? stream_compress(fd, fmt, level, chunk, buf, cnt, csum2, total_in + clen): :

@@ -81,15 +81,21 @@ def jsonx {
     }
 
     // --- Hybrid small-list 1-tuple (entries,) / mapx 3-tuple (entries, idx, live) JObj ---
-    def find_linear(entries, i, n, key) {
+    // Even slots store only string keys or deletion markers.
+    def key_at(entries, i) {
         using list.get(entries, i): -> k
+        is_nil(k): || is_str(k): ? k : panic("invalid object key"):
+    }
+
+    def find_linear(entries, i, n, key) {
+        using key_at(entries, i): -> k
         i >= n ? -1 :
         !is_nil(k): && k == key ? i :
         find_linear(entries, i + 2, n, key):
     }
 
     def build_idx(entries, i, n, tbl) {
-        using list.get(entries, i): -> k
+        using key_at(entries, i): -> k
         i >= n ? tbl :
         is_nil(k): ? build_idx(entries, i + 2, n, tbl): :
         build_idx(entries, i + 2, n, mapx.put(tbl, bytes.from_str(k):, i):):
@@ -157,7 +163,7 @@ def jsonx {
     }
 
     def collect_pairs(entries, i, n, acc) {
-        using list.get(entries, i): -> k
+        using key_at(entries, i): -> k
         i >= n ? acc :
         is_nil(k): ? collect_pairs(entries, i + 2, n, acc): :
         collect_pairs(entries, i + 2, n, list.push(acc, (k, list.get(entries, i + 1):)):):
@@ -535,7 +541,7 @@ def jsonx {
 
     def to_minify(val) {
         using serialize(val, 0, 0): -> r
-        r.value
+        result.unwrap(r):
     }
 
     def to_canonical(val) {
@@ -618,11 +624,11 @@ def jsonx {
     def deep_equal(a, b) {
         using type_of(a): -> ta
         using type_of(b): -> tb
-        (ta == "Int" || ta == "Bytes") && (tb == "Int" || tb == "Bytes") ? num_equal(a, b): :
-        ta != tb ? false :
-        ta == "Nil" ? true :
-        ta == "Bool" || ta == "Str" ? a == b :
-        ta == "List" ? list.len(a): == list.len(b): && arr_equal(a, b, 0, list.len(a):): :
-        obj_len(a): == obj_len(b): && obj_equal_loop(obj_pairs(a):, 0, obj_len(a):, b):
+        is_num(a): ? is_num(b): && num_equal(a, b): :
+        ta == "Nil" ? tb == "Nil" :
+        ta == "Bool" ? tb == "Bool" && a == b :
+        ta == "Str" ? tb == "Str" && a == b :
+        ta == "List" ? tb == "List" && list.len(a): == list.len(b): && arr_equal(a, b, 0, list.len(a):): :
+        tb == "Tuple" && obj_len(a): == obj_len(b): && obj_equal_loop(obj_pairs(a):, 0, obj_len(a):, b):
     }
 }

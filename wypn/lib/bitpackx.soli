@@ -438,7 +438,7 @@ def bitpackx {
         using bytes.len(src): -> n
         using fill_freq_loop(src, 0, n, iarray.make(256, 0):): -> freq
         using build_limited_lengths(freq, 256, 15): -> lens
-        using canonical_assign(lens, 15):.value -> codes
+        using result.unwrap(canonical_assign(lens, 15):): -> codes
         using huf1_enc_loop(src, 0, n, lens, codes, 0, 0, bytes.empty:): -> payload
         n == 0 ? bytes.concat("HUF1", bytes.u64_le(0):): :
         bytes.concat("HUF1", bytes.u64_le(n):, iarray.to_bytes(lens, 0, 256):, payload):

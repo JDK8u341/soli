@@ -214,8 +214,8 @@ def run_stats(cfg) {
         io.stream_file(input_path, io.chunk_size:, (bytes.empty:, numx.stats_init:, []), on_chunk, on_eof, stat_open_err):
     }
 
-    def run_csv {
-        using bytes.from_str(cfg.col_name): -> col_bytes
+    def run_csv(col_name) {
+        using bytes.from_str(col_name): -> col_bytes
         def on_chunk(st, chunk) {
             using csv_parser.feed(tuple.get(st, 0):, chunk): -> fr
             using statcalc_pure.stats_csv_rows(fr.rows, 0, list.len(fr.rows):, tuple.get(st, 1):, col_bytes, cfg.col_name, cfg.skip_nan, tuple.get(st, 2):, tuple.get(st, 3):): -> rr
@@ -236,7 +236,7 @@ def run_stats(cfg) {
 
     cfg.use_csv && is_nil(cfg.col_name):
         ? io.fail(2, "statcalc: --col is required when --csv is set\n"):
-        : (cfg.use_csv ? run_csv: : run_raw:)
+        : (cfg.use_csv ? run_csv(cfg.col_name): : run_raw:)
 }
 
 def emit_ledger_summary(count, total, scale, rate_bps) {
@@ -268,8 +268,8 @@ def run_ledger(cfg) {
         io.stream_file(input_path, io.chunk_size:, (bytes.empty:, 0, 0), on_chunk, on_eof, stat_open_err):
     }
 
-    def run_csv {
-        using bytes.from_str(cfg.col_name): -> col_bytes
+    def run_csv(col_name) {
+        using bytes.from_str(col_name): -> col_bytes
         def on_chunk(st, chunk) {
             using csv_parser.feed(tuple.get(st, 0):, chunk): -> fr
             using statcalc_pure.ledger_csv_rows(fr.rows, 0, list.len(fr.rows):, tuple.get(st, 1):, col_bytes, cfg.col_name, cfg.scale, tuple.get(st, 2):, tuple.get(st, 3):): -> rr
@@ -291,7 +291,7 @@ def run_ledger(cfg) {
     cfg.scale < 0 || cfg.scale > 6 ? io.fail(2, "statcalc: --scale must be an integer in 0..6\n"): :
     cfg.rate_bps < 0 || cfg.rate_bps > 100000 ? io.fail(2, "statcalc: --rate-bps must be an integer in 0..100000\n"): :
     cfg.use_csv && is_nil(cfg.col_name): ? io.fail(2, "statcalc: --col is required when --csv is set\n"): :
-    cfg.use_csv ? run_csv: : run_raw:
+    cfg.use_csv ? run_csv(cfg.col_name): : run_raw:
 }
 
 def on_args(args) {

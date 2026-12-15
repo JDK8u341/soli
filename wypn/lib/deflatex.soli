@@ -60,8 +60,8 @@ def deflatex_const {
         build_lsb_lut_loop(lens, codes, sym + 1, n, limit, fill_lsb_step(lut, rev, 1 << l, limit, (sym << 5) | l):):
     }
 
-    def fixed_lit_codes { bitpackx.canonical_assign(fixed_lit_lens:, 9):.value }
-    def fixed_dist_codes { bitpackx.canonical_assign(fixed_dist_lens:, 5):.value }
+    def fixed_lit_codes { result.unwrap(bitpackx.canonical_assign(fixed_lit_lens:, 9):): }
+    def fixed_dist_codes { result.unwrap(bitpackx.canonical_assign(fixed_dist_lens:, 5):): }
 
     def fixed_lit_rev {
         build_rev_arr(fixed_lit_lens:, fixed_lit_codes:, 0, 288, iarray.make(288, 0):):
@@ -678,8 +678,8 @@ def deflatex {
         using has_any_nz(df0, 0, 30): ? df0 : iarray.set(df0, 0, 1): -> df
         using bitpackx.build_limited_lengths(lf, 286, 15): -> lit_lens
         using bitpackx.build_limited_lengths(df, 30, 15): -> dist_lens
-        using bitpackx.canonical_assign(lit_lens, 15):.value -> lit_codes
-        using bitpackx.canonical_assign(dist_lens, 15):.value -> dist_codes
+        using result.unwrap(bitpackx.canonical_assign(lit_lens, 15):): -> lit_codes
+        using result.unwrap(bitpackx.canonical_assign(dist_lens, 15):): -> dist_codes
         using deflatex_const.build_rev_arr(lit_lens, lit_codes, 0, 286, iarray.make(286, 0):): -> lit_rev
         using deflatex_const.build_rev_arr(dist_lens, dist_codes, 0, 30, iarray.make(30, 0):): -> dist_rev
         using find_last_nz(lit_lens, 285, 257): -> hlit
@@ -687,7 +687,7 @@ def deflatex {
         using iarray.concat(iarray.slice(lit_lens, 0, hlit):, iarray.slice(dist_lens, 0, hdist):): -> comb
         using rle_encode_lens(comb, 0, hlit + hdist, iarray.empty:, iarray.empty:, iarray.empty:, iarray.make(19, 0):): -> rr
         using bitpackx.build_limited_lengths(tuple.get(rr, 3):, 19, 7): -> cl_lens
-        using bitpackx.canonical_assign(cl_lens, 7):.value -> cl_codes
+        using result.unwrap(bitpackx.canonical_assign(cl_lens, 7):): -> cl_codes
         using deflatex_const.build_rev_arr(cl_lens, cl_codes, 0, 19, iarray.make(19, 0):): -> cl_rev
         using find_hclen(cl_lens, deflatex_const.cl_order:, 18): -> hclen
         using bw_put(buf, cnt, bfinal | 4, 3, bytes.empty:): -> w1

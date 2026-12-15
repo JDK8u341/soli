@@ -21,13 +21,14 @@ func LoadFile(entryPath string) (*ast.Program, error) {
 	}
 
 	l := &fileLoader{
+		sources:  make(map[ast.Decl]string),
 		loaded:   make(map[string]bool),
 		visiting: make(map[string]bool),
 	}
 	if err := l.load(absEntry, true); err != nil {
 		return nil, err
 	}
-	return &ast.Program{Decls: l.decls}, nil
+	return &ast.Program{Decls: l.decls, Sources: l.sources}, nil
 }
 
 type fileLoader struct {
@@ -35,6 +36,7 @@ type fileLoader struct {
 	visiting map[string]bool
 	stack    []string
 	decls    []ast.Decl
+	sources  map[ast.Decl]string
 }
 
 func (l *fileLoader) load(absPath string, isRoot bool) error {
@@ -82,6 +84,7 @@ func (l *fileLoader) load(absPath string, isRoot bool) error {
 	}
 
 	for _, decl := range prog.Decls {
+		l.sources[decl] = cleanPath
 		switch d := decl.(type) {
 		case *ast.ImportDecl:
 			continue

@@ -727,6 +727,43 @@ func (rt *Runtime) runDialogue(val Value) (Value, error) {
 				return nil, err
 			}
 
+		case "same_file":
+			// Compare file identities (including aliases and hard links). Missing
+			// destinations do not alias an existing input; other errors propagate.
+			var paths [2]string
+			for i, key := range []string{"path", "other_path"} {
+				v, _, e := rt.cmdField(inst, key)
+				if e != nil {
+					return nil, e
+				}
+				path, ok := v.(StrVal)
+				if !ok {
+					return nil, fmt.Errorf("same_file: %s must be Str", key)
+				}
+				paths[i] = path.V
+			}
+			a, statErr := os.Stat(paths[0])
+			var b os.FileInfo
+			if statErr == nil {
+				b, statErr = os.Stat(paths[1])
+				if errors.Is(statErr, os.ErrNotExist) {
+					statErr = nil
+				}
+			}
+			var res Value
+			if statErr != nil {
+				res, err = rt.makeResultNode("err", StrVal{V: statErr.Error()})
+			} else {
+				res, err = rt.makeResultNode("ok", boxBool(b != nil && os.SameFile(a, b)))
+			}
+			if err != nil {
+				return nil, err
+			}
+			val, err = rt.resumeWith(cmd, inst, res)
+			if err != nil {
+				return nil, err
+			}
+
 		case "file_size":
 			pv, has, err := rt.cmdField(inst, "path")
 			if err != nil {

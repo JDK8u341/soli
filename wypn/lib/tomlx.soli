@@ -15,9 +15,9 @@ def tomlx {
     def TArr(items, is_aot) { (1, items, is_aot) }
     def TTab(obj, origin) { (2, obj, origin) }
 
-    def is_scal(v) { tuple.get(v, 0): == 0 }
-    def is_arr(v) { tuple.get(v, 0): == 1 }
-    def is_tab(v) { tuple.get(v, 0): == 2 }
+    def is_scal(v) { type_of(v): == "Tuple" && tuple.get(v, 0): == 0 }
+    def is_arr(v) { type_of(v): == "Tuple" && tuple.get(v, 0): == 1 }
+    def is_tab(v) { type_of(v): == "Tuple" && tuple.get(v, 0): == 2 }
     def scal_typ(v) { tuple.get(v, 1): }
     def scal_val(v) { tuple.get(v, 2): }
     def arr_items(v) { tuple.get(v, 1): }
@@ -564,8 +564,7 @@ def tomlx {
         using tuple.get(tab, 1): -> tobj
         using tuple.get(tab, 2): -> torig
         using jsonx.obj_lookup(tobj, k): -> lu
-        using tuple.first(lu): -> exists
-        using tuple.second(lu): -> cur
+        using lu -> (exists, cur)
         using exists ? cur : tab_empty(3): -> sub_tab
         using set_dotted(sub_tab, segs, i + 1, n, val, in_inline): -> sr
         i + 1 == n ? (
@@ -586,6 +585,11 @@ def tomlx {
     }
 
     // Write back cached active table `cur_tab` into `root` along `path` (handles AOT last element).
+    def table_at(items, i) {
+        using list.get(items, i): -> elem
+        is_tab(elem): ? elem : panic("invalid array of tables"):
+    }
+
     def write_back(node, path, i, n, cur_tab) {
         using list.get(path, i): -> k
         using tuple.get(node, 1): -> nobj
@@ -593,10 +597,11 @@ def tomlx {
         using jsonx.obj_get(nobj, k): -> child
         using tuple.get(child, 1): -> citems
         using list.len(citems): - 1 -> last_idx
-        using write_back(list.get(citems, last_idx):, path, i + 1, n, cur_tab): -> updated_elem
+        using write_back(table_at(citems, last_idx):, path, i + 1, n, cur_tab): -> updated_elem
         using write_back(child, path, i + 1, n, cur_tab): -> updated_child
         i >= n ? cur_tab :
         is_arr(child): ? (2, jsonx.obj_put(nobj, k, (1, list.set(citems, last_idx, updated_elem):, true)):, norig) :
+        !is_tab(child): ? panic("invalid active table"): :
         (2, jsonx.obj_put(nobj, k, updated_child):, norig)
     }
 
@@ -606,12 +611,11 @@ def tomlx {
         using tuple.get(node, 1): -> nobj
         using tuple.get(node, 2): -> norig
         using jsonx.obj_lookup(nobj, k): -> lu
-        using tuple.first(lu): -> exists
-        using tuple.second(lu): -> cur
+        using lu -> (exists, cur)
         using tuple.get(cur, 1): -> citems
         using list.len(citems): - 1 -> last_idx
-        using open_std_table(list.get(citems, last_idx):, path, i + 1, n): -> aot_r
-        using open_std_table(exists ? cur : tab_empty(2):, path, i + 1, n): -> sub_r
+        using open_std_table(table_at(citems, last_idx):, path, i + 1, n): -> aot_r
+        using open_std_table(is_tab(cur): ? cur : tab_empty(2):, path, i + 1, n): -> sub_r
         using tab_empty(1): -> fresh_tab
         using (2, tuple.get(cur, 1):, 1) -> promoted
         i + 1 == n ? (
@@ -649,12 +653,11 @@ def tomlx {
         using tuple.get(node, 1): -> nobj
         using tuple.get(node, 2): -> norig
         using jsonx.obj_lookup(nobj, k): -> lu
-        using tuple.first(lu): -> exists
-        using tuple.second(lu): -> cur
+        using lu -> (exists, cur)
         using tuple.get(cur, 1): -> citems
         using list.len(citems): - 1 -> last_idx
-        using open_aot_table(list.get(citems, last_idx):, path, i + 1, n): -> aot_r
-        using open_aot_table(exists ? cur : tab_empty(2):, path, i + 1, n): -> sub_r
+        using open_aot_table(table_at(citems, last_idx):, path, i + 1, n): -> aot_r
+        using open_aot_table(is_tab(cur): ? cur : tab_empty(2):, path, i + 1, n): -> sub_r
         using tab_empty(5): -> elem
         i + 1 == n ? (
             !exists ? result.ok(((2, jsonx.obj_put(nobj, k, (1, [elem], true)):, norig), elem)) :
@@ -751,6 +754,7 @@ def tomlx {
     def to_tagged_json(tv) {
         using tuple.get(tv, 0): -> tag
         using jsonx.obj_pairs(tuple.get(tv, 1):): -> ps
+        type_of(tv): != "Tuple" ? panic("invalid TOML value"): :
         tag == 0 ? jsonx.obj_put(jsonx.obj_put(jsonx.obj_empty:, "type", tuple.get(tv, 1):):, "value", tuple.get(tv, 2):): :
         tag == 1 ? to_tagged_arr(tuple.get(tv, 1):, 0, list.len(tuple.get(tv, 1):):, []): :
         to_tagged_obj(ps, 0, list.len(ps):, jsonx.obj_empty:):
@@ -774,6 +778,7 @@ def tomlx {
     def emit_tagged_val(tv, acc) {
         using tuple.get(tv, 0): -> tag
         using jsonx.sort_pairs_utf16(jsonx.obj_pairs(tuple.get(tv, 1):):): -> sp
+        type_of(tv): != "Tuple" ? panic("invalid TOML value"): :
         tag == 0 ? (
             bytes.concat(
                 acc,
@@ -879,6 +884,7 @@ def tomlx {
         using tuple.get(tv, 1): -> p1
         using tuple.get(tv, 2): -> p2
         using jsonx.sort_pairs_utf16(jsonx.obj_pairs(p1):): -> sp
+        type_of(tv): != "Tuple" ? panic("invalid TOML value"): :
         tag == 0 ? (
             p1 == "string" ? jsonx.encode_string(p2): :
             p1 == "float" ? fmt_float_toml(p2): :
@@ -905,7 +911,7 @@ def tomlx {
     }
 
     def emit_aot_elems(path, items, i, n, acc) {
-        using list.get(items, i): -> elem
+        using table_at(items, i): -> elem
         using bytes.concat(acc, bytes.from_str("[["):, fmt_path(path, 0, list.len(path):, bytes.empty:):, bytes.from_str("]]\n"):): -> hdr
         i >= n
             ? acc
@@ -972,8 +978,7 @@ def tomlx {
         using tuple.get(base_tab, 2): -> borig
         using list.push(segs, k): -> child_segs
         using jsonx.obj_lookup(bobj, k): -> lu
-        using tuple.first(lu): -> exists
-        using tuple.second(lu): -> ov
+        using lu -> (exists, ov)
         using merge_tables(ov, nv, child_segs, prov, src): -> sub_m
         using fmt_prov_path(child_segs): -> p_str
         using purge_prov(prov, p_str): -> purged
@@ -1008,6 +1013,7 @@ def tomlx {
     }
 
     def merge_at_path(root_tab, prov, segs, val, src) {
-        merge_tables(root_tab, wrap_path_val(segs, 0, list.len(segs):, val):, [], prov, src):
+        using wrap_path_val(segs, 0, list.len(segs):, val): -> overlay
+        !is_tab(overlay): ? panic("empty override path"): : merge_tables(root_tab, overlay, [], prov, src):
     }
 }

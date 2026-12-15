@@ -133,7 +133,7 @@ def run_stream(fd, subcmd, mode, k, on_done) {
         k == 0 ? (
             is_nil(fd): ? drain_stdin: : close_and_done:
         ) :
-        io.fold_chunks(fd, csz, (ringbuf.new_item_ring(k):, empty), on_chunk, on_eof):
+        io.fold_chunks(fd, csz, (ringbuf.new_item_ring(k, empty):, empty), on_chunk, on_eof):
     }
 
     // 5) tail -c K

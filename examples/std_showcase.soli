@@ -70,6 +70,8 @@ def main {
     using result.map(result.and_then(result.ok(20), safe_div(4):):, add(5):):   -> res_ok
     using result.map_err(result.and_then(result.ok(20), safe_div(0):):, annotate_err): -> res_err
 
+    using result.is_err(res_err): ? res_err.error : nil -> err_message
+
     using [
         g: == 6,
         l: == 36,
@@ -85,7 +87,7 @@ def main {
         option.is_none(opt_none):,
         result.unwrap_or(res_ok, 0): == 10,
         result.is_err(res_err):,
-        res_err.error == "error: division by zero"
+        err_message == "error: division by zero"
     ] |> fold((0, 0), count_pass) -> totals
 
     using [
@@ -106,7 +108,7 @@ def main {
         "even*2={even_doubles:}, const={consts:}",
         "=== option & result ===",
         "opt_ok={option.unwrap_or(opt_ok, 0):}, opt_none={option.unwrap_or(opt_none, -1):}",
-        "res_ok={result.unwrap_or(res_ok, -1):}, res_err={res_err.error}",
+        "res_ok={result.unwrap_or(res_ok, -1):}, res_err={err_message}",
         "=== checks ===",
         "{tuple.first(totals):} passed, {tuple.second(totals):} failed",
         ""

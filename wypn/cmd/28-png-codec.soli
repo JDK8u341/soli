@@ -220,6 +220,7 @@ def png_codec_app {
         using tuple.get(rect, 2): -> rw
         using tuple.get(rect, 3): -> rh
         using pngx.transform_crop(w, h, rgba, rx, ry, rw, rh): -> cr
+        is_nil(rect): ? result.err("crop requires a rectangle") :
         !is(cr, result.ok): ? cr :
         result.ok((rw, rh, cr.value))
     }

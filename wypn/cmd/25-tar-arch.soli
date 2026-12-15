@@ -1,5 +1,5 @@
 // WYPN #25: tar-arch — POSIX.1-1988 USTAR Archive Codec & Zip-Slip Verifier
-// 4-keyword Pure Soli + Dialogue I/O, O(1) RAM streaming.
+// 4-keyword Pure Soli + Dialogue I/O, Streaming file input. Full extraction replays non-seekable stdin from memory.
 
 import "../lib/coreio.soli"
 import "../lib/jsonx.soli"
@@ -159,9 +159,27 @@ def tar_arch_app {
                 ? host.fail(1, "tar-arch: cannot create '{out_p}': {ores.error}\n"):
                 : write_tar_entries(sorted, 0, list.len(sorted):, ores.value, mtime):
         }
+        // Validate the complete input set before opening a truncating writer.
+        def preflight(i) {
+            using list.get(sorted, i): -> pair
+            using tuple.second(pair): -> path
+            def on_size(sr) {
+                using tarx.build_header(tuple.first(pair):, sr.value, mtime): -> hr
+                !is(sr, result.ok): ? host.fail(1, "tar-arch: {sr.error}\n"): :
+                !is(hr, result.ok): ? host.fail(1, "tar-arch: {hr.error}\n"): :
+                preflight(i + 1):
+            }
+            def on_identity(ir) {
+                !is(ir, result.ok): ? host.fail(1, "tar-arch: {ir.error}\n"): :
+                ir.value ? host.fail(1, "tar-arch: input and output refer to the same file\n"): :
+                host.file_size(path, on_size)
+            }
+            i >= list.len(sorted): ? host.open_write(out_p, on_open_out) :
+            host.same_file(path, out_p, on_identity)
+        }
         !is(nres, result.ok):
             ? host.fail(1, "tar-arch: {nres.error}\n"):
-            : host.open_write(out_p, on_open_out)
+            : preflight(0):
     }
 
     // --- Streaming reader for list (mode 2), verify (mode 3), extract-one (mode 5) ---
@@ -274,7 +292,7 @@ def tar_arch_app {
         rel == "" ? d : "{d}/{rel}"
     }
 
-    def stream_extract(fd, dest, carry, phase, rem_pay, rem_pad, zblks, out_fd) {
+    def stream_extract(fd, dest, carry, phase, rem_pay, rem_pad, zblks, out_fd, replay, index) {
         def fail_extract(msg) {
             host.close_if_open(out_fd, host.close_if_open(fd, host.fail(1, "tar-arch: {msg}\n"):):):
         }
@@ -293,17 +311,17 @@ def tar_arch_app {
             }
             ph == 3 ? host.close_if_open(ofd, host.close_if_open(fd, host.done()):): :
             ph == 1 ? (
-                avail == 0 ? stream_extract(fd, dest, bytes.empty:, 1, rp, rpad, zb, ofd): :
+                avail == 0 ? stream_extract(fd, dest, bytes.empty:, 1, rp, rpad, zb, ofd, replay, index + 1): :
                 is_nil(ofd):
                     ? step_buf(buf, pos + take_pay, bn, nrp == 0 ? (rpad > 0 ? 2 : 0) : 1, nrp, rpad, zb, nil):
                     : host.write_fd(ofd, piece, after_write)
             ) :
             ph == 2 ? (
-                avail == 0 ? stream_extract(fd, dest, bytes.empty:, 2, 0, rpad, zb, nil): :
+                avail == 0 ? stream_extract(fd, dest, bytes.empty:, 2, 0, rpad, zb, nil, replay, index + 1): :
                 step_buf(buf, pos + take_pad, bn, npad == 0 ? 0 : 2, 0, npad, zb, nil):
             ) :
             // ph == 0: header
-            avail < 512 ? stream_extract(fd, dest, pos == 0 ? buf : bytes.slice(buf, pos, bn):, 0, 0, 0, zb, nil): :
+            avail < 512 ? stream_extract(fd, dest, pos == 0 ? buf : bytes.slice(buf, pos, bn):, 0, 0, 0, zb, nil, replay, index + 1): :
             tarx.is_zero_block(buf, pos): ? (
                 zb + 1 >= 2
                     ? host.close_if_open(fd, host.done()):
@@ -352,6 +370,7 @@ def tar_arch_app {
             ) :
             step_buf(buf, 0, bytes.len(buf):, phase, rem_pay, rem_pad, zblks, out_fd):
         }
+        is_nil(fd): ? on_chunk(list.get_or(replay, index, bytes.empty:):): :
         host.read_source(fd, 65536, on_chunk):
     }
 
@@ -371,14 +390,37 @@ def tar_arch_app {
         open_arch_and(arch, start):
     }
 
+    // Verify every header and payload before creating the destination.
+    // Regular files can be reopened. Only non-seekable stdin needs replay.
     def run_extract(dest, arch) {
-        def after_root_dir(mres) {
-            def start(fd) { stream_extract(fd, dest, bytes.empty:, 0, 0, 0, 0, nil): }
-            !is(mres, result.ok):
-                ? host.fail(1, "tar-arch: cannot create dest '{dest}': {mres.error}\n"):
-                : open_arch_and(arch, start):
+        def extract(replay) {
+            def after_root_dir(mres) {
+                def start(fd) { stream_extract(fd, dest, bytes.empty:, 0, 0, 0, 0, nil, replay, 0): }
+                !is(mres, result.ok):
+                    ? host.fail(1, "tar-arch: cannot create dest '{dest}': {mres.error}\n"):
+                    : open_arch_and(arch, start):
+            }
+            host.mkdir_all(dest, after_root_dir)
         }
-        host.mkdir_all(dest, after_root_dir)
+        def validate(fd, carry, phase, pay, pad, zeros, replay) {
+            def on_chunk(chunk) {
+                using bytes.is_empty(carry): ? chunk : bytes.concat(carry, chunk): -> buf
+                using process_stream_buf(buf, 0, bytes.len(buf):, 3, "", phase, pay, pad, zeros, 0, 0, bytes.empty:, false, false, bytes.empty:): -> pr
+                using pr.value -> st
+                using is_nil(fd): ? list.push(replay, chunk): : replay -> saved
+                bytes.is_empty(chunk): ? (
+                    phase == 1 || phase == 2 || !bytes.is_empty(carry): ?
+                        host.close_if_open(fd, host.fail(1, "tar-arch: truncated archive\n"):): :
+                        is_nil(fd): ? extract(replay): : host.close_fd(fd, extract(replay))
+                ) :
+                !is(pr, result.ok): ? host.close_if_open(fd, host.fail(1, "tar-arch: {pr.error}\n"):): :
+                tuple.get(st, 2): == 3 ? (is_nil(fd): ? extract(saved): : host.close_fd(fd, extract(saved))) :
+                validate(fd, tuple.first(st):, tuple.get(st, 2):, tuple.get(st, 3):, tuple.get(st, 4):, tuple.get(st, 5):, saved):
+            }
+            host.read_source(fd, 65536, on_chunk):
+        }
+        def begin(fd) { validate(fd, bytes.empty:, 0, 0, 0, 0, []): }
+        open_arch_and(arch, begin):
     }
 
     def main {
